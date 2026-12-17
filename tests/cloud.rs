@@ -255,6 +255,37 @@ async fn act(ws: &mut Ws, others: &[String]) {
     .await;
     ws.send(json!({"t": "team", "op": "space_create", "request_id": "1", "name": SECRET}))
         .await;
+    for (op, extra) in [
+        ("plan_list", json!({})),
+        ("plan_set", json!({"task_id": task, "day": "2026-12-18"})),
+        (
+            "invite_email",
+            json!({"space_id": SECRET, "email": "nobody@example.test"}),
+        ),
+        ("invite_email_claim", json!({"code": SECRET})),
+        (
+            "invite_create",
+            json!({"space_id": SECRET, "person_id": SECRET, "role": "editor"}),
+        ),
+        ("invites_list", json!({})),
+        ("invite_accept", json!({"invite_id": SECRET})),
+        ("invite_revoke", json!({"invite_id": SECRET})),
+        (
+            "person_invite_create",
+            json!({"name": SECRET, "email": "nobody@example.test"}),
+        ),
+        ("person_invites_list", json!({})),
+        ("person_invite_revoke", json!({"id": SECRET})),
+    ] {
+        let mut message = json!({"t": "team", "op": op, "request_id": "2"});
+        message
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        ws.send(message).await;
+    }
+    ws.send(json!({"t": "assistant_chat", "request_id": "3", "text": SECRET}))
+        .await;
     ws.send(json!({"t": "profile", "name": SECRET})).await;
     ws.send(json!({"t": "media", "data": null})).await;
     ws.send(json!({"t": "timer", "action": "stop", "args": {}})).await;
@@ -1528,4 +1559,366 @@ async fn a_self_hosted_hub_has_no_account_deletion_or_export() {
         404
     );
     assert_eq!(client.get("/api/v1/me/export", Some(token)).await.status, 404);
+}
+
+// Every route and every message has an isolation case: read from the sources, so a new one without a case fails.
+
+const SOURCES: [&str; 7] = [
+    include_str!("../src/http/mod.rs"),
+    include_str!("../src/http/v1.rs"),
+    include_str!("../src/http/files.rs"),
+    include_str!("../src/http/attachments.rs"),
+    include_str!("../src/http/legacy.rs"),
+    include_str!("../src/http/ws.rs"),
+    include_str!("../src/api/rest.rs"),
+];
+
+/// Each `.route("path", …)` of `source` with its methods.
+fn routes_in(source: &str) -> Vec<(String, Vec<&'static str>)> {
+    let mut found = Vec::new();
+    for piece in source.split(".route(").skip(1) {
+        let Some(rest) = piece.trim_start().strip_prefix('"') else {
+            continue;
+        };
+        let end = rest.find('"').unwrap();
+        let mut depth = 1;
+        let call: String = rest[end..]
+            .chars()
+            .take_while(|ch| {
+                depth += match ch {
+                    '(' => 1,
+                    ')' => -1,
+                    _ => 0,
+                };
+                depth > 0
+            })
+            .collect();
+        let methods = ["get", "post", "put", "patch", "delete"]
+            .into_iter()
+            .filter(|method| {
+                call.match_indices(&format!("{method}(")).any(|(at, _)| {
+                    !call[..at]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|before| before.is_alphanumeric() || before == '_')
+                })
+            })
+            .collect();
+        found.push((rest[..end].to_string(), methods));
+    }
+    found
+}
+
+/// The names of a `match`'s string arms at `indent`, from the line holding `from` to its `_ =>`.
+fn arms(source: &str, from: &str, indent: usize) -> Vec<String> {
+    let start = source.find(from).unwrap();
+    let pad = " ".repeat(indent);
+    let mut names = Vec::new();
+    for line in source[start..].lines() {
+        let Some(arm) = line.strip_prefix(&pad) else {
+            continue;
+        };
+        if arm.starts_with("_ =>") {
+            break;
+        }
+        if arm.starts_with('"')
+            && let Some((head, _)) = arm.split_once(" =>")
+        {
+            let head = head.split(" if ").next().unwrap_or_default();
+            names.extend(head.split(" | ").map(|name| name.trim_matches('"').to_string()));
+        }
+    }
+    names
+}
+
+/// How a route keeps one account from another.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Case {
+    /// Nothing of anyone: the same for all.
+    Open,
+    /// The caller's own things only: nothing of another account in the answer.
+    Own,
+    /// Its `{…}` named with another account's thing answers as for an unknown one, and changes nothing.
+    Probe,
+    /// Proven by this test of this file.
+    Test(&'static str),
+    /// Not on a cloud hub at all.
+    SelfHost,
+}
+
+const CASES: [(&str, Case); 45] = [
+    ("/healthz", Case::Open),
+    ("/v1/info", Case::Open),
+    ("/v1/app", Case::Open),
+    ("/v1/app/apk", Case::Open),
+    ("/api/v1", Case::Open),
+    ("/api/v1/openapi.json", Case::Open),
+    ("/v1/invites", Case::Own),
+    ("/v1/devices", Case::Own),
+    ("/api/v1/me", Case::Own),
+    ("/api/v1/me/export", Case::Own),
+    ("/api/v1/lists", Case::Own),
+    ("/api/v1/people", Case::Own),
+    ("/api/v1/spaces", Case::Own),
+    ("/api/v1/personal-plan", Case::Own),
+    ("/api/v1/invites", Case::Own),
+    ("/api/v1/tasks", Case::Own),
+    ("/api/v1/tokens", Case::Own),
+    ("/v1/devices/{device_id}", Case::Probe),
+    ("/v1/files/{file_id}", Case::Probe),
+    ("/v1/tasks/{task_id}/attachments", Case::Probe),
+    ("/v1/attachments/{id}", Case::Probe),
+    ("/api/v1/lists/{id}", Case::Probe),
+    ("/api/v1/spaces/{space}/members/{person}", Case::Probe),
+    ("/api/v1/personal-plan/{id}", Case::Probe),
+    ("/api/v1/invites/{id}/accept", Case::Probe),
+    ("/api/v1/invites/{id}", Case::Probe),
+    ("/api/v1/tasks/{id}", Case::Probe),
+    ("/api/v1/tasks/{id}/comments", Case::Probe),
+    ("/api/v1/tasks/{id}/complete", Case::Probe),
+    ("/api/v1/tasks/{id}/reopen", Case::Probe),
+    ("/api/v1/tasks/{id}/my-day", Case::Probe),
+    ("/api/v1/tasks/{id}/reminder", Case::Probe),
+    ("/api/v1/tokens/{id}", Case::Probe),
+    ("/v1/ws", Case::Test("a_cloud_account_sees_nothing_of_another")),
+    ("/v1/join", Case::Test("another_account_never_hears_a_join_request")),
+    (
+        "/v1/joins/{join_id}",
+        Case::Test("another_account_never_hears_a_join_request"),
+    ),
+    (
+        "/v1/email-code",
+        Case::Test("an_unknown_address_signs_up_and_a_known_one_signs_in"),
+    ),
+    (
+        "/v1/email-signin",
+        Case::Test("an_unknown_address_signs_up_and_a_known_one_signs_in"),
+    ),
+    (
+        "/v1/files",
+        Case::Test("files_are_their_account_s_and_storage_is_counted_per_account"),
+    ),
+    (
+        "/v1/account/delete-code",
+        Case::Test("an_account_exports_and_deletes_itself"),
+    ),
+    (
+        "/v1/account/delete",
+        Case::Test("an_account_exports_and_deletes_itself"),
+    ),
+    ("/v1/register", Case::SelfHost),
+    ("/v1/setup", Case::SelfHost),
+    ("/note", Case::SelfHost),
+    ("/health", Case::SelfHost),
+];
+
+/// The legacy routes (`/battery`, `/events`, …) are a self-hosted hub's only: every path `legacy.rs` routes.
+fn case_of(path: &str) -> Option<Case> {
+    if routes_in(SOURCES[4]).iter().any(|(legacy, _)| legacy == path) {
+        return Some(Case::SelfHost);
+    }
+    CASES.iter().find(|(known, _)| *known == path).map(|(_, case)| *case)
+}
+
+#[test]
+fn every_route_and_message_has_an_isolation_case() {
+    let this = include_str!("cloud.rs");
+    let mut seen = Vec::new();
+    for source in SOURCES {
+        for (path, _) in routes_in(source) {
+            assert!(
+                case_of(&path).is_some(),
+                "{path} has no isolation case in tests/cloud.rs"
+            );
+            seen.push(path);
+        }
+    }
+    for (path, case) in CASES {
+        assert!(seen.iter().any(|route| route == path), "{path} is routed no more");
+        if let Case::Test(name) = case {
+            assert!(this.contains(&format!("async fn {name}(")), "no test {name}");
+        }
+    }
+    // Everything a device may say over its socket, and every team op, is in what A says in the isolation test.
+    let hub = include_str!("../src/hub.rs");
+    let act = &this[this.find("async fn act(").unwrap()..];
+    let act = &act[..act.find("\n}\n").unwrap()];
+    let said = arms(hub, "pub async fn received(", 16);
+    let ops = arms(hub, "    fn team(&self", 12);
+    assert!(said.len() > 10 && ops.len() > 10, "{said:?} {ops:?}");
+    for kind in said {
+        assert!(act.contains(&format!("\"t\": \"{kind}\"")), "act() never says {kind}");
+    }
+    for op in ops {
+        assert!(act.contains(&format!("\"{op}\"")), "act() never does team op {op}");
+    }
+}
+
+#[tokio::test]
+async fn no_route_reaches_another_account() {
+    let hub = TestHub::start_cloud().await;
+    let world = world(&hub).await;
+    let client = hub.client();
+    let (a, b) = (world.a.tokens[0].as_str(), world.b.tokens[0].as_str());
+    // B's things, named with SECRET.
+    let task = client
+        .post("/api/v1/tasks", Some(b), json!({"title": SECRET}))
+        .await
+        .json()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let list = client
+        .post("/api/v1/lists", Some(b), json!({"name": SECRET}))
+        .await
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client
+        .post(
+            &format!("/api/v1/tasks/{task}/comments"),
+            Some(b),
+            json!({"text": SECRET}),
+        )
+        .await;
+    let attachment = put(&client, &format!("/v1/tasks/{task}/attachments?name={SECRET}"), b, 10)
+        .await
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let file = put(&client, &format!("/v1/files?name={SECRET}"), b, 10).await.json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let token = client
+        .post(
+            "/api/v1/tokens",
+            Some(b),
+            json!({"name": SECRET, "scopes": ["tasks:read"]}),
+        )
+        .await
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let space: String = {
+        let st = hub.hub.lock();
+        let db = st.store.connection();
+        let space: String = db
+            .query_row(
+                "SELECT space_id FROM space_members WHERE user_id = ?",
+                [&world.b.person],
+                |row| row.get(0),
+            )
+            .unwrap();
+        db.execute(
+            "INSERT INTO space_invites (id, space_id, person_id, invited_by, role, expires_ms) \
+             VALUES ('binvite000001', ?, ?, ?, 'editor', 9999999999999)",
+            [&space, &world.c.person, &world.b.person],
+        )
+        .unwrap();
+        space
+    };
+    let b_things = |path: &str| {
+        path.replace("{device_id}", &world.b.devices[0])
+            .replace("{file_id}", &file)
+            .replace("{task_id}", &task)
+            .replace("{space}", &space)
+            .replace("{person}", &world.b.person)
+            .replace(
+                "{id}",
+                match path {
+                    _ if path.starts_with("/v1/attachments") => &attachment,
+                    _ if path.starts_with("/api/v1/lists") => &list,
+                    _ if path.starts_with("/api/v1/invites") => "binvite000001",
+                    _ if path.starts_with("/api/v1/tokens") => &token,
+                    _ => &task,
+                },
+            )
+    };
+    let unknown = |path: &str| {
+        let mut path = path.to_string();
+        while let (Some(start), Some(end)) = (path.find('{'), path.find('}')) {
+            path.replace_range(start..=end, "0123456789abcdef");
+        }
+        path
+    };
+    let body = |path: &str| -> Value {
+        match path.rsplit('/').next().unwrap() {
+            "{device_id}" | "{id}" if path.contains("lists") || path.contains("devices") => json!({"name": "taken"}),
+            "{person}" => json!({"role": "viewer"}),
+            "my-day" => json!({"date": "2026-12-18"}),
+            "reminder" => json!({"at": "2026-12-19T10:00:00Z"}),
+            "comments" => json!({"text": "taken"}),
+            "{id}" if path.contains("personal-plan") => json!({"day": "2026-12-18"}),
+            "{id}" if path.contains("tasks") => json!({"title": "taken"}),
+            _ => json!({}),
+        }
+    };
+    let before = client.get("/api/v1/me/export", Some(b)).await.json();
+    let b_ids = [
+        task.as_str(),
+        list.as_str(),
+        attachment.as_str(),
+        file.as_str(),
+        token.as_str(),
+        space.as_str(),
+    ];
+    let mut probed = 0;
+    for source in SOURCES {
+        for (path, methods) in routes_in(source) {
+            let case = case_of(&path).unwrap();
+            for method in methods {
+                let data = Some(body(&path).to_string().into_bytes());
+                match case {
+                    Case::Open | Case::Own => {
+                        let got = client.request(method, &path, Some(a), data).await;
+                        if case == Case::Own || got.status < 400 {
+                            let text = got.text();
+                            for id in b_ids {
+                                assert!(!text.contains(id), "{method} {path}: {text}");
+                            }
+                            if got.body.first() == Some(&b'{') {
+                                nothing_of(&world.b, &[got.json()], &format!("{method} {path}"));
+                            }
+                        }
+                    }
+                    Case::Probe => {
+                        let theirs = client.request(method, &b_things(&path), Some(a), data.clone()).await;
+                        let nobody = client.request(method, &unknown(&path), Some(a), data).await;
+                        let mut text = theirs.text();
+                        for id in b_ids
+                            .iter()
+                            .chain([&world.b.person.as_str(), &world.b.devices[0].as_str()])
+                        {
+                            text = text.replace(id, "0123456789abcdef");
+                        }
+                        assert_eq!((theirs.status, text), (nobody.status, nobody.text()), "{method} {path}");
+                        assert!(theirs.status >= 400, "{method} {path}");
+                        probed += 1;
+                    }
+                    Case::SelfHost => {
+                        let got = client.request(method, &path, Some(a), data).await;
+                        assert_eq!(got.status, 404, "{method} {path}");
+                    }
+                    Case::Test(_) => {}
+                }
+            }
+        }
+    }
+    assert!(probed >= 20, "{probed}");
+    // And B's things are as they were.
+    let mut after = client.get("/api/v1/me/export", Some(b)).await.json();
+    after["exported_ms"] = before["exported_ms"].clone();
+    assert_eq!(before, after);
+    assert_eq!(client.get(&format!("/v1/files/{file}"), Some(b)).await.status, 200);
+    assert_eq!(
+        client
+            .get(&format!("/v1/attachments/{attachment}"), Some(b))
+            .await
+            .status,
+        200
+    );
 }
