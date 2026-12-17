@@ -92,7 +92,6 @@ pub struct State {
     /// Each device's open sockets, by connection.
     pub sockets: IndexMap<String, IndexMap<u64, Peer>>,
     pub devices: IndexMap<String, Device>,
-    assistant_chat: crate::assistant_chat::Chat,
     pub media: IndexMap<String, Value>,
     pub invites: IndexMap<String, Invite>,
     pub joins: HashMap<String, Join>,
@@ -134,6 +133,25 @@ pub fn logged<T: Default>(result: rusqlite::Result<T>) -> T {
     })
 }
 
+/// The answer to an `assistant_chat` from a person the hosted assistant is not set up for: `invalid` if it carries
+/// fields beyond `t`, `op`, `request_id` and `text` (such as a forged person), `not_configured` otherwise; nothing
+/// without a usable `request_id`.
+fn assistant_refusal(message: &Object) -> Option<Value> {
+    let request_id = message
+        .get("request_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty() && id.len() <= 80)?;
+    let error = if message
+        .keys()
+        .any(|key| !["t", "op", "request_id", "text"].contains(&key.as_str()))
+    {
+        "invalid"
+    } else {
+        "not_configured"
+    };
+    Some(json!({"t": "assistant_chat_result", "request_id": request_id, "ok": false, "error": error}))
+}
+
 fn object(value: Value) -> Object {
     match value {
         Value::Object(object) => object,
@@ -162,7 +180,6 @@ impl Hub {
             focus_log,
             sockets: IndexMap::new(),
             devices,
-            assistant_chat: Default::default(),
             media: IndexMap::new(),
             invites: IndexMap::new(),
             joins: HashMap::new(),
@@ -659,8 +676,9 @@ impl Hub {
                     None
                 }
                 "assistant_chat" => {
-                    if let Some(result) = st.assistant_chat.handle(&device.user_id, &message) {
-                        self.send_device(&st, &device.id, &result);
+                    // Not the person the hosted assistant is set up for (or none is): refused, and nothing kept.
+                    if let Some(refusal) = assistant_refusal(&message) {
+                        self.send_device(&st, &device.id, &refusal);
                     }
                     None
                 }

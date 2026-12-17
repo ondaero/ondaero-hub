@@ -124,5 +124,4 @@ async fn stopped() {
     }
 }
 
-mod assistant_chat;
 mod hosted_openai;
