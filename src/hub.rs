@@ -114,6 +114,7 @@ pub struct Hub {
     state: Mutex<State>,
     ids: AtomicU64,
     invite_mail: std::sync::OnceLock<Arc<tasks::InviteMailSink>>,
+    hosted_assistant: std::sync::OnceLock<crate::hosted_openai::Hosted>,
 }
 
 /// A database error is logged and the work goes on, as far as it can.
@@ -181,6 +182,7 @@ impl Hub {
             state: Mutex::new(state),
             ids: AtomicU64::new(1),
             invite_mail: std::sync::OnceLock::new(),
+            hosted_assistant: Default::default(),
         });
         hub.first_invite(&mut hub.lock());
         Ok(hub)
@@ -546,10 +548,33 @@ impl Hub {
 
     // What a device says over its socket
 
+    pub(crate) fn configure_hosted_assistant(&self, plain: bool) -> Result<(), &'static str> {
+        if let Some(hosted)=crate::hosted_openai::Hosted::from_systemd(plain)? {
+            self.hosted_assistant.set(hosted).map_err(|_| "hosted assistant already configured")?;
+        }
+        Ok(())
+    }
+
     pub async fn received(self: &Arc<Self>, device_id: &str, message: Object) {
         let Some(Value::String(kind)) = message.get("t") else {
             return;
         };
+        if kind=="assistant_chat" {
+            if let Some(hosted)=self.hosted_assistant.get() {
+                let owner={
+                    let st=self.lock();
+                    st.devices.get(device_id).filter(|d|hosted.owns(&d.user_id)).map(|d|d.user_id.clone())
+                };
+                if let Some(owner)=owner {
+                    let answer=hosted.handle(&message).await;
+                    let st=self.lock();
+                    if st.devices.get(device_id).is_some_and(|d|d.user_id==owner) {
+                        if let Some(answer)=answer { self.send_device(&st,device_id,&answer); }
+                    }
+                    return;
+                }
+            }
+        }
         // Asking the first hub's phone waits on the network: done outside the lock.
         let ask_phone = {
             let mut st = self.lock();

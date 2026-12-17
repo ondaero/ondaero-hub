@@ -50,6 +50,7 @@ pub async fn serve(config: config::Config) -> Result<(), String> {
         },
     )
     .map_err(|error| format!("the database: {error}"))?;
+    hub.configure_hosted_assistant(config.plain_port.is_some())?;
     let router = http::router(Arc::clone(&hub));
     if let Some(port) = config.api_port {
         let listener = net::listen(Some(config.api_bind), port).map_err(failed("the API port"))?;
@@ -124,3 +125,4 @@ async fn stopped() {
 }
 
 mod assistant_chat;
+mod hosted_openai;
