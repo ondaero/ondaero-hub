@@ -2872,7 +2872,7 @@ pub const COMMENT_MAX: usize = 10_000;
 fn comment_wire(db: &Connection, id: &str) -> Result<Option<Value>> {
     Ok(db
         .query_row(
-            "SELECT c.id, c.task_id, c.text, c.created_by, COALESCE(u.name, ''), c.created_ms, c.updated_ms \
+            "SELECT c.id, c.task_id, c.text, c.created_by, COALESCE(u.name, CASE c.created_by WHEN 'deleted' THEN 'Deleted account' ELSE '' END), c.created_ms, c.updated_ms \
              FROM comments c LEFT JOIN users u ON u.id = c.created_by WHERE c.id = ? AND c.deleted = 0",
             [id],
             |row| {
@@ -3099,4 +3099,206 @@ pub fn attachment_bytes(db: &Connection, person: &str) -> Result<u64> {
             |row| row.get::<_, i64>(0),
         )?
         .max(0) as u64)
+}
+
+// A cloud account deleted, and its data exported
+
+/// Who wrote what a deleted account left in spaces others keep (comments, tasks, attachments): shown as
+/// "Deleted account".
+pub const DELETED_PERSON: &str = "deleted";
+
+/// What deleting an account changed, for the hub to tell and to clean up after the commit.
+#[derive(Debug, Default)]
+pub struct DeletedAccount {
+    /// Its devices (their sockets close).
+    pub devices: Vec<String>,
+    /// Spaces others keep: the space, whoever became its owner, and its tasks that changed.
+    pub shared: Vec<(String, Option<String>, Vec<Task>)>,
+    /// Spaces gone with it (no one else was in them).
+    pub spaces: Vec<String>,
+    /// The files of attachments gone with those spaces.
+    pub attachments: Vec<String>,
+}
+
+/// Deletes a person and everything that is theirs alone, in one transaction: spaces no one else is in (lists,
+/// tasks, comments, attachments); a shared space they were the last owner of gets the member longest in it as its
+/// owner; what they wrote in shared spaces stays, by `DELETED_PERSON`. No row keeps their id. `None` if there is
+/// no such person.
+pub fn delete_account(db: &Connection, person: &str) -> Result<Option<DeletedAccount>> {
+    let tx = db.unchecked_transaction()?;
+    let known: i64 = tx.query_row("SELECT COUNT(*) FROM users WHERE id = ?", [person], |row| row.get(0))?;
+    if known == 0 {
+        return Ok(None);
+    }
+    let mut gone = DeletedAccount::default();
+    let spaces: Vec<(String, String)> = {
+        let mut query = tx.prepare("SELECT space_id, role FROM space_members WHERE user_id = ? ORDER BY rowid")?;
+        query
+            .query_map([person], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (space, role) in spaces {
+        let others: Vec<(String, String)> = {
+            let mut query = tx.prepare(
+                "SELECT user_id, role FROM space_members WHERE space_id = ? AND user_id <> ? ORDER BY rowid",
+            )?;
+            query
+                .query_map(params![space, person], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        if others.is_empty() {
+            let mut query =
+                tx.prepare("SELECT id FROM attachments WHERE task_id IN (SELECT id FROM tasks WHERE space_id = ?)")?;
+            let files = query
+                .query_map([&space], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            gone.attachments.extend(files);
+            let in_space = "IN (SELECT id FROM tasks WHERE space_id = ?)";
+            for sql in [
+                format!("DELETE FROM attachments WHERE task_id {in_space}"),
+                format!("DELETE FROM comments WHERE task_id {in_space}"),
+                format!("DELETE FROM member_task_plan WHERE task_id {in_space}"),
+                "DELETE FROM tasks WHERE space_id = ?".to_string(),
+                "DELETE FROM lists WHERE space_id = ?".to_string(),
+                "DELETE FROM space_invites WHERE space_id = ?".to_string(),
+                "DELETE FROM email_space_invites WHERE space_id = ?".to_string(),
+                "DELETE FROM person_invites WHERE space_id = ?".to_string(),
+                "DELETE FROM space_members WHERE space_id = ?".to_string(),
+                "DELETE FROM spaces WHERE id = ?".to_string(),
+            ] {
+                tx.execute(&sql, [&space])?;
+            }
+            gone.spaces.push(space);
+            continue;
+        }
+        let mut owner = None;
+        if role == "owner" && !others.iter().any(|(_, role)| role == "owner") {
+            let heir = others[0].0.clone();
+            tx.execute(
+                "UPDATE space_members SET role = 'owner' WHERE space_id = ? AND user_id = ?",
+                params![space, heir],
+            )?;
+            owner = Some(heir);
+        }
+        tx.execute(
+            "DELETE FROM space_members WHERE space_id = ? AND user_id = ?",
+            params![space, person],
+        )?;
+        gone.shared.push((space, owner, Vec::new()));
+    }
+    // What they left in the spaces others keep, deleted tasks too: by no one known, and assigned to them no more.
+    let marked = format!("%{person}%");
+    let touched: Vec<Task> = {
+        let mut query = tx.prepare(
+            "SELECT * FROM tasks WHERE created_by = ?1 OR remind_by = ?1 OR assignees LIKE ?2 OR attachments LIKE ?2",
+        )?;
+        query
+            .query_map(params![person, marked], task_of)?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let now = now_ms();
+    for mut task in touched {
+        task.assignees.retain(|assigned| assigned != person);
+        for attachment in &mut task.attachments {
+            if attachment.get("by").and_then(Value::as_str) == Some(person) {
+                attachment["by"] = json!(DELETED_PERSON);
+            }
+        }
+        if task.created_by == person {
+            task.created_by = DELETED_PERSON.to_string();
+        }
+        if task.remind_by.as_deref() == Some(person) {
+            task.remind_by = None;
+        }
+        task.version += 1;
+        task.updated_ms = now.max(task.updated_ms + 1);
+        tx.execute(
+            "UPDATE tasks SET created_by = ?, remind_by = ?, assignees = ?, attachments = ?, version = ?, \
+             updated_ms = ? WHERE id = ?",
+            params![
+                task.created_by,
+                task.remind_by,
+                json_text(task.assignees.clone()),
+                json_text(task.attachments.clone()),
+                task.version,
+                task.updated_ms,
+                task.id
+            ],
+        )?;
+        let live: i64 = tx.query_row("SELECT deleted FROM tasks WHERE id = ?", [&task.id], |row| row.get(0))?;
+        if live == 0
+            && let Some(shared) = gone.shared.iter_mut().find(|(space, _, _)| *space == task.space_id)
+        {
+            shared.2.push(task);
+        }
+    }
+    for table in ["comments", "attachments"] {
+        tx.execute(
+            &format!("UPDATE {table} SET created_by = ? WHERE created_by = ?"),
+            params![DELETED_PERSON, person],
+        )?;
+    }
+    gone.devices = {
+        let mut query = tx.prepare("SELECT id FROM devices WHERE user_id = ?")?;
+        query
+            .query_map([person], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    tx.execute(
+        "DELETE FROM idempotency WHERE principal IN (SELECT 'device:' || id FROM devices WHERE user_id = ?1) \
+         OR principal IN (SELECT 'token:' || id FROM api_tokens WHERE user_id = ?1) OR principal LIKE ?2",
+        params![person, marked],
+    )?;
+    for sql in [
+        "DELETE FROM devices WHERE user_id = ?1",
+        "DELETE FROM api_tokens WHERE user_id = ?1",
+        "DELETE FROM oauth_tokens WHERE user_id = ?1",
+        "DELETE FROM signin_codes WHERE user_id = ?1",
+        "DELETE FROM space_invites WHERE person_id = ?1 OR invited_by = ?1",
+        "DELETE FROM email_space_invites WHERE invited_by = ?1",
+        "DELETE FROM person_invites WHERE invited_by = ?1",
+        "DELETE FROM external_identity_bindings WHERE person_id = ?1",
+        "DELETE FROM person_state WHERE person_id = ?1",
+        "DELETE FROM member_task_plan WHERE person_id = ?1",
+        "DELETE FROM users WHERE id = ?1",
+    ] {
+        tx.execute(sql, [person])?;
+    }
+    tx.commit()?;
+    Ok(Some(gone))
+}
+
+/// Everything `actor` can read, for them to keep: `{me, spaces, lists, tasks, comments, plan, attachments}`
+/// (attachments as `{id, task_id, name, size, url}`, fetched with the same token).
+pub fn export(db: &Connection, actor: &Actor, clock: &Clock) -> Result<Value> {
+    let tasks = tasks_of(db, &actor.user_id)?;
+    let mut comments = Vec::new();
+    let mut attachments = Vec::new();
+    for task in &tasks {
+        comments.extend(comments_of(db, &actor.user_id, &task.id)?.unwrap_or_default());
+        for attachment in &task.attachments {
+            let id = attachment.get("id").and_then(Value::as_str).unwrap_or_default();
+            attachments.push(json!({
+                "id": id,
+                "task_id": task.id,
+                "name": attachment.get("name"),
+                "size": attachment.get("size"),
+                "url": format!("/v1/attachments/{id}"),
+            }));
+        }
+    }
+    let plan: Vec<Value> = personal_plan(db, actor)?
+        .into_iter()
+        .map(|(task_id, day)| json!({"task_id": task_id, "day": day}))
+        .collect();
+    Ok(json!({
+        "me": me_wire(db, &actor.user_id)?,
+        "exported_ms": now_ms(),
+        "spaces": team_of(db, &actor.user_id)?,
+        "lists": list_lists(db, actor)?,
+        "tasks": tasks.iter().map(|task| task.api(clock)).collect::<Vec<_>>(),
+        "comments": comments,
+        "plan": plan,
+        "attachments": attachments,
+    }))
 }

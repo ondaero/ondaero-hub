@@ -50,6 +50,17 @@ pub fn routes() -> Router<Arc<Api>> {
         .route("/api/v1/tokens/{id}", axum::routing::delete(revoke_token))
 }
 
+/// What only a cloud hub serves.
+pub fn cloud_routes() -> Router<Arc<Api>> {
+    Router::new().route("/api/v1/me/export", get(export))
+}
+
+/// Everything the caller can read, with a device's token only (an API token is for scripts, not for taking it all).
+async fn export(State(api): Shared, headers: HeaderMap) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest)?;
+    Ok(reply(StatusCode::OK, &ops::export(&api, &actor).map_err(fail(&api))?))
+}
+
 const OPENAPI: &str = include_str!("openapi.json");
 
 async fn index(State(api): Shared) -> Response {

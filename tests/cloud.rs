@@ -1264,3 +1264,268 @@ async fn the_operator_finds_shows_disables_and_removes() {
     assert_eq!(admin(port, &["device", "remove", &world.b.devices[0]]).await.0, 404);
     assert_eq!(admin(port, &["account", "show", "nobody"]).await.0, 404);
 }
+
+// 12: an account deleted and exported
+
+/// Every table and column of the database that holds `needle` somewhere: `table.column`.
+fn rows_with(hub: &TestHub, needle: &str) -> Vec<String> {
+    let st = hub.hub.lock();
+    let db = st.store.connection();
+    let tables: Vec<String> = {
+        let mut query = db
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .unwrap();
+        query
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let mut found = Vec::new();
+    for table in tables {
+        let mut query = db.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+        let names: Vec<String> = query.column_names().map(|name| name.to_string()).collect();
+        let mut rows = query.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for (index, name) in names.iter().enumerate() {
+                let text = match row.get_ref(index).unwrap() {
+                    rusqlite::types::ValueRef::Text(text) | rusqlite::types::ValueRef::Blob(text) => {
+                        String::from_utf8_lossy(text).into_owned()
+                    }
+                    _ => continue,
+                };
+                if text.contains(needle) {
+                    found.push(format!("{table}.{name}"));
+                }
+            }
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn an_account_exports_and_deletes_itself() {
+    let hub = TestHub::start_cloud().await;
+    let inbox = mail_on(&hub);
+    let a = account_with_devices(&hub, "a@example.test", &["windows", "phone"]).await;
+    let c = account_with_devices(&hub, "c@example.test", &["phone"]).await;
+    let b = account_with_devices(&hub, "b@example.test", &["phone"]).await;
+    let (shared, alone) = ("sharedspace01", "alonespace01");
+    {
+        let st = hub.hub.lock();
+        let db = st.store.connection();
+        for (space, members) in [
+            (shared, vec![(&a.person, "owner"), (&c.person, "editor")]),
+            (alone, vec![(&a.person, "owner")]),
+        ] {
+            db.execute(
+                "INSERT INTO spaces (id, name, created_ms) VALUES (?, 'Space', 0)",
+                [space],
+            )
+            .unwrap();
+            for (person, role) in members {
+                db.execute(
+                    "INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, ?)",
+                    [space, person.as_str(), role],
+                )
+                .unwrap();
+            }
+        }
+    }
+    let client = hub.client();
+    let (token, c_token) = (&a.tokens[0], &c.tokens[0]);
+    let mut lists = Vec::new();
+    for space in [shared, alone] {
+        let list = client
+            .post("/api/v1/lists", Some(token), json!({"name": "L", "space_id": space}))
+            .await;
+        assert_eq!(list.status, 201, "{}", list.text());
+        lists.push(list.json()["id"].as_str().unwrap().to_string());
+    }
+    let mut made = Vec::new();
+    let both = vec![a.person.clone(), c.person.clone()];
+    for (list, title, assigned) in [
+        (&lists[0], "shared task", both),
+        (&lists[1], "my own task", vec![a.person.clone()]),
+    ] {
+        let task = client
+            .post(
+                "/api/v1/tasks",
+                Some(token),
+                json!({"title": title, "list_id": list, "assignee_ids": assigned}),
+            )
+            .await;
+        assert_eq!(task.status, 201, "{}", task.text());
+        let id = task.json()["task"]["id"].as_str().unwrap().to_string();
+        let path = format!("/api/v1/tasks/{id}/comments");
+        assert_eq!(
+            client
+                .post(&path, Some(token), json!({"text": "a's word"}))
+                .await
+                .status,
+            201
+        );
+        let attached = put(&client, &format!("/v1/tasks/{id}/attachments?name=f.bin"), token, 100).await;
+        assert_eq!(attached.status, 201, "{}", attached.text());
+        made.push((id, attached.json()["id"].as_str().unwrap().to_string()));
+    }
+    let plan = format!("/api/v1/personal-plan/{}", made[0].0);
+    assert_eq!(
+        client
+            .request("PUT", &plan, Some(token), Some(br#"{"day":"2026-12-18"}"#.to_vec()))
+            .await
+            .status,
+        200
+    );
+    let sent = put(&client, "/v1/files?name=a.txt", token, 50).await.json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let api_token = client
+        .post(
+            "/api/v1/tokens",
+            Some(token),
+            json!({"name": "script", "scopes": ["tasks:read", "tasks:write"]}),
+        )
+        .await
+        .json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let b_task = client
+        .post("/api/v1/tasks", Some(&b.tokens[0]), json!({"title": "b's secret"}))
+        .await;
+    assert_eq!(b_task.status, 201);
+
+    // The export: what A reads, nothing of B, and with a device's token only.
+    let export = client.get("/api/v1/me/export", Some(token)).await;
+    assert_eq!(export.status, 200, "{}", export.text());
+    let export = export.json();
+    let text = export.to_string();
+    for wanted in ["shared task", "my own task", "a's word", "f.bin", "a@example.test"] {
+        assert!(text.contains(wanted), "{wanted} in {text}");
+    }
+    assert!(!text.contains("b's secret") && !text.contains(&b.person));
+    assert_eq!(export["attachments"].as_array().unwrap().len(), 2);
+    assert_eq!(export["plan"][0]["task_id"], json!(made[0].0));
+    assert_eq!(client.get("/api/v1/me/export", Some(&api_token)).await.status, 403);
+
+    let (mut a_ws, _) = client.connect_ws(token).await;
+    let (mut c_ws, _) = client.connect_ws(c_token).await;
+    // The code goes to A's address; a wrong proof deletes nothing.
+    let asked = client.post("/v1/account/delete-code", Some(token), json!({})).await;
+    assert_eq!(asked.status, 200, "{}", asked.text());
+    let code = last_code(&inbox, "a@example.test");
+    let wrong = ondaero_hub::joining::proof("000000", common::CLOUD_URL);
+    assert_eq!(
+        client
+            .post("/v1/account/delete", Some(token), json!({"proof": wrong}))
+            .await
+            .status,
+        403
+    );
+    let proof = ondaero_hub::joining::proof(&code, common::CLOUD_URL);
+    // Another account's device cannot use A's code.
+    assert_eq!(
+        client
+            .post("/v1/account/delete", Some(c_token), json!({"proof": proof}))
+            .await
+            .status,
+        403
+    );
+    let deleted = client
+        .post("/v1/account/delete", Some(token), json!({"proof": proof}))
+        .await;
+    assert_eq!(deleted.status, 200, "{}", deleted.text());
+    assert_eq!(a_ws.closed().await, Some(4003));
+    for token in [&a.tokens[1], &api_token] {
+        assert_eq!(client.get("/api/v1/me", Some(token)).await.status, 401);
+    }
+
+    // No row keeps A's id; the shared space is C's now, with A's word by "Deleted account".
+    assert_eq!(rows_with(&hub, &a.person), Vec::<String>::new());
+    let heard = c_ws.drain(300).await;
+    assert!(
+        heard
+            .iter()
+            .any(|message| message["t"] == "member" && message["op"] == "delete")
+    );
+    let spaces = client.get("/api/v1/spaces", Some(c_token)).await.json().to_string();
+    assert!(spaces.contains(shared) && !spaces.contains(alone), "{spaces}");
+    let task = client
+        .get(&format!("/api/v1/tasks/{}", made[0].0), Some(c_token))
+        .await
+        .json();
+    assert_eq!(task["assignee_ids"], json!([c.person]), "{task}");
+    let comments = client
+        .get(&format!("/api/v1/tasks/{}/comments", made[0].0), Some(c_token))
+        .await
+        .json();
+    assert_eq!(comments["comments"][0]["by_name"], "Deleted account", "{comments}");
+    assert_eq!(
+        client
+            .get(&format!("/v1/attachments/{}", made[0].1), Some(c_token))
+            .await
+            .status,
+        200
+    );
+    // C may now leave, or add someone: the space has its owner.
+    let role: String = hub
+        .hub
+        .lock()
+        .store
+        .connection()
+        .query_row(
+            "SELECT role FROM space_members WHERE space_id = ? AND user_id = ?",
+            [shared, c.person.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(role, "owner");
+    // A's own files are gone from the disk.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let data = hub.path();
+    assert!(!data.join("attachments").join(&made[1].1).exists());
+    assert!(data.join("attachments").join(&made[0].1).exists());
+    assert!(!data.join("files").join(&sent).exists());
+    // And the address is free to sign up again.
+    let st = hub.hub.lock();
+    let again = ondaero_hub::tasks::person_by_email(st.store.connection(), "a@example.test").unwrap();
+    assert!(again.is_none());
+}
+
+#[tokio::test]
+async fn the_operator_exports_and_deletes_an_account() {
+    let hub = TestHub::start_cloud().await;
+    let port = admin_port(&hub).await;
+    let world = world(&hub).await;
+    let client = hub.client();
+    let (mut b_ws, _) = client.connect_ws(&world.b.tokens[0]).await;
+    let (_, export) = admin(port, &["account", "export", &world.b.person]).await;
+    assert_eq!(export["me"]["email"], "b@example.test");
+    assert_eq!(admin(port, &["account", "delete", &world.b.person]).await.0, 200);
+    assert_eq!(b_ws.closed().await, Some(4003));
+    assert_eq!(rows_with(&hub, &world.b.person), Vec::<String>::new());
+    assert_eq!(admin(port, &["account", "delete", &world.b.person]).await.0, 404);
+    assert_eq!(admin(port, &["account", "export", &world.b.person]).await.0, 404);
+}
+
+#[tokio::test]
+async fn a_self_hosted_hub_has_no_account_deletion_or_export() {
+    let hub = TestHub::start(None).await;
+    let world = world(&hub).await;
+    let client = hub.client();
+    let token = &world.a.tokens[0];
+    assert_eq!(
+        client
+            .post("/v1/account/delete-code", Some(token), json!({}))
+            .await
+            .status,
+        404
+    );
+    assert_eq!(
+        client.post("/v1/account/delete", Some(token), json!({})).await.status,
+        404
+    );
+    assert_eq!(client.get("/api/v1/me/export", Some(token)).await.status, 404);
+}

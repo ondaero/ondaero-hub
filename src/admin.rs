@@ -14,6 +14,7 @@ use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
+
 use serde_json::{Value, json};
 
 use crate::http::{Answer, Failure, body, json};
@@ -40,7 +41,8 @@ pub fn router(hub: Arc<Hub>, token: &str) -> Router {
     Router::new()
         .route("/admin/stats", get(stats))
         .route("/admin/accounts/find", post(find))
-        .route("/admin/accounts/{id}", get(show))
+        .route("/admin/accounts/{id}", get(show).delete(account_delete))
+        .route("/admin/accounts/{id}/export", get(export))
         .route("/admin/accounts/{id}/disable", post(disable))
         .route("/admin/accounts/{id}/enable", post(enable))
         .route("/admin/devices/{id}", delete(device_remove))
@@ -177,6 +179,34 @@ async fn device_remove(State(admin): Shared, Path(id): Path<String>) -> Answer {
     Ok(json(&json!({"removed": id})))
 }
 
+/// Deletes an account as it would itself (`Hub::delete_account`).
+async fn account_delete(State(admin): Shared, Path(id): Path<String>) -> Answer {
+    let mut st = admin.hub.lock();
+    if !admin.hub.delete_account(&mut st, &id)? {
+        return Err(Failure::new(StatusCode::NOT_FOUND, "no such account"));
+    }
+    tracing::info!("the operator deleted an account");
+    Ok(json(&json!({"deleted": id})))
+}
+
+/// What the account would export itself, for the operator to hand to it (a request under data protection law).
+async fn export(State(admin): Shared, Path(id): Path<String>) -> Answer {
+    let st = admin.hub.lock();
+    let db = st.store.connection();
+    let known: i64 = count(db, "SELECT COUNT(*) FROM users WHERE id = ?", [&id])?;
+    if known == 0 {
+        return Err(Failure::new(StatusCode::NOT_FOUND, "no such account"));
+    }
+    let actor = tasks::Actor {
+        user_id: id,
+        write: false,
+        principal: String::new(),
+    };
+    Ok(json(
+        &tasks::export(db, &actor, &admin.hub.config.clock).map_err(db_error)?,
+    ))
+}
+
 /// `ondaero-hub admin <words>`: the request to the running hub's operator listener, `(method, path, body)`.
 pub fn request_of(words: &[&str]) -> Option<(&'static str, String, Option<Value>)> {
     Some(match words {
@@ -185,6 +215,8 @@ pub fn request_of(words: &[&str]) -> Option<(&'static str, String, Option<Value>
         ["account", "show", id] => ("GET", format!("/admin/accounts/{id}"), None),
         ["account", "disable", id] => ("POST", format!("/admin/accounts/{id}/disable"), None),
         ["account", "enable", id] => ("POST", format!("/admin/accounts/{id}/enable"), None),
+        ["account", "delete", id] => ("DELETE", format!("/admin/accounts/{id}"), None),
+        ["account", "export", id] => ("GET", format!("/admin/accounts/{id}/export"), None),
         ["device", "remove", id] => ("DELETE", format!("/admin/devices/{id}"), None),
         _ => return None,
     })

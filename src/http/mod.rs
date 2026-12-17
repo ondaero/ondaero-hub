@@ -17,7 +17,7 @@ use crate::hub::Hub;
 use crate::py::{self, Object};
 
 mod attachments;
-mod files;
+pub(crate) mod files;
 mod legacy;
 mod v1;
 mod ws;

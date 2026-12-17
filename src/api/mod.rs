@@ -70,6 +70,7 @@ pub fn router(api: Arc<Api>) -> Router {
 pub fn cloud_routes(api: Arc<Api>) -> Router {
     Router::new()
         .merge(rest::routes())
+        .merge(rest::cloud_routes())
         .layer(DefaultBodyLimit::max(BODY_MAX))
         .with_state(api)
 }

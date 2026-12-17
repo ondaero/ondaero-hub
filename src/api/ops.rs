@@ -534,3 +534,11 @@ fn update_me_cloud(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
     }
     Ok(me)
 }
+
+/// `GET /api/v1/me/export` (a cloud hub, a device's token): everything the caller can read (`tasks::export`).
+pub fn export(api: &Api, actor: &Actor) -> Result<Value> {
+    if !actor.principal.starts_with("device:") {
+        return Err(Error::Scope);
+    }
+    reading(api, |db, clock| tasks::export(db, actor, clock))
+}

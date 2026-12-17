@@ -29,7 +29,10 @@ pub fn routes(cloud: bool) -> Router<AppState> {
         .route("/v1/devices", get(devices_list))
         .route("/v1/devices/{device_id}", patch(device_rename).delete(device_remove));
     if cloud {
-        routes.route("/v1/email-signin", post(email_signin))
+        routes
+            .route("/v1/email-signin", post(email_signin))
+            .route("/v1/account/delete-code", post(account_delete_code))
+            .route("/v1/account/delete", post(account_delete))
     } else {
         routes
             .route("/v1/register", post(register))
@@ -860,4 +863,60 @@ async fn email_signin(State(hub): State<AppState>, Address(address): Address, by
         "created": false,
         "recover_after_ms": since + joining::RECOVERY_MS,
     })))
+}
+
+/// A cloud account's own deletion, step one (a device of it asks): a code to the account's address, purpose
+/// `delete`.
+async fn account_delete_code(State(hub): State<AppState>, headers: HeaderMap) -> Answer {
+    let device = authorized(&hub, &headers)?;
+    if !hub.is_cloud() {
+        return Err(Failure::status(StatusCode::NOT_FOUND));
+    }
+    let mut st = hub.lock();
+    let me = tasks::me_wire(st.store.connection(), &device.user_id).map_err(crate::hub::db_error)?;
+    let Some(address) = me["email"].as_str().map(str::to_string) else {
+        return Err(Failure::new(StatusCode::CONFLICT, "the account has no e-mail"));
+    };
+    if !st.email_codes.take(&address) || !st.mailed.mails.take("hub") {
+        return Err(Failure::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many codes asked for, wait an hour",
+        ));
+    }
+    let key = format!("delete:{}", device.user_id);
+    let code = st.mailed.issue(&key, joining::Purpose::Delete);
+    let text = format!(
+        "Your code for deleting your Ondaero account:\n\n{code}\n\n\
+         Entering it deletes the account, its devices and everything only it has. It works once, for 10 minutes.\n\n\
+         If you did not ask for it, someone has one of your devices: remove it in Settings and keep this code to \
+         yourself.\n"
+    );
+    if !hub.send_mail(&address, "Delete your Ondaero account", &text) {
+        st.mailed.forget(&key);
+        return Err(Failure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the code could not be sent",
+        ));
+    }
+    Ok(json(&json!({"sent": true, "expires_in": joining::DIGITS_SECONDS})))
+}
+
+/// Step two, `{proof}` (`joining::proof` of the code): the account is deleted, its devices' sockets close.
+async fn account_delete(State(hub): State<AppState>, headers: HeaderMap, bytes: Bytes) -> Answer {
+    let device = authorized(&hub, &headers)?;
+    if !hub.is_cloud() {
+        return Err(Failure::status(StatusCode::NOT_FOUND));
+    }
+    let data = body(&bytes)?;
+    let given = py::text_of(&data, "proof", "");
+    let mut st = hub.lock();
+    let key = format!("delete:{}", device.user_id);
+    if st.mailed.prove(&key, &given, &hub.binding()) != Some(joining::Purpose::Delete) {
+        return Err(Failure::new(StatusCode::FORBIDDEN, "wrong or expired code"));
+    }
+    if !hub.delete_account(&mut st, &device.user_id)? {
+        return Err(Failure::status(StatusCode::NOT_FOUND));
+    }
+    tracing::info!("an account deleted itself");
+    Ok(json(&json!({"deleted": true})))
 }

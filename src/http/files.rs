@@ -252,6 +252,28 @@ pub fn owned_bytes(folder: &Path, person: &str) -> u64 {
         .sum()
 }
 
+/// Removes the files `person` sent (their account is gone).
+pub fn remove_owned(folder: &Path, person: &str) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_suffix(".owner"))
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if read(&entry.path()) == person {
+            let _ = std::fs::remove_file(folder.join(&id));
+            let _ = std::fs::remove_file(folder.join(format!("{id}.name")));
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// What is left of a cloud account's storage (`storage` bytes): its attachments and sent files take from it.
 pub async fn storage_left(hub: &AppState, person: &str, storage: u64) -> u64 {
     let attachments = {

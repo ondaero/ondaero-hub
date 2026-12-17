@@ -1929,6 +1929,52 @@ impl Hub {
         Ok(true)
     }
 
+    /// Deletes a cloud account (`tasks::delete_account`): its devices' sockets close (4003 `account_deleted`), the
+    /// spaces it shared hear that it left (and who owns them now), and its files and those of spaces gone with it
+    /// are removed. Whether there was such a person.
+    pub fn delete_account(self: &Arc<Self>, st: &mut State, person: &str) -> rusqlite::Result<bool> {
+        let gone = match tasks::delete_account(st.store.connection(), person) {
+            Ok(Some(gone)) => gone,
+            Ok(None) => return Ok(false),
+            Err(error) => return Err(db_error(error)),
+        };
+        for device in &gone.devices {
+            st.devices.shift_remove(device);
+            st.media.shift_remove(device);
+            for peer in st.sockets.shift_remove(device).unwrap_or_default().values() {
+                let _ = peer.send(Outgoing::Close(4003, "account_deleted"));
+            }
+        }
+        let mesh = Mesh::Person(person.to_string());
+        if let Some(state) = st.meshes.remove(&mesh)
+            && let Some(task) = state.timer_task
+        {
+            task.abort();
+        }
+        st.disabled.remove(person);
+        st.mailed.forget(&format!("email:{person}"));
+        st.mailed.forget(&format!("delete:{person}"));
+        for (space, owner, changed) in &gone.shared {
+            self.member_removed(st, space, person, changed);
+            if let Some(owner) = owner
+                && let Ok(Some(member)) = tasks::member_wire(st.store.connection(), space, owner)
+            {
+                self.send_space(st, space, &json!({"t": "member", "op": "put", "member": member}));
+            }
+        }
+        self.schedule_reminders(st);
+        if let Some(data) = self.config.data_dir.clone() {
+            let (files, person) = (gone.attachments, person.to_string());
+            tokio::task::spawn_blocking(move || {
+                for id in files {
+                    let _ = std::fs::remove_file(data.join("attachments").join(id));
+                }
+                crate::http::files::remove_owned(&data.join("files"), &person);
+            });
+        }
+        Ok(true)
+    }
+
     /// The operator blocks a cloud account (or lets it back): its devices' sockets close (4003 `disabled`), and
     /// its devices and tokens do not work while it is blocked. Whether there is such a person.
     pub fn set_disabled(&self, st: &mut State, person: &str, disabled: bool) -> rusqlite::Result<bool> {
