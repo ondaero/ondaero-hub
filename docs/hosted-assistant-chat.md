@@ -10,9 +10,9 @@ The provider is fixed to [OpenAI Chat Completions](https://developers.openai.com
 
 ## Device WS
 
-- `{"t":"assistant_chat","op":"capabilities","request_id":"r1"}` returns `assistant_chat_result` with `ok:true, configured:true, provider:"openai"` for the configured person. Treat `not_configured` as off and avoid presenting an online/chat-ready status from device discovery.
+- `{"t":"assistant_chat","op":"capabilities","request_id":"r1"}` returns `assistant_chat_result` with `ok:true, configured:true, provider:"openai"` for the configured person. `welcome.team_capabilities.assistant_chat` already tells whether it is on for this device's person; a hub without `team_capabilities` has no assistant. Treat `not_configured` as off and avoid presenting an online/chat-ready status from device discovery.
 - `{"t":"assistant_chat","op":"send","request_id":"r2","text":"question"}` submits a chat turn. On success the result echoes the ID and contains `messages` as `[{role,text}]`. Do not automatically resend on timeout: request IDs are for correlation, not durable idempotency.
-- `{"t":"assistant_chat","op":"history","request_id":"r3"}` reads that person's bounded history. Results go to the requesting device only; other paired devices refetch when opened. Generic errors: `invalid`, `not_configured`, `busy` or `provider_unavailable`. A failed provider request does not append a turn.
+- `{"t":"assistant_chat","op":"history","request_id":"r3"}` reads that person's bounded history. Results go to the requesting device only; other paired devices refetch when opened. The answer comes when ready (up to 15 s) without holding up the socket; a device has one request at a time, and another meanwhile gets `busy` (as does a second device of the person while a `send` is in progress). Generic errors: `invalid`, `not_configured`, `busy` or `provider_unavailable`. A failed provider request does not append a turn.
 - The client UI must disclose the provider and send only when the user takes an explicit action. Adding task context needs a preview and original Hub ACLs. Task mutations require a separate confirmation plus current task ID/version and ACL check. File-working Codex and Claude Code stay on the local origin. The Hub adapter does not execute providers' shell/file calls or run coding agents.
 
 ## Review build with workspace email

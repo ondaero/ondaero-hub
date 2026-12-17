@@ -110,7 +110,7 @@ After each, the task's devices get it again with its `attachments`.
 
 | `t` | Fields | When |
 |---|---|---|
-| `welcome` | `protocol`, `server: {name, version}`, `tls: {port, fingerprint}`, `you`, `server_ms`, `devices`, `timer`, `tasks`, `lists`, `media`, `settings`, `focus_log` | right after connecting (`tasks` and `lists`: those of this device's person). Also `me: {person_id, name}`, `spaces: [{id, name, role}]` (its role there) and `members: [{space_id, person_id, name, role}]` |
+| `welcome` | `protocol`, `server: {name, version}`, `tls: {port, fingerprint}`, `you`, `server_ms`, `devices`, `timer`, `tasks`, `lists`, `media`, `settings`, `focus_log` | right after connecting (`tasks` and `lists`: those of this device's person). Also `me: {person_id, name}`, `spaces: [{id, name, role}]` (its role there) and `members: [{space_id, person_id, name, role}]`, and `team_capabilities` (see Team and assistant below) |
 | `device` | `device` | a device came, went, or changed |
 | `device_removed` | `id` | a device was removed |
 | `join_request`, `join_done` | see Joining | to owners |
@@ -126,6 +126,10 @@ After each, the task's devices get it again with its `attachments`.
 | `member` | `op: "put"`, `member: {space_id, person_id, name, role}` / `op: "delete"`, `space_id`, `person_id` | someone was put in a space, given another role, or left (if it is this device's person, the space's lists and tasks are gone for it) |
 | `comment` | `op: "put"`, `comment: {id, task_id, text, by, by_name, created_ms, updated_ms}` / `op: "delete"`, `id`, `task_id` | a comment on a task of the space |
 | `comments` | `task_id`, `items`, `error`? | the answer to `comments`: the task's comments, the oldest first (`error: "not_found"`: no such task for this person) |
+| `team_result` | `request_id`, `op`, `ok`, `result` or `error` | the answer to `team`, to the asking device only |
+| `team_plan_changed` | `task_id`, `day` (`YYYY-MM-DD` or `null`) | this device's person changed their own My day for a task (on any of their devices) |
+| `team_invites_changed` | — | this device's person was invited to a space, or accepted an invite: ask `invites_list` again |
+| `assistant_chat_result` | `request_id`, `ok`, `messages` or `error` | the answer to `assistant_chat`, to the asking device only |
 
 ### From a device
 
@@ -141,9 +145,11 @@ After each, the task's devices get it again with its `attachments`.
 | `media` | `data` or `null` | to the others |
 | `timer` | `action`: `start`, `pause`, `stop`, `skip`, `phase`, `config`, `set` | applies, sends `timer` to all |
 | `task` | `op: "put"`, `task: {id,title,done,done_at_ms,created_ms,updated_ms,due_ms}` (and, from a device of the Tasks screen, `list_id`, `note`, `due_date`, `due_time`, `plan_day`, `remind_at_ms`, `remind_repeat`) / `op: "delete"`, `id`, `updated_ms` | keeps the newer if the person may change the task; fields not sent stay as they are; a time more than a minute ahead of the hub's clock is taken as now |
-| `list` | `op: "put"`, `list: {id, name, position?, updated_ms, space_id?}` | makes or renames a list (the device makes its id, as for tasks); keeps the newer if the person may change lists there; a new one goes to `space_id` if theirs, else to their default list's space; sends `list` to the space's devices |
+| `list` | `op: "put"`, `list: {id, name, position?, updated_ms, space_id?}` | makes or renames a list (the device makes its id, as for tasks); keeps the newer if the person may change lists there; a new one with no `space_id`, or `null`, goes to their default list's space, one with a `space_id` they may change lists in goes there, and any other is dropped; a rename with `null` keeps the list where it is; sends `list` to the space's devices |
 | `comment` | `op: "put"`, `comment: {id, task_id, text, created_ms?, updated_ms}` / `op: "delete"`, `id` | makes a comment (the device makes its id; up to 10,000 characters) or edits or deletes one of its person's own; only on a task the person may change; the space hears of it |
 | `comments` | `task_id` | answers with `comments` |
+| `team` | `op`, `request_id` (up to 128 characters), and the op's fields | a team operation as this device's person (see Team and assistant below); answers with `team_result` |
+| `assistant_chat` | `op`, `request_id` (up to 80 characters), `text`? | the hosted assistant (see Team and assistant below); answers with `assistant_chat_result` |
 | `rename` | `name` | renames this device |
 
 ### Commands
@@ -206,6 +212,43 @@ A task, as the hub sends it, has protocol 2's seven fields and then those of the
 A device sees, and is told about, only the tasks of the spaces its person is in (the person picked when the device was let in;
 devices from before belong to the first person). Programs use the REST API and MCP on the hub's API port ([api.md](api.md)), not this
 socket.
+
+### Team and assistant
+
+`welcome.team_capabilities` tells what this hub offers this device; a hub without it is older and has none of
+this, so a device keeps these features off:
+
+```json
+{"team": true, "personal_plan": true, "invite_email": false, "assistant_chat": false}
+```
+
+- `team`: the `team` message below, and `team_result` / `team_invites_changed`.
+- `personal_plan`: `plan_list` and `plan_set`, and `team_plan_changed` ([personal-plan.md](personal-plan.md)).
+- `invite_email`: the hub can send invitations by email (`invite_email`; [workspace-email.md](workspace-email.md)).
+- `assistant_chat`: the hosted assistant is set up for this device's person ([hosted-assistant-chat.md](hosted-assistant-chat.md)).
+  For anyone else `assistant_chat` answers `not_configured`.
+
+`team` operations (`op`, the fields it needs, and `result` on success):
+
+| `op` | Fields | `result` |
+|---|---|---|
+| `plan_list` | — | `[{task_id, day}]`: this person's own My day |
+| `plan_set` | `task_id`, `day` (`YYYY-MM-DD` or `null` to clear) | `{task_id, day}`; also `team_plan_changed` to the person's devices |
+| `space_create` | `name` | `{space_id, list}`: the person owns the new space; `space` and `member` follow |
+| `invite_create` | `space_id`, `person_id`, `role` (`editor` or `viewer`) | the invite `{id, space_id, person_id, invited_by, role, expires_ms, space_name}`; the invitee's devices get `team_invites_changed`. Only space owners, and only people who already share a space with the inviter; anyone else, or no such person, is `not_found` |
+| `invites_list` | — | the person's pending invites |
+| `invite_accept` | `invite_id` | `{space_id, joined}` |
+| `invite_revoke` | `invite_id` | `{}` (the space's owners) |
+| `invite_email` | `space_id`, `email`, `role` | `{status: "queued"}` |
+| `invite_email_claim` | `code` | `{space_id, joined}` |
+
+Errors (`ok: false`): `not_found`, `forbidden`, `invalid`, `internal`, and for email `mail_unavailable`,
+`mail_failed`, `mail_rate_limit`. A `team` without a `request_id` is ignored.
+
+`assistant_chat` ops are `capabilities`, `history` and `send` (with `text`); only `t`, `op`, `request_id` and
+`text` are allowed (anything else is `invalid`). The answer may take up to 15 s and comes when it is ready, while
+the socket goes on as usual; a device has one request at a time, and another meanwhile is answered `busy`. Errors:
+`invalid`, `not_configured`, `busy`, `provider_unavailable`.
 
 ## Moving from protocol 1
 

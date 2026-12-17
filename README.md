@@ -100,9 +100,15 @@ All optional, as environment variables:
 | `ONDAERO_HUB_API_BIND` | `127.0.0.1` | its address: keep it local and put an HTTPS proxy in front for anything else |
 | `ONDAERO_HUB_PUBLIC_URL` | `http://127.0.0.1:47803` | the address clients reach the API at (the proxy's `https://…`) |
 | `ONDAERO_HUB_API_ORIGINS` | none | web pages allowed to call MCP from a browser |
+| `ONDAERO_HUB_SMTP_HOST` | none | turns on workspace invitations by email ([docs/workspace-email.md](docs/workspace-email.md)); needs the plain port off (`ONDAERO_HUB_PLAIN`) |
+| `ONDAERO_HUB_SMTP_FROM` | — | the sender, required with `SMTP_HOST` |
+| `ONDAERO_HUB_SMTP_PORT` | 587 or 465 | |
+| `ONDAERO_HUB_SMTP_SECURITY` | `starttls` | or `implicit` |
+| `ONDAERO_HUB_SMTP_USERNAME`, `ONDAERO_HUB_SMTP_PASSWORD_FILE` | none | together, or neither for a trusted relay; the file readable only by the hub |
+| `ONDAERO_HUB_ASSISTANT_OPENAI_PERSON` | none | the one person the hosted assistant answers ([docs/hosted-assistant-chat.md](docs/hosted-assistant-chat.md)); Linux systemd only, needs the plain port off and the systemd credential `ondaero-openai` (`LoadCredentialEncrypted=ondaero-openai:…`), which holds the provider key. `ONDAERO_ASSISTANT_OPENAI_PERSON` still works |
 | `RUST_LOG` | `info` | how much the log tells |
 
-`ISLE_HUB_*`, the names from before Ondaero, still work.
+`ISLE_HUB_*`, the names from before Ondaero, still work. The SMTP and assistant settings are read only under `ONDAERO_HUB_*`.
 
 ## People, spaces and tasks
 

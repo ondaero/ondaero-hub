@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Teams on the device socket: `team` operations (spaces, invites by person and by email, a person's own My day)
+  answered with `team_result`, and `team_plan_changed` and `team_invites_changed`. `welcome.team_capabilities`
+  tells a device what this hub offers it (`team`, `personal_plan`, `invite_email`, `assistant_chat`).
+- A person's own My day in shared spaces over REST (`/api/v1/personal-plan`) and MCP (`list_personal_plan`,
+  `set_personal_plan`); spaces, lists, comments and invites over MCP and REST.
+- Workspace invitations by email through the host's SMTP (`ONDAERO_HUB_SMTP_*`), off unless set.
+- A private hosted assistant chat for one person (`ONDAERO_HUB_ASSISTANT_OPENAI_PERSON` and a systemd
+  credential), off unless set. Its answers no longer hold up the device's socket.
+- Inviting by person id works only for people who already share a space with the inviter; anyone else is
+  not found.
+- A viewer adding a comment over REST or MCP gets 403.
+- A list made on a phone with `"space_id": null` goes to the person's default space again.
+
 ## 0.10.0
 
 - Tasks can be pinned, and have tags, subtasks (steps) and assignees. A note may be 60,000 characters long.

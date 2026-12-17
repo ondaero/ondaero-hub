@@ -347,7 +347,7 @@ fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "create_invite",
-            "description": "As space owner invite an existing Hub person as editor or viewer; they must accept.",
+            "description": "As space owner invite a person who already shares a space with you, as editor or viewer; they must accept. Anyone else is not found.",
             "inputSchema": {"type":"object","properties":{"space_id":string("Team space id."),"person_id":string("Recipient person id."),"role":{"type":"string","enum":["editor","viewer"]}},"required":["space_id","person_id","role"],"additionalProperties":false},
             "annotations": write(false),
         }),
