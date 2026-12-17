@@ -21,6 +21,15 @@ fn invites_are_scoped_expiring_revocable_and_single_use() {
     let invitee = actor(tasks::add_user(db, "Invitee").unwrap().0);
     let outsider = actor(tasks::add_user(db, "Outsider").unwrap().0);
     let (space, _) = tasks::create_space(db, &owner, "Team").unwrap();
+    // Only people who already share a space with the inviter; others and unknown ids get the same refusal.
+    for person in [invitee.user_id.as_str(), "no-such-person"] {
+        assert!(matches!(
+            tasks::create_space_invite(db, &owner, &space, person, "viewer"),
+            Err(Error::NotFound("person"))
+        ));
+    }
+    let (common, _) = tasks::create_space(db, &owner, "Common").unwrap();
+    tasks::set_member(db, &owner, &common, &invitee.user_id, "viewer").unwrap();
     assert!(tasks::create_space_invite(db, &owner, &space, &invitee.user_id, "owner").is_err());
     assert!(tasks::create_space_invite(db, &outsider, &space, &invitee.user_id, "editor").is_err());
     let invite = tasks::create_space_invite(db, &owner, &space, &invitee.user_id, "viewer").unwrap();

@@ -33,6 +33,18 @@ fn person(hub: &TestHub, name: &str) -> String {
     tasks::add_user(st.store.connection(), name).unwrap().0
 }
 
+/// Puts `person` in a space of the hub's first person, so the first person may invite them by id.
+fn share_a_space(hub: &TestHub, person: &str) {
+    let st = hub.hub.lock();
+    let db = st.store.connection();
+    let owner = tasks::Actor {
+        user_id: st.store.first_user().unwrap(),
+        write: true,
+        principal: "test".into(),
+    };
+    let (space, _) = tasks::create_space(db, &owner, "Common").unwrap();
+    tasks::set_member(db, &owner, &space, person, "viewer").unwrap();
+}
 fn token(hub: &TestHub, person: Option<&str>) -> String {
     let st = hub.hub.lock();
     let user = person.map_or_else(|| st.store.first_user().unwrap(), str::to_string);
@@ -506,6 +518,20 @@ async fn team_invites_use_the_authenticated_device_user() {
     assert_eq!(created["request_id"], "c");
     assert_eq!(created["ok"], true);
     let space = &created["result"]["space_id"];
+    // Someone who shares no space with the inviter, and no one at all, are refused alike.
+    for (request_id, person_id) in [("x", outsider.as_str()), ("y", "no-such-person")] {
+        pc.send(
+            json!({"t":"team","op":"invite_create","request_id":request_id,"space_id":space,
+                       "person_id":person_id,"role":"editor"}),
+        )
+        .await;
+        let refused = pc.next_of("team_result").await;
+        assert_eq!(
+            (refused["ok"].clone(), refused["error"].clone()),
+            (json!(false), json!("not_found"))
+        );
+    }
+    share_a_space(&hub, &teammate);
     pc.send(
         json!({"t":"team","op":"invite_create","request_id":"i","space_id":space,
                    "person_id":teammate,"role":"editor"}),

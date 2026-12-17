@@ -484,7 +484,7 @@ fn space_invite_wire(row: &Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
-/// Invite a registered person, without changing membership until they accept.
+/// Invite a person who already shares a space with `actor`, without changing membership until they accept.
 pub fn create_space_invite(
     db: &Connection,
     actor: &Actor,
@@ -496,7 +496,18 @@ pub fn create_space_invite(
     if !matches!(role_name, "editor" | "viewer") {
         return Err(invalid("role", "editor or viewer"));
     }
-    if user_name(db, person)?.is_none() {
+    // Only people who already share a space with the inviter: anyone else (or no one by that id) gets the same
+    // refusal, so ids cannot be probed and no one unknown to the inviter is sent invites. Others come by email.
+    let shares_a_space = db
+        .query_row(
+            "SELECT 1 FROM space_members a JOIN space_members b ON b.space_id = a.space_id
+              WHERE a.user_id = ? AND b.user_id = ? LIMIT 1",
+            params![actor.user_id, person],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !shares_a_space {
         return Err(Error::NotFound("person"));
     }
     if role(db, person, space)?.is_some() {
