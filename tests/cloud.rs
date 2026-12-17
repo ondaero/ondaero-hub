@@ -1119,3 +1119,49 @@ async fn a_self_hosted_hub_still_shares_its_files() {
     );
     assert!(!hub.path().join("files").join(format!("{id}.owner")).exists());
 }
+
+// 10: no MCP or OAuth on a cloud hub
+
+#[tokio::test]
+async fn a_cloud_hub_serves_no_mcp_or_oauth() {
+    let hub = TestHub::start_cloud().await;
+    let world = world(&hub).await;
+    let client = hub.client();
+    let token = &world.a.tokens[0];
+    for (method, path) in [
+        ("POST", "/mcp"),
+        ("GET", "/mcp"),
+        ("GET", "/.well-known/oauth-protected-resource"),
+        ("GET", "/.well-known/oauth-protected-resource/mcp"),
+        ("GET", "/.well-known/oauth-authorization-server"),
+        ("POST", "/oauth/register"),
+        ("GET", "/oauth/authorize"),
+        ("POST", "/oauth/token"),
+        ("POST", "/oauth/revoke"),
+    ] {
+        let reply = client.request(method, path, Some(token), Some(b"{}".to_vec())).await;
+        assert_eq!(reply.status, 404, "{method} {path}");
+    }
+    let (_ws, welcome) = client.connect_ws(token).await;
+    assert_eq!(welcome["team_capabilities"]["mcp"], false);
+    // REST stays, with a device's token or an API token made from a device.
+    let made = client
+        .post(
+            "/api/v1/tokens",
+            Some(token),
+            json!({"name": "script", "scopes": ["tasks:read"]}),
+        )
+        .await;
+    assert_eq!(made.status, 201, "{}", made.text());
+    let api_token = made.json()["token"].as_str().unwrap().to_string();
+    assert_eq!(client.get("/api/v1/me", Some(&api_token)).await.status, 200);
+}
+
+#[tokio::test]
+async fn a_self_hosted_welcome_says_nothing_of_mcp() {
+    let hub = TestHub::start(None).await;
+    let world = world(&hub).await;
+    let (_ws, welcome) = hub.client().connect_ws(&world.a.tokens[0]).await;
+    assert!(welcome["team_capabilities"].get("mcp").is_none());
+    assert_eq!(welcome["team_capabilities"]["person_invites"], true);
+}

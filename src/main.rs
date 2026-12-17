@@ -126,6 +126,7 @@ fn main() -> ExitCode {
                 })
             })
         }
+        ["signin-code", ..] if config.cloud.is_some() => Err("a cloud hub has no MCP or OAuth sign-in".to_string()),
         ["signin-code", rest @ ..] => options(rest, &["--user"], &["--write"]).and_then(|options| {
             with_store(&config, |store| {
                 let user = user_of(store, &options, config.cloud.is_some())?;

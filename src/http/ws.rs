@@ -75,7 +75,7 @@ async fn connected(hub: Arc<Hub>, device_id: String, host: Option<String>, socke
             .entry(device_id.clone())
             .or_default()
             .insert(connection, peer.clone());
-        let welcome = json!({
+        let mut welcome = json!({
             "t": "welcome",
             // What this hub offers this device (absent on hubs before it): clients gate features on it.
             "team_capabilities": {
@@ -108,6 +108,11 @@ async fn connected(hub: Arc<Hub>, device_id: String, host: Option<String>, socke
             "settings": Value::Object(st.mesh(&mesh).settings.clone()),
             "focus_log": Value::Array(st.mesh(&mesh).focus_log.clone()),
         });
+        if hub.is_cloud() {
+            // No MCP or OAuth for assistants on a cloud hub (a self-hosted one says nothing: its API listener may
+            // or may not be on).
+            welcome["team_capabilities"]["mcp"] = json!(false);
+        }
         let _ = peer.send(Outgoing::Text(py::dumps(&welcome, true)));
         // Asks to join made while this owner was away.
         if owner {

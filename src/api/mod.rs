@@ -65,12 +65,11 @@ pub fn router(api: Arc<Api>) -> Router {
         .with_state(api)
 }
 
-/// The API's routes for a cloud hub, without a fallback (they are merged with the device side's).
+/// The API's routes for a cloud hub, without a fallback (they are merged with the device side's): REST only. MCP
+/// and the OAuth server assistants sign in with are not served there (yet).
 pub fn cloud_routes(api: Arc<Api>) -> Router {
     Router::new()
         .merge(rest::routes())
-        .merge(mcp::routes())
-        .merge(oauth::routes())
         .layer(DefaultBodyLimit::max(BODY_MAX))
         .with_state(api)
 }
