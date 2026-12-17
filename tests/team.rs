@@ -661,3 +661,18 @@ async fn hosted_assistant_socket_is_disabled_by_default_and_rejects_an_actor_ove
     assert_eq!(denied["error"], "invalid");
     assert!(denied.get("messages").is_none());
 }
+
+/// What clients gate features on: exactly these four, `assistant_chat` only for the person the hosted assistant
+/// is set up for (none is in tests).
+#[tokio::test]
+async fn the_welcome_tells_what_the_hub_offers_this_device() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let other = person(&hub, "Someone else");
+    for who in [None, Some(other.as_str())] {
+        let (_ws, welcome, _) = device_of(&hub, "Device", who).await;
+        assert_eq!(
+            welcome["team_capabilities"],
+            json!({"team": true, "personal_plan": true, "invite_email": false, "assistant_chat": false})
+        );
+    }
+}

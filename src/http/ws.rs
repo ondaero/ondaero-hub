@@ -72,7 +72,13 @@ async fn connected(hub: Arc<Hub>, device_id: String, socket: WebSocket) {
             .insert(connection, peer.clone());
         let welcome = json!({
             "t": "welcome",
-            "team_capabilities": {"invite_email": hub.invite_email_available()},
+            // What this hub offers this device (absent on hubs before it): clients gate features on it.
+            "team_capabilities": {
+                "team": true,
+                "personal_plan": true,
+                "invite_email": hub.invite_email_available(),
+                "assistant_chat": hub.hosted_assistant_for(&user),
+            },
             "protocol": PROTOCOL,
             "server": {"name": hub.config.name, "version": VERSION},
             // A device that came over the plain line moves to TLS, pinning this (it is already trusted here).
