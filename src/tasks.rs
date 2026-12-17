@@ -756,6 +756,17 @@ pub fn people(db: &Connection) -> Result<Vec<Value>> {
 
 // Lists
 
+pub const COLUMNS_MAX: usize = 12;
+pub const COLUMN_NAME_MAX: usize = 40;
+pub const COLUMN_ID_MAX: usize = 64;
+
+/// A board column of a list. Its tasks name it by `id` (`Task::column_id`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Column {
+    pub id: String,
+    pub name: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct List {
     pub id: String,
@@ -764,13 +775,78 @@ pub struct List {
     pub position: i64,
     pub is_default: bool,
     pub updated_ms: i64,
+    /// Its board columns, in display order (none: it has no board).
+    pub columns: Vec<Column>,
 }
 
 impl List {
     pub fn wire(&self) -> Value {
         json!({"id": self.id, "space_id": self.space_id, "name": self.name, "position": self.position,
-               "default": self.is_default, "updated_ms": self.updated_ms})
+               "default": self.is_default, "updated_ms": self.updated_ms, "columns": self.columns_wire()})
     }
+
+    /// `[{id, name}]`, in display order.
+    pub fn columns_wire(&self) -> Value {
+        Value::Array(
+            self.columns
+                .iter()
+                .map(|column| json!({"id": column.id, "name": column.name}))
+                .collect(),
+        )
+    }
+
+    fn has_column(&self, id: &str) -> bool {
+        self.columns.iter().any(|column| column.id == id)
+    }
+}
+
+/// Columns as kept: each name trimmed and at most `COLUMN_NAME_MAX` characters (an empty one is dropped), each id
+/// at most `COLUMN_ID_MAX` characters and once (a later column with the same id is dropped), a new id from the hub
+/// for one with none, at most `COLUMNS_MAX`. Not a list: `None`.
+pub fn clean_columns(value: &Value) -> Option<Vec<Column>> {
+    let Value::Array(items) = value else {
+        return None;
+    };
+    let mut kept: Vec<Column> = Vec::new();
+    for item in items {
+        let Some(item) = item.as_object() else { continue };
+        let name = py::clean(
+            item.get("name").and_then(Value::as_str).unwrap_or_default(),
+            COLUMN_NAME_MAX,
+        );
+        if name.is_empty() {
+            continue;
+        }
+        let id = py::clean(
+            item.get("id").and_then(Value::as_str).unwrap_or_default(),
+            COLUMN_ID_MAX,
+        );
+        let id = if id.is_empty() { crate::random::id() } else { id };
+        if kept.iter().any(|column| column.id == id) {
+            continue;
+        }
+        if kept.len() == COLUMNS_MAX {
+            break;
+        }
+        kept.push(Column { id, name });
+    }
+    Some(kept)
+}
+
+/// Columns as the database keeps them (none, or not a list of them: none).
+fn columns_of_text(text: Option<String>) -> Vec<Column> {
+    let Some(Ok(Value::Array(items))) = text.map(|text| serde_json::from_str::<Value>(&text)) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            Some(Column {
+                id: item.get("id")?.as_str()?.to_string(),
+                name: item.get("name")?.as_str()?.to_string(),
+            })
+        })
+        .collect()
 }
 
 fn list_of(row: &Row) -> rusqlite::Result<List> {
@@ -781,7 +857,78 @@ fn list_of(row: &Row) -> rusqlite::Result<List> {
         position: row.get("position")?,
         is_default: row.get::<_, i64>("is_default")? != 0,
         updated_ms: row.get("updated_ms")?,
+        columns: columns_of_text(text_column(row, "columns")?),
     })
+}
+
+/// Gives `list` the columns `columns` and moves the live tasks whose column is gone to the first column left (or
+/// to none, with no column left), each bumped as a change: the tasks moved. The list itself is not written.
+fn set_columns(db: &Connection, list: &mut List, columns: Vec<Column>) -> Result<Vec<Task>> {
+    list.columns = columns;
+    let first = list.columns.first().map(|column| column.id.clone());
+    let mut moved = Vec::new();
+    let mut query = db.prepare("SELECT * FROM tasks WHERE list_id = ? AND deleted = 0 AND column_id IS NOT NULL")?;
+    let found: Vec<Task> = query.query_map([&list.id], task_of)?.collect::<rusqlite::Result<_>>()?;
+    for mut task in found {
+        if task.column_id.as_deref().is_some_and(|id| !list.has_column(id)) {
+            task.column_id = first.clone();
+            task.touched();
+            save(db, &task)?;
+            moved.push(task);
+        }
+    }
+    Ok(moved)
+}
+
+fn write_columns(db: &Connection, list: &List) -> Result<()> {
+    db.execute(
+        "UPDATE lists SET columns = ? WHERE id = ?",
+        params![list.columns_wire().to_string(), list.id],
+    )?;
+    Ok(())
+}
+
+/// A list changed: the list, and the tasks its change of columns moved to another column.
+#[derive(Clone, Debug)]
+pub struct ListChanged {
+    pub list: List,
+    pub moved: Vec<Task>,
+}
+
+/// Renames a list or gives it new columns (over the API): needs edit permission in its space. `columns` as
+/// `clean_columns` keeps them.
+pub fn update_list(
+    db: &Connection,
+    actor: &Actor,
+    id: &str,
+    name: Option<&str>,
+    columns: Option<&Value>,
+) -> Result<ListChanged> {
+    let mut list = list_row(db, id)?.ok_or(Error::NotFound("list"))?;
+    writable(db, actor, &list.space_id, "list")?;
+    if let Some(name) = name {
+        let name = py::clean(name, LIST_NAME_MAX);
+        if name.is_empty() {
+            return Err(invalid("name", "a name is needed"));
+        }
+        list.name = name;
+    }
+    let columns = columns
+        .map(|value| clean_columns(value).ok_or_else(|| invalid("columns", "a list of {id, name}")))
+        .transpose()?;
+    let tx = db.unchecked_transaction()?;
+    let moved = match columns {
+        Some(columns) => set_columns(&tx, &mut list, columns)?,
+        None => Vec::new(),
+    };
+    list.updated_ms = now_ms().max(list.updated_ms + 1);
+    tx.execute(
+        "UPDATE lists SET name = ?, updated_ms = ? WHERE id = ?",
+        params![list.name, list.updated_ms, list.id],
+    )?;
+    write_columns(&tx, &list)?;
+    tx.commit()?;
+    Ok(ListChanged { list, moved })
 }
 
 fn list_row(db: &Connection, id: &str) -> Result<Option<List>> {
@@ -826,7 +973,7 @@ pub fn list_lists(db: &Connection, actor: &Actor) -> Result<Vec<Value>> {
         let open: i64 = counts.query_row([&list.id], |row| row.get(0))?;
         out.push(json!({
             "id": list.id, "name": list.name, "space_id": list.space_id, "space_name": space_name,
-            "role": role.name(), "default": list.is_default, "open_tasks": open,
+            "role": role.name(), "default": list.is_default, "open_tasks": open, "columns": list.columns_wire(),
         }));
     }
     Ok(out)
@@ -855,6 +1002,7 @@ pub fn create_list(db: &Connection, actor: &Actor, name: &str, space: Option<&st
         position,
         is_default: false,
         updated_ms: now,
+        columns: Vec::new(),
     };
     db.execute(
         "INSERT INTO lists (id, space_id, name, position, is_default, created_ms, updated_ms) VALUES (?, ?, ?, ?, 0, ?, ?)",
@@ -914,6 +1062,8 @@ pub struct Task {
     pub assignees: Vec<String>,
     /// `{id, name, size, mime, created_ms, by}` each: kept by the hub, never put by a device.
     pub attachments: Vec<Value>,
+    /// Its board column: one of its list's columns, else `None` (shown in the first one).
+    pub column_id: Option<String>,
     pub version: i64,
 }
 
@@ -982,6 +1132,7 @@ fn task_of(row: &Row) -> rusqlite::Result<Task> {
         subtasks: json_column(row, "subtasks")?,
         assignees: string_column(row, "assignees")?,
         attachments: json_column(row, "attachments")?,
+        column_id: text_column(row, "column_id")?,
         version: int_column(row, "version")?.unwrap_or(1),
     })
 }
@@ -999,8 +1150,8 @@ fn save(db: &Connection, task: &Task) -> Result<()> {
     db.execute(
         "INSERT INTO tasks (id, title, done, done_at_ms, created_ms, updated_ms, deleted, due_ms, list_id, space_id, \
          created_by, note, due_date, due_time, plan_day, remind_at_ms, remind_sent_ms, remind_devices, version, \
-         remind_repeat, remind_by, pinned, tags, subtasks, assignees, attachments) \
-         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET \
+         remind_repeat, remind_by, pinned, tags, subtasks, assignees, attachments, column_id) \
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET \
          title = excluded.title, done = excluded.done, done_at_ms = excluded.done_at_ms, \
          updated_ms = excluded.updated_ms, deleted = 0, due_ms = excluded.due_ms, list_id = excluded.list_id, \
          space_id = excluded.space_id, note = excluded.note, due_date = excluded.due_date, \
@@ -1008,7 +1159,7 @@ fn save(db: &Connection, task: &Task) -> Result<()> {
          remind_sent_ms = excluded.remind_sent_ms, remind_devices = excluded.remind_devices, version = excluded.version, \
          remind_repeat = excluded.remind_repeat, remind_by = excluded.remind_by, pinned = excluded.pinned, \
          tags = excluded.tags, subtasks = excluded.subtasks, assignees = excluded.assignees, \
-         attachments = excluded.attachments",
+         attachments = excluded.attachments, column_id = excluded.column_id",
         params![
             task.id,
             task.title,
@@ -1035,6 +1186,7 @@ fn save(db: &Connection, task: &Task) -> Result<()> {
             json_text(task.subtasks.clone()),
             json_text(task.assignees.clone()),
             json_text(task.attachments.clone()),
+            task.column_id,
         ],
     )?;
     Ok(())
@@ -1063,6 +1215,7 @@ impl Task {
             "subtasks": self.subtasks,
             "assignee_ids": self.assignees,
             "attachments": self.attachments,
+            "column_id": self.column_id,
             "version": self.version,
         })
     }
@@ -1104,6 +1257,7 @@ impl Task {
             "subtasks": self.subtasks,
             "assignee_ids": self.assignees,
             "attachments": self.attachments,
+            "column_id": self.column_id,
             "created_at": utc(self.created_ms),
             "updated_at": utc(self.updated_ms),
             "version": self.version,
@@ -1360,6 +1514,8 @@ pub struct NewTask {
     pub tags: Option<Value>,
     pub subtasks: Option<Value>,
     pub assignees: Option<Value>,
+    /// One of the list's columns.
+    pub column_id: Option<String>,
 }
 
 impl NewTask {
@@ -1376,7 +1532,8 @@ impl NewTask {
             self.pinned,
             self.tags,
             self.subtasks,
-            self.assignees
+            self.assignees,
+            self.column_id
         ])
         .to_string();
         hex::encode(sha256(&SHA256, text.as_bytes()))
@@ -1468,6 +1625,11 @@ pub fn create_task(db: &Connection, actor: &Actor, clock: &Clock, new: &NewTask,
         }
     };
     writable(db, actor, &list.space_id, "list")?;
+    let column_id = new
+        .column_id
+        .as_deref()
+        .map(|id| column_field(db, &list.id, id))
+        .transpose()?;
     let due_date = date_field(clock, "due_date", new.due_date.as_deref())?;
     let due_time = time_field(new.due_time.as_deref())?;
     if due_time.is_some() && due_date.is_none() {
@@ -1508,6 +1670,7 @@ pub fn create_task(db: &Connection, actor: &Actor, clock: &Clock, new: &NewTask,
             Some(value) => assignees_field(db, &list.space_id, value)?,
             None => Vec::new(),
         },
+        column_id,
         version: 1,
         ..Task::default()
     };
@@ -1542,6 +1705,14 @@ fn repeat_field(value: Option<&str>) -> Result<Option<String>> {
     value
         .map(|text| valid_repeat(text).ok_or_else(|| invalid("reminder_repeat", "daily, weekly, monthly or yearly")))
         .transpose()
+}
+
+/// `id`, if it is one of the columns of the list `list_id`.
+fn column_field(db: &Connection, list_id: &str, id: &str) -> Result<String> {
+    match list_row(db, list_id)? {
+        Some(list) if list.has_column(id) => Ok(id.to_string()),
+        _ => Err(invalid("column_id", "not a column of the task's list")),
+    }
 }
 
 /// A field of a change: left as it is, cleared, or set.
@@ -1580,6 +1751,8 @@ pub struct Patch {
     pub tags: Option<Value>,
     pub subtasks: Option<Value>,
     pub assignees: Option<Value>,
+    /// One of the list's columns; `null` clears.
+    pub column_id: Change<String>,
 }
 
 pub struct Changed {
@@ -1744,6 +1917,9 @@ pub fn update_task(
         writable(db, actor, &list.space_id, "list")?;
         task.list_id = list.id;
         task.space_id = list.space_id;
+        if task.list_id != before.list_id {
+            task.column_id = None;
+        }
     }
     let date = match &patch.due_date {
         Change::Keep => task.due_date.clone(),
@@ -1791,6 +1967,11 @@ pub fn update_task(
     }
     if let Some(assignees) = &patch.assignees {
         task.assignees = assignees_field(db, &task.space_id, assignees)?;
+    }
+    match &patch.column_id {
+        Change::Keep => {}
+        Change::Clear => task.column_id = None,
+        Change::Set(id) => task.column_id = Some(column_field(db, &task.list_id, id)?),
     }
     finish(db, actor, &before, task)
 }
@@ -2009,6 +2190,16 @@ pub fn device_put(db: &Connection, user: &str, clock: &Clock, put: &Object) -> R
     {
         task.list_id = list.id;
         task.space_id = list.space_id;
+        // Its column was one of the old list's.
+        task.column_id = None;
+    }
+    if put.contains_key("column_id") {
+        // One of its list's columns, else none.
+        let wanted = put.get("column_id").and_then(Value::as_str);
+        task.column_id = match (wanted, list_row(db, &task.list_id)?) {
+            (Some(id), Some(list)) if list.has_column(id) => Some(id.to_string()),
+            _ => None,
+        };
     }
     if put.contains_key("due_date") {
         // A device of the Tasks screen: the date and time as they are.
@@ -2091,8 +2282,10 @@ pub fn device_delete(db: &Connection, user: &str, id: &str, updated: i64) -> Res
 
 /// A list made or renamed on a device of `user` (the device makes its id): kept if it is newer than what is kept
 /// and the person may change lists there. A new one goes to the space of their default list if
-/// `space_id` is missing or null, to `space_id` if it is theirs to change, and is dropped otherwise.
-pub fn device_list_put(db: &Connection, user: &str, put: &Object) -> Result<Option<List>> {
+/// `space_id` is missing or null, to `space_id` if it is theirs to change, and is dropped otherwise. With a
+/// `columns` array its columns become those (`clean_columns`), and the tasks of a column that is gone move to the
+/// first one left; without one (or with something else) they stay as they are.
+pub fn device_list_put(db: &Connection, user: &str, put: &Object) -> Result<Option<ListChanged>> {
     let id = py::cut(&py::text_of(put, "id", ""), 64);
     let name = py::clean(&py::text_of(put, "name", ""), LIST_NAME_MAX);
     if id.is_empty() || name.is_empty() {
@@ -2101,6 +2294,7 @@ pub fn device_list_put(db: &Connection, user: &str, put: &Object) -> Result<Opti
     let now = now_ms();
     let updated = py::int_or(put, "updated_ms", now).min(now + CLOCK_AHEAD_MS);
     let position = py::int(put.get("position"));
+    let columns = put.get("columns").and_then(clean_columns);
     let writes = |space: &str| -> Result<bool> { Ok(role(db, user, space)?.is_some_and(|role| role.writes())) };
     let kept = db
         .query_row("SELECT *, deleted AS gone FROM lists WHERE id = ?", [&id], |row| {
@@ -2121,11 +2315,18 @@ pub fn device_list_put(db: &Connection, user: &str, put: &Object) -> Result<Opti
         list.name = name;
         list.position = position.unwrap_or(list.position);
         list.updated_ms = updated;
-        db.execute(
+        let tx = db.unchecked_transaction()?;
+        let moved = match columns {
+            Some(columns) => set_columns(&tx, &mut list, columns)?,
+            None => Vec::new(),
+        };
+        tx.execute(
             "UPDATE lists SET name = ?, position = ?, updated_ms = ? WHERE id = ?",
             params![list.name, list.position, list.updated_ms, list.id],
         )?;
-        return Ok(Some(list));
+        write_columns(&tx, &list)?;
+        tx.commit()?;
+        return Ok(Some(ListChanged { list, moved }));
     }
     let space = match put.get("space_id") {
         // Missing or null (what phones send for a list made on them): the person's default space.
@@ -2148,12 +2349,25 @@ pub fn device_list_put(db: &Connection, user: &str, put: &Object) -> Result<Opti
         position,
         is_default: false,
         updated_ms: updated,
+        columns: columns.unwrap_or_default(),
     };
     db.execute(
-        "INSERT INTO lists (id, space_id, name, position, is_default, created_ms, updated_ms) VALUES (?, ?, ?, ?, 0, ?, ?)",
-        params![list.id, list.space_id, list.name, list.position, now, list.updated_ms],
+        "INSERT INTO lists (id, space_id, name, position, is_default, created_ms, updated_ms, columns) \
+         VALUES (?, ?, ?, ?, 0, ?, ?, ?)",
+        params![
+            list.id,
+            list.space_id,
+            list.name,
+            list.position,
+            now,
+            list.updated_ms,
+            list.columns_wire().to_string()
+        ],
     )?;
-    Ok(Some(list))
+    Ok(Some(ListChanged {
+        list,
+        moved: Vec::new(),
+    }))
 }
 
 /// A list deleted, with what went with it: for the devices of its space, and the attachments' files to remove.

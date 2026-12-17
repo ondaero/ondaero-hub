@@ -17,6 +17,10 @@
 - Lists can be deleted, with all their tasks (and the tasks' comments, files and plan entries): from a device
   (`list` `op: "delete"`, answered with `list_result`; `team_capabilities.list_delete`), REST
   `DELETE /api/v1/lists/{id}` and MCP `delete_list`. Owners and editors only; never a person's default list.
+- Board columns, kept on the hub: a list's `columns` (`[{id, name}]`, at most 12) and a task's `column_id`, on
+  the socket (`team_capabilities.board_columns`), REST (`PATCH /api/v1/lists/{id}`, `column_id` on tasks) and MCP
+  (`update_list`, `column_id` in `create_task` and `update_task`). A list put without `columns` keeps them; the
+  tasks of a deleted column move to the first column left. Migration 8.
 - `PUT /api/v1/spaces/{space}/members/{person}` puts in only people who already share a space with the owner;
   anyone else is not found.
 

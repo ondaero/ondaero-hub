@@ -38,6 +38,11 @@ front (Caddy, nginx, a Cloudflare Tunnel), keep `API_BIND=127.0.0.1`, and set `P
   comments, files and personal plan entries, for everyone in the space. Owners and editors may; a viewer gets
   `403`. A person's default list, `Tasks`, is never deleted (`422`, code `default_list`). A list that is already
   gone, or one the caller does not see, answers `204` as well.
+- A list may have **board columns**, `columns: [{id, name}]` in display order (`[]`: none). `GET /lists` shows them;
+  `PATCH /lists/{id}` (MCP `update_list(list_id, name?, columns?)`) renames the list or replaces all its columns.
+  Names are trimmed and cut to 40 characters and empty ones dropped, at most 12 are kept, a repeated id drops the
+  later column, and a column with no id gets one from the hub. Owners and editors may; a viewer gets `403`. The
+  tasks of a column that is gone move to the first column left (or to none), each as a change of the task.
 - A **task** is in one list. It has a title, a note, a status (`open`/`done`), and three things kept apart:
   - **`due`**: a date (`YYYY-MM-DD`), with a time (`HH:MM`) or without one. A date is a calendar date: it never
     moves with a time zone.
@@ -59,6 +64,8 @@ front (Caddy, nginx, a Cloudflare Tunnel), keep `API_BIND=127.0.0.1`, and set `P
   - `tags`: up to 20, each up to 32 characters;
   - `subtasks`: up to 100 steps, `{id, title, done, position}`;
   - `assignee_ids`;
+  - `column_id`: its board column, one of its list's `columns` (another is `422`), or `null`. Moved to another
+    list without one, a task has none;
   - `attachments`, files kept by the hub (devices put them; see `docs/protocol.md`).
 
   A note may be 60,000 characters long.
@@ -132,6 +139,7 @@ H=http://127.0.0.1:47803/api/v1; T="Authorization: Bearer $TOKEN"; J="Content-Ty
 
 curl -s -H "$T" $H/lists                                  # lists, and today's date and weekday here
 curl -s -H "$T" -H "$J" $H/lists -d '{"name": "Work projects"}'
+curl -s -X PATCH -H "$T" -H "$J" $H/lists/<list> -d '{"columns": [{"name": "To do"}, {"name": "Done"}]}'
 curl -s -X DELETE -H "$T" $H/lists/<list>                # the list and all its tasks (204)
 
 # A task; the same Idempotency-Key and body again within a day gives back the same task (200, not 201).
@@ -170,11 +178,12 @@ Tools:
 | Tool | Arguments |
 |---|---|
 | `list_lists` | none |
+| `update_list` | `list_id`, `name`, `columns` (all of them, in order; keep an `id` to keep that column) |
 | `delete_list` | `list_id`: the list and all its tasks go (never a person's default list) |
 | `list_people` | none: the caller, their spaces and the people in them |
 | `list_tasks` | `list_id`, `status`, `due_from`, `due_to`, `my_day`, `query`, `tag`, `pinned`, `assignee`, `sort`, `limit`, `cursor` |
 | `get_task` | `task_id` |
-| `create_task` | `title`, `note`, `list_id` or `list_name`, `due_date`, `due_time`, `my_day`, `reminder_at`, `reminder_repeat`, `pinned`, `tags`, `subtasks`, `assignee_ids`, `request_id` |
+| `create_task` | `title`, `note`, `list_id` or `list_name`, `due_date`, `due_time`, `my_day`, `reminder_at`, `reminder_repeat`, `pinned`, `tags`, `subtasks`, `assignee_ids`, `column_id`, `request_id` |
 | `update_task` | `task_id`, `expected_version`, and the fields to change (`null` clears) |
 | `complete_task`, `reopen_task` | `task_id` |
 | `set_my_day` | `task_id`, `date` (`null` takes it out) |

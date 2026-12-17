@@ -296,9 +296,22 @@ fn tools() -> Vec<Value> {
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false},
         }),
         json!({
+            "name": "update_list",
+            "description": "Renames a list or sets its board columns. columns replaces all of them, in display order: keep a column's id to keep it (and its tasks); one without an id is new. Names are cut to 40 characters, at most 12 columns. The tasks of a column left out move to the first column given (or to none). Needs edit permission in the list's space.",
+            "inputSchema": {"type": "object", "properties": {
+                "list_id": string("List id, from list_lists."),
+                "name": string("A new name."),
+                "columns": {"type": "array", "maxItems": tasks::COLUMNS_MAX, "items": {"type": "object", "required": ["name"], "properties": {
+                    "id": {"type": "string", "maxLength": tasks::COLUMN_ID_MAX, "description": "The column's id from list_lists; leave it out for a new column."},
+                    "name": {"type": "string", "maxLength": tasks::COLUMN_NAME_MAX}}},
+                    "description": "All its columns, in display order."},
+            }, "required": ["list_id"], "additionalProperties": false},
+            "annotations": write(true),
+        }),
+        json!({
             "name": "list_lists",
             "title": "List lists",
-            "description": "The lists the person can see, with their ids, spaces, the person's role and the open task count; and today's date and weekday in the hub's time zone.",
+            "description": "The lists the person can see, with their ids, spaces, the person's role, the open task count and board columns; and today's date and weekday in the hub's time zone.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
             "annotations": read,
         }),
@@ -408,6 +421,7 @@ fn tools() -> Vec<Value> {
                     "tags": tags(),
                     "subtasks": subtasks(),
                     "assignee_ids": assignees(),
+                    "column_id": string("Its board column: the id of one of the list's columns (from list_lists)."),
                     "request_id": string("Your id for this request: the same one again gives back the same task."),
                 },
                 "required": ["title"],
@@ -436,6 +450,7 @@ fn tools() -> Vec<Value> {
                     "tags": tags(),
                     "subtasks": subtasks(),
                     "assignee_ids": assignees(),
+                    "column_id": nullable("Move it to this board column of its list (from list_lists), or null for none. When list_id moves it to another list without column_id, it has none."),
                 },
                 "required": ["task_id", "expected_version"],
                 "additionalProperties": false,
@@ -501,6 +516,11 @@ fn call(api: &Api, actor: &Actor, params: &Object) -> Result<Value, Failure> {
         "list_spaces" => ops::only(&args, &[]).and_then(|()| ops::spaces(api, actor)),
         "create_space" => ops::create_space(api, actor, &args),
         "create_list" => ops::create_list(api, actor, &args),
+        "update_list" => ops::required(&args, "list_id").and_then(|id| {
+            let mut fields = args.clone();
+            fields.remove("list_id");
+            ops::update_list(api, actor, &id, &fields)
+        }),
         "delete_list" => ops::only(&args, &["list_id"])
             .and_then(|()| ops::required(&args, "list_id"))
             .and_then(|id| ops::delete_list(api, actor, &id))

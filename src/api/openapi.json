@@ -69,6 +69,7 @@
           "tags": {"$ref": "#/components/schemas/Tags"},
           "subtasks": {"$ref": "#/components/schemas/Subtasks"},
           "assignee_ids": {"$ref": "#/components/schemas/Assignees"},
+          "column_id": {"type": ["string", "null"], "description": "Its board column: the id of one of its list's columns, or null (shown in the first column)."},
           "attachments": {"type": "array", "description": "Files on it (devices put them over /v1/tasks/{id}/attachments).", "items": {"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}, "size": {"type": "integer"}, "mime": {"type": "string"}, "created_ms": {"type": "integer"}, "by": {"type": "string"}}}},
           "created_at": {"type": "string", "format": "date-time"},
           "updated_at": {"type": "string", "format": "date-time"},
@@ -101,7 +102,8 @@
           "pinned": {"type": "boolean"},
           "tags": {"$ref": "#/components/schemas/Tags"},
           "subtasks": {"$ref": "#/components/schemas/Subtasks"},
-          "assignee_ids": {"$ref": "#/components/schemas/Assignees"}
+          "assignee_ids": {"$ref": "#/components/schemas/Assignees"},
+          "column_id": {"type": "string", "description": "One of the list's columns (from GET /lists); any other is 422."}
         }
       },
       "TaskChange": {
@@ -120,7 +122,8 @@
           "pinned": {"type": "boolean"},
           "tags": {"$ref": "#/components/schemas/Tags"},
           "subtasks": {"$ref": "#/components/schemas/Subtasks"},
-          "assignee_ids": {"$ref": "#/components/schemas/Assignees"}
+          "assignee_ids": {"$ref": "#/components/schemas/Assignees"},
+          "column_id": {"type": ["string", "null"], "description": "One of its list's columns (any other is 422), or null for none. A change of list_id without it leaves the task with none."}
         }
       }
     },
@@ -154,7 +157,7 @@
       "delete": {"summary": "Takes the person out (owners; or the person leaves). A space keeps one owner; a person keeps their own space.", "responses": {"204": {"description": "Gone"}, "403": {"$ref": "#/components/responses/Problem"}, "422": {"$ref": "#/components/responses/Problem"}}}
     },
     "/lists": {
-      "get": {"summary": "The lists the person sees, with today's date in the hub's time zone", "responses": {"200": {"description": "{lists, today}"}}},
+      "get": {"summary": "The lists the person sees, with today's date in the hub's time zone", "responses": {"200": {"description": "{lists: [{id, name, space_id, space_name, role, default, open_tasks, columns: [{id, name}]}], today}"}}},
       "post": {
         "summary": "A new list (tasks:write)",
         "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}, "space_id": {"type": "string"}}}}}},
@@ -163,6 +166,14 @@
     },
     "/lists/{id}": {
       "parameters": [{"$ref": "#/components/parameters/id"}],
+      "patch": {
+        "summary": "Renames the list or sets its board columns (owners and editors of its space; tasks:write). columns replaces them all, in display order: names are trimmed and cut to 40 characters and empty ones dropped, at most 12 are kept, a repeated id drops the later column, and one with no id gets one from the hub. The tasks of a column that is gone move to the first column left (or to none); the space's devices hear of them, then of the list",
+        "requestBody": {"content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "properties": {
+          "name": {"type": "string"},
+          "columns": {"type": "array", "items": {"type": "object", "required": ["name"], "properties": {"id": {"type": "string", "maxLength": 64}, "name": {"type": "string", "maxLength": 40}}}}
+        }}}}},
+        "responses": {"200": {"description": "{id, name, space_id, columns: [{id, name}]}"}, "403": {"$ref": "#/components/responses/Problem"}, "404": {"$ref": "#/components/responses/Problem"}, "422": {"$ref": "#/components/responses/Problem"}}
+      },
       "delete": {
         "summary": "Deletes the list and every task in it, with their comments, files and personal plan entries (owners and editors of its space; tasks:write). A list already gone, or not visible to the caller, answers 204 too. A person's default list is never deleted: 422 with error.code default_list",
         "responses": {"204": {"description": "Deleted, or nothing to delete"}, "403": {"$ref": "#/components/responses/Problem"}, "422": {"$ref": "#/components/responses/Problem"}}

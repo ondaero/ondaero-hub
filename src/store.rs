@@ -267,7 +267,7 @@ impl Store {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 7] = [
+const MIGRATIONS: [&str; 8] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -420,6 +420,9 @@ const MIGRATIONS: [&str; 7] = [
         UNIQUE(issuer,person_id)
     );
     ",
+    // 8: board columns: a list's columns (a JSON array of `{id, name}`, in display order) and a task's column.
+    // Its columns are added by `board_columns`, each only if it is not there yet.
+    "",
 ];
 
 fn migrate(db: &Connection) -> Result<()> {
@@ -428,7 +431,11 @@ fn migrate(db: &Connection) -> Result<()> {
         db.execute_batch("BEGIN IMMEDIATE")?;
         let applied = db
             .execute_batch(migration)
-            .and_then(|()| if number == 0 { first_owner(db) } else { Ok(()) })
+            .and_then(|()| match number {
+                0 => first_owner(db),
+                7 => board_columns(db),
+                _ => Ok(()),
+            })
             .and_then(|()| db.execute_batch(&format!("PRAGMA user_version = {}", number + 1)));
         match applied {
             Ok(()) => db.execute_batch("COMMIT")?,
@@ -468,6 +475,18 @@ fn first_owner(db: &Connection) -> Result<()> {
         "UPDATE tasks SET list_id = ?, space_id = ?, created_by = ?",
         params![list, space, user],
     )?;
+    Ok(())
+}
+
+/// Migration 8: `lists.columns` and `tasks.column_id`, each added only if it is missing, so the step never fails on
+/// a file that has them already. Hubs before it leave both as they are.
+fn board_columns(db: &Connection) -> Result<()> {
+    if !columns(db, "lists")?.iter().any(|name| name == "columns") {
+        db.execute("ALTER TABLE lists ADD COLUMN columns TEXT NOT NULL DEFAULT '[]'", [])?;
+    }
+    if !columns(db, "tasks")?.iter().any(|name| name == "column_id") {
+        db.execute("ALTER TABLE tasks ADD COLUMN column_id TEXT", [])?;
+    }
     Ok(())
 }
 

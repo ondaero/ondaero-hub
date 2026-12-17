@@ -1,0 +1,493 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Board columns: a list's columns and a task's column, on the socket, over REST and in the database.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use common::{Client, SETUP, TestHub, Ws};
+use ondaero_hub::store::{Store, now_ms};
+use ondaero_hub::tasks;
+use serde_json::{Value, json};
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures")
+}
+
+/// A device of `person` (none: the hub's first one), connected, with its welcome.
+async fn device_of(hub: &TestHub, name: &str, person: Option<&str>) -> (Ws, Value) {
+    let client = hub.plain();
+    let token = client.register(name, "phone").await;
+    if let Some(person) = person {
+        let (ws, welcome) = client.connect_ws(&token).await;
+        let id = welcome["you"]["id"].as_str().unwrap().to_string();
+        ws.close().await;
+        let mut st = hub.hub.lock();
+        st.store
+            .connection()
+            .execute("UPDATE devices SET user_id = ? WHERE id = ?", [person, &id])
+            .unwrap();
+        st.devices.get_mut(&id).unwrap().user_id = person.into();
+    }
+    client.connect_ws(&token).await
+}
+
+/// A new person who already shares a space with the hub's first person.
+fn teammate(hub: &TestHub, name: &str) -> String {
+    let st = hub.hub.lock();
+    let id = tasks::add_user(st.store.connection(), name).unwrap().0;
+    common::share_a_space(st.store.connection(), &st.store.first_user().unwrap(), &id);
+    id
+}
+
+fn token(hub: &TestHub, person: Option<&str>) -> String {
+    let st = hub.hub.lock();
+    let user = person.map_or_else(|| st.store.first_user().unwrap(), str::to_string);
+    tasks::add_token(st.store.connection(), &user, "test", true, None)
+        .unwrap()
+        .1
+}
+
+async fn call(client: &Client, method: &str, path: &str, token: &str, body: Option<Value>) -> common::Reply {
+    let headers = vec![
+        ("Authorization".to_string(), format!("Bearer {token}")),
+        ("Content-Type".to_string(), "application/json".to_string()),
+    ];
+    client
+        .send_with(method, path, &headers, body.map(|body| body.to_string().into_bytes()))
+        .await
+}
+
+/// `PATCH` a task at its current version.
+async fn edit(client: &Client, path: &str, token: &str, body: Option<Value>) -> common::Reply {
+    let version = call(client, "GET", path, token, None).await.json()["version"].clone();
+    let mut body = body.unwrap_or_else(|| json!({}));
+    body["version"] = version;
+    call(client, "PATCH", path, token, Some(body)).await
+}
+
+/// The next `kind` message that `check` accepts, passing over the others.
+async fn next_where(ws: &mut Ws, kind: &str, check: impl Fn(&Value) -> bool) -> Value {
+    loop {
+        let message = ws.next_of(kind).await;
+        if check(&message) {
+            return message;
+        }
+    }
+}
+
+/// Waits until the hub has handled everything `ws` sent before: it answers `comments` in turn.
+async fn settled(ws: &mut Ws) {
+    ws.send(json!({"t": "comments", "task_id": "none"})).await;
+    ws.next_of("comments").await;
+}
+
+fn column_ids(list: &Value) -> Vec<String> {
+    list["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|column| column["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A space "Team" of the hub's first person, with `bob` an editor and `carol` a viewer: its id.
+async fn team(api: &Client, owner: &str, bob: &str, carol: &str) -> String {
+    let space = call(api, "POST", "/api/v1/spaces", owner, Some(json!({"name": "Team"})))
+        .await
+        .json();
+    let space_id = space["id"].as_str().unwrap().to_string();
+    for (who, role) in [(bob, "editor"), (carol, "viewer")] {
+        let path = format!("/api/v1/spaces/{space_id}/members/{who}");
+        let put = call(api, "PUT", &path, owner, Some(json!({"role": role}))).await;
+        assert_eq!(put.status, 200, "{}", put.text());
+    }
+    space_id
+}
+
+/// The migration adds `lists.columns` and `tasks.column_id` to a file with data, leaves the data as it was, and
+/// does no harm on a file that has them already.
+#[test]
+fn a_database_with_data_gets_board_columns() {
+    for fixture in ["sync.db", "sync-old.db"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync.db");
+        std::fs::copy(fixtures().join(fixture), &path).unwrap();
+        let before: i64 = {
+            let raw = rusqlite::Connection::open(&path).unwrap();
+            raw.query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
+                .unwrap()
+        };
+        let store = Store::open(&path).unwrap();
+        let db = store.connection();
+        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, 8, "{fixture}");
+        let user = store.first_user().unwrap();
+        let lists = tasks::lists_of(db, &user).unwrap();
+        assert!(!lists.is_empty());
+        for list in &lists {
+            assert!(list.columns.is_empty());
+            assert_eq!(list.wire()["columns"], json!([]));
+        }
+        let kept = tasks::tasks_of(db, &user).unwrap();
+        assert_eq!(kept.len() as i64, before, "{fixture}");
+        assert!(kept.iter().all(|task| task.column_id.is_none()));
+        assert!(kept.iter().all(|task| task.wire()["column_id"].is_null()));
+        // As a file where the step ran but was not counted: it runs again without failing, and loses nothing.
+        db.execute_batch("PRAGMA user_version = 7").unwrap();
+        db.execute("UPDATE lists SET columns = '[{\"id\":\"a\",\"name\":\"A\"}]'", [])
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let db = store.connection();
+        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, 8);
+        let lists = tasks::lists_of(db, &user).unwrap();
+        assert!(lists.iter().all(|list| list.columns
+            == vec![tasks::Column {
+                id: "a".into(),
+                name: "A".into()
+            }]));
+        assert_eq!(tasks::tasks_of(db, &user).unwrap().len() as i64, before);
+    }
+}
+
+/// Columns on the socket: cleaned, kept when a put has none, only by owners and editors; the tasks of a deleted
+/// column move to the first one left and are told before the list; a task's column is one of its list's.
+#[tokio::test]
+async fn columns_and_task_columns_on_the_socket() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let api = hub.api();
+    let owner = token(&hub, None);
+    let bob = teammate(&hub, "Bob");
+    let carol = teammate(&hub, "Carol");
+    let (mut pc, welcome) = device_of(&hub, "PC", None).await;
+    assert_eq!(welcome["team_capabilities"]["board_columns"], true);
+    assert!(
+        welcome["lists"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|list| list["columns"] == json!([]))
+    );
+    let default = welcome["lists"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|list| list["default"] == true)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let space = team(&api, &owner, &bob, &carol).await;
+    let (mut bob_phone, _) = device_of(&hub, "Bob's phone", Some(&bob)).await;
+    let (mut carol_phone, _) = device_of(&hub, "Carol's phone", Some(&carol)).await;
+
+    // A new list with columns: names trimmed and cut, empty ones dropped, a repeated id dropped, ids made for
+    // those with none, at most twelve.
+    let mut given = vec![
+        json!({"id": "todo", "name": "  To do  "}),
+        json!({"id": "todo", "name": "Again"}),
+        json!({"name": "Doing"}),
+        json!({"id": "", "name": "x".repeat(50)}),
+        json!({"id": "blank", "name": "   "}),
+        json!("not a column"),
+    ];
+    given.extend((0..12).map(|i| json!({"id": format!("c{i}"), "name": format!("C{i}")})));
+    let t0 = now_ms();
+    pc.send(
+        json!({"t": "list", "op": "put", "list": {"id": "board", "name": "Board", "space_id": space,
+                   "updated_ms": t0, "columns": given}}),
+    )
+    .await;
+    let made = next_where(&mut bob_phone, "list", |m| m["list"]["id"] == "board").await["list"].clone();
+    let ids = column_ids(&made);
+    assert_eq!(ids.len(), tasks::COLUMNS_MAX);
+    assert_eq!(&ids[0], "todo");
+    assert_eq!(made["columns"][0]["name"], "To do");
+    assert_eq!(made["columns"][1]["name"], "Doing");
+    assert_eq!(made["columns"][2]["name"], "x".repeat(40));
+    assert!(!ids[1].is_empty() && !ids[2].is_empty() && ids[1] != ids[2]);
+    assert_eq!(&ids[3..], ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"]);
+    let doing = ids[1].clone();
+
+    // A put without `columns` (an older client renaming it) keeps them.
+    pc.send(json!({"t": "list", "op": "put", "list": {"id": "board", "name": "Board 2", "updated_ms": t0 + 1}}))
+        .await;
+    let renamed = next_where(&mut bob_phone, "list", |m| m["list"]["name"] == "Board 2").await["list"].clone();
+    assert_eq!(renamed["columns"], made["columns"]);
+
+    // Tasks: a column of the list is kept, another becomes null, none given stays none.
+    for (id, column) in [("t-1", json!("c3")), ("t-2", json!("nope")), ("t-3", json!("c8"))] {
+        pc.send(
+            json!({"t": "task", "op": "put", "task": {"id": id, "title": id, "list_id": "board",
+                       "created_ms": t0, "updated_ms": t0, "column_id": column}}),
+        )
+        .await;
+    }
+    let mut seen = std::collections::HashMap::new();
+    while seen.len() < 3 {
+        let task = bob_phone.next_of("task").await["task"].clone();
+        seen.insert(task["id"].as_str().unwrap().to_string(), task);
+    }
+    assert_eq!(seen["t-1"]["column_id"], "c3");
+    assert_eq!(seen["t-2"]["column_id"], Value::Null);
+    assert_eq!(seen["t-3"]["column_id"], "c8");
+    // A put without `column_id` keeps the column.
+    pc.send(json!({"t": "task", "op": "put", "task": {"id": "t-1", "title": "t-1 again", "updated_ms": t0 + 1}}))
+        .await;
+    let again = next_where(&mut bob_phone, "task", |m| m["task"]["title"] == "t-1 again").await;
+    assert_eq!(again["task"]["column_id"], "c3");
+
+    // A viewer's columns are ignored.
+    carol_phone
+        .send(
+            json!({"t": "list", "op": "put", "list": {"id": "board", "name": "Mine", "updated_ms": t0 + 5,
+                     "columns": []}}),
+        )
+        .await;
+    settled(&mut carol_phone).await;
+    let lists = call(&api, "GET", "/api/v1/lists", &owner, None).await.json();
+    let board = lists["lists"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|list| list["id"] == "board")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (board["name"].clone(), board["columns"].clone()),
+        (json!("Board 2"), made["columns"].clone())
+    );
+
+    // An editor deletes columns c3 and c8 (and others): their tasks move to the first column left, each bumped and
+    // told before the list.
+    let before = again["task"].clone();
+    bob_phone
+        .send(
+            json!({"t": "list", "op": "put", "list": {"id": "board", "name": "Board 2", "updated_ms": t0 + 10,
+                     "columns": [{"id": doing, "name": "Doing"}, {"id": "todo", "name": "To do"}]}}),
+        )
+        .await;
+    let mut moved = std::collections::HashMap::new();
+    while moved.len() < 2 {
+        let task = next_where(&mut pc, "task", |m| m["task"]["column_id"] == doing.as_str()).await["task"].clone();
+        moved.insert(task["id"].as_str().unwrap().to_string(), task);
+    }
+    assert!(moved.contains_key("t-1") && moved.contains_key("t-3"));
+    assert_eq!(
+        moved["t-1"]["version"].as_i64(),
+        before["version"].as_i64().map(|v| v + 1)
+    );
+    assert!(moved["t-1"]["updated_ms"].as_i64() > before["updated_ms"].as_i64());
+    let shrunk = next_where(&mut pc, "list", |m| m["list"]["id"] == "board").await["list"].clone();
+    assert_eq!(column_ids(&shrunk), [doing.clone(), "todo".to_string()]);
+    {
+        let st = hub.hub.lock();
+        let column: Option<String> = st
+            .store
+            .connection()
+            .query_row("SELECT column_id FROM tasks WHERE id = 't-2'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(column, None);
+    }
+
+    // A task moved to another list loses its column, unless the same put gives one of the new list's.
+    pc.send(
+        json!({"t": "list", "op": "put", "list": {"id": "other", "name": "Other", "space_id": space,
+                   "updated_ms": t0, "columns": [{"id": "x1", "name": "X"}]}}),
+    )
+    .await;
+    next_where(&mut bob_phone, "list", |m| m["list"]["id"] == "other").await;
+    pc.send(
+        json!({"t": "task", "op": "put", "task": {"id": "t-1", "title": "t-1", "list_id": "other",
+                   "updated_ms": now_ms() + 1}}),
+    )
+    .await;
+    let gone = next_where(&mut bob_phone, "task", |m| {
+        m["task"]["id"] == "t-1" && m["task"]["list_id"] == "other"
+    })
+    .await;
+    assert_eq!(gone["task"]["column_id"], Value::Null);
+    pc.send(
+        json!({"t": "task", "op": "put", "task": {"id": "t-3", "title": "t-3", "list_id": "other",
+                   "column_id": "x1", "updated_ms": now_ms() + 2}}),
+    )
+    .await;
+    let kept = next_where(&mut bob_phone, "task", |m| {
+        m["task"]["id"] == "t-3" && m["task"]["list_id"] == "other"
+    })
+    .await;
+    assert_eq!(kept["task"]["column_id"], "x1");
+    // A column of the old list, given with the move: none.
+    pc.send(
+        json!({"t": "task", "op": "put", "task": {"id": "t-3", "title": "t-3", "list_id": default,
+                   "column_id": "x1", "updated_ms": now_ms() + 3}}),
+    )
+    .await;
+    let home = next_where(&mut pc, "task", |m| {
+        m["task"]["id"] == "t-3" && m["task"]["list_id"] == default.as_str()
+    })
+    .await;
+    assert_eq!(home["task"]["column_id"], Value::Null);
+
+    // All columns deleted: their tasks have none.
+    pc.send(
+        json!({"t": "task", "op": "put", "task": {"id": "t-2", "title": "t-2", "column_id": "todo",
+                   "updated_ms": now_ms() + 4}}),
+    )
+    .await;
+    next_where(&mut bob_phone, "task", |m| {
+        m["task"]["id"] == "t-2" && m["task"]["column_id"] == "todo"
+    })
+    .await;
+    pc.send(
+        json!({"t": "list", "op": "put", "list": {"id": "board", "name": "Board 2", "updated_ms": now_ms() + 5,
+                   "columns": []}}),
+    )
+    .await;
+    let cleared = next_where(&mut bob_phone, "task", |m| m["task"]["id"] == "t-2").await;
+    assert_eq!(cleared["task"]["column_id"], Value::Null);
+    let empty = next_where(&mut bob_phone, "list", |m| m["list"]["id"] == "board").await;
+    assert_eq!(empty["list"]["columns"], json!([]));
+}
+
+/// Over REST: lists show their columns, `PATCH /api/v1/lists/{id}` sets them with the same rules, and tasks take
+/// `column_id` (one of their list's columns, else 422).
+#[tokio::test]
+async fn columns_over_rest() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let api = hub.api();
+    let owner = token(&hub, None);
+    let bob = teammate(&hub, "Bob");
+    let carol = teammate(&hub, "Carol");
+    let space = team(&api, &owner, &bob, &carol).await;
+    let (mut pc, _) = device_of(&hub, "PC", None).await;
+    let list = call(
+        &api,
+        "POST",
+        "/api/v1/lists",
+        &owner,
+        Some(json!({"name": "Board", "space_id": space})),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let path = format!("/api/v1/lists/{list}");
+
+    let patched = call(
+        &api,
+        "PATCH",
+        &path,
+        &owner,
+        Some(json!({"columns": [{"id": "todo", "name": " To do "}, {"name": "Done"}, {"id": "todo", "name": "x"}]})),
+    )
+    .await;
+    assert_eq!(patched.status, 200, "{}", patched.text());
+    let patched = patched.json();
+    assert_eq!(patched["columns"][0], json!({"id": "todo", "name": "To do"}));
+    assert_eq!(patched["columns"].as_array().unwrap().len(), 2);
+    let done = patched["columns"][1]["id"].as_str().unwrap().to_string();
+    let told = next_where(&mut pc, "list", |m| {
+        m["list"]["id"] == list.as_str() && m["list"]["columns"] != json!([])
+    })
+    .await;
+    assert_eq!(told["list"]["columns"], patched["columns"]);
+    let lists = call(&api, "GET", "/api/v1/lists", &owner, None).await.json();
+    let shown = lists["lists"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|shown| shown["id"] == list.as_str())
+        .unwrap()["columns"]
+        .clone();
+    assert_eq!(shown, patched["columns"]);
+
+    // Not a list of columns, and a viewer: refused.
+    let bad = call(&api, "PATCH", &path, &owner, Some(json!({"columns": "todo"}))).await;
+    assert_eq!(
+        (bad.status, bad.json()["error"]["field"].clone()),
+        (422, json!("columns"))
+    );
+    let viewer = call(
+        &api,
+        "PATCH",
+        &path,
+        &token(&hub, Some(&carol)),
+        Some(json!({"columns": []})),
+    )
+    .await;
+    assert_eq!(viewer.status, 403, "{}", viewer.text());
+
+    // Tasks take a column of their list.
+    let wrong = call(
+        &api,
+        "POST",
+        "/api/v1/tasks",
+        &owner,
+        Some(json!({"title": "A", "list_id": list, "column_id": "nope"})),
+    )
+    .await;
+    assert_eq!(
+        (wrong.status, wrong.json()["error"]["field"].clone()),
+        (422, json!("column_id"))
+    );
+    let made = call(
+        &api,
+        "POST",
+        "/api/v1/tasks",
+        &owner,
+        Some(json!({"title": "A", "list_id": list, "column_id": done})),
+    )
+    .await;
+    assert_eq!(made.status, 201, "{}", made.text());
+    let made = made.json();
+    assert_eq!(made["task"]["column_id"], done.as_str());
+    let task = made["task_id"].as_str().unwrap().to_string();
+    let task_path = format!("/api/v1/tasks/{task}");
+    let moved = edit(&api, &task_path, &owner, Some(json!({"column_id": "todo"}))).await;
+    assert_eq!(moved.json()["task"]["column_id"], "todo");
+
+    // Its column deleted over REST: it moves to the first one left, and the devices hear of it.
+    let version = moved.json()["version"].as_i64().unwrap();
+    let shrunk = call(
+        &api,
+        "PATCH",
+        &path,
+        &owner,
+        Some(json!({"name": "Board", "columns": [{"id": done, "name": "Done"}]})),
+    )
+    .await;
+    assert_eq!(shrunk.status, 200, "{}", shrunk.text());
+    let told = next_where(&mut pc, "task", |m| {
+        m["task"]["id"] == task.as_str() && m["task"]["version"].as_i64() == Some(version + 1)
+    })
+    .await;
+    assert_eq!(told["task"]["column_id"], done.as_str());
+    let got = call(&api, "GET", &task_path, &owner, None).await.json();
+    assert_eq!(got["column_id"], done.as_str());
+
+    // Null clears it; a move to another list without one clears it too.
+    let cleared = edit(&api, &task_path, &owner, Some(json!({"column_id": null}))).await;
+    assert_eq!(cleared.json()["task"]["column_id"], Value::Null);
+    edit(&api, &task_path, &owner, Some(json!({"column_id": done}))).await;
+    let other = call(
+        &api,
+        "POST",
+        "/api/v1/lists",
+        &owner,
+        Some(json!({"name": "Other", "space_id": space})),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let away = edit(&api, &task_path, &owner, Some(json!({"list_id": other}))).await;
+    assert_eq!(away.status, 200, "{}", away.text());
+    assert_eq!(away.json()["task"]["column_id"], Value::Null);
+    let elsewhere = edit(&api, &task_path, &owner, Some(json!({"column_id": done}))).await;
+    assert_eq!(elsewhere.status, 422, "{}", elsewhere.text());
+}

@@ -351,7 +351,8 @@ fn a_list_from_a_phone_with_a_null_space_is_kept() {
         &object(&json!({"id": "phone-list", "name": "Groceries", "space_id": null, "updated_ms": 1_000})),
     )
     .unwrap()
-    .expect("a new list with a null space is kept");
+    .expect("a new list with a null space is kept")
+    .list;
     assert_eq!(made.space_id, home);
     let renamed = tasks::device_list_put(
         db,
@@ -359,7 +360,8 @@ fn a_list_from_a_phone_with_a_null_space_is_kept() {
         &object(&json!({"id": "phone-list", "name": "Shopping", "space_id": null, "updated_ms": 2_000})),
     )
     .unwrap()
-    .expect("a rename with a null space is kept");
+    .expect("a rename with a null space is kept")
+    .list;
     assert_eq!(
         (renamed.name.as_str(), renamed.space_id.as_str()),
         ("Shopping", home.as_str())

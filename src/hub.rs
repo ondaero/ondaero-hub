@@ -757,7 +757,7 @@ impl Hub {
                         Some("put") => {
                             let kept = tasks::device_list_put(st.store.connection(), &device.user_id, &put);
                             if let Some(list) = logged(kept.map_err(db_error)) {
-                                self.list_changed(&st, &list);
+                                self.list_put(&st, &list);
                             }
                         }
                         Some("delete") => self.device_list_delete(&mut st, &device, &message),
@@ -1182,6 +1182,18 @@ impl Hub {
                 self.send_device(st, &device.id, &json!({"t": "task", "op": "put", "task": task.wire()}));
             }
         }
+    }
+
+    /// A list changed: first the tasks its change of columns moved (each a `task` put), then the list.
+    pub fn list_put(&self, st: &State, changed: &tasks::ListChanged) {
+        for task in &changed.moved {
+            self.send_space(
+                st,
+                &task.space_id,
+                &json!({"t": "task", "op": "put", "task": task.wire()}),
+            );
+        }
+        self.list_changed(st, &changed.list);
     }
 
     pub fn list_changed(&self, st: &State, list: &tasks::List) {

@@ -24,7 +24,10 @@ pub fn routes() -> Router<Arc<Api>> {
         .route("/api/v1/openapi.json", get(openapi))
         .route("/api/v1/me", get(me))
         .route("/api/v1/lists", get(lists).post(create_list))
-        .route("/api/v1/lists/{id}", axum::routing::delete(delete_list))
+        .route(
+            "/api/v1/lists/{id}",
+            axum::routing::patch(update_list).delete(delete_list),
+        )
         .route("/api/v1/people", get(people))
         .route("/api/v1/spaces", get(spaces).post(create_space))
         .route(
@@ -151,6 +154,15 @@ async fn create_list(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> An
     Ok(reply(
         StatusCode::CREATED,
         &ops::create_list(&api, &actor, &args).map_err(fail(&api))?,
+    ))
+}
+
+async fn update_list(State(api): Shared, headers: HeaderMap, Path(id): Path<String>, bytes: Bytes) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest)?;
+    let args = body(&bytes)?;
+    Ok(reply(
+        StatusCode::OK,
+        &ops::update_list(&api, &actor, &id, &args).map_err(fail(&api))?,
     ))
 }
 

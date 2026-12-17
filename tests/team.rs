@@ -692,7 +692,8 @@ async fn the_welcome_tells_what_the_hub_offers_this_device() {
         let (_ws, welcome, _) = device_of(&hub, "Device", who).await;
         assert_eq!(
             welcome["team_capabilities"],
-            json!({"team": true, "personal_plan": true, "list_delete": true, "invite_email": false, "assistant_chat": false})
+            json!({"team": true, "personal_plan": true, "list_delete": true, "board_columns": true, "invite_email": false,
+                   "assistant_chat": false})
         );
     }
 }

@@ -765,6 +765,7 @@ async fn mcp_follows_the_transport_rules() {
             "create_space",
             "create_list",
             "delete_list",
+            "update_list",
             "list_lists",
             "list_tasks",
             "list_people",

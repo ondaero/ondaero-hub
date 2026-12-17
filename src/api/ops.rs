@@ -91,6 +91,21 @@ pub fn create_list(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
     Ok(json!({"id": list.id, "name": list.name, "space_id": list.space_id}))
 }
 
+/// Renames a list or gives it new columns (`columns` replaces them all); the tasks of a column that is gone move to
+/// the first one left. The space's devices hear of those tasks and then of the list.
+pub fn update_list(api: &Api, actor: &Actor, id: &str, args: &Object) -> Result<Value> {
+    only(args, &["name", "columns"])?;
+    let name = match args.get("name") {
+        Some(Value::Null) => return Err(invalid("name", "a list keeps a name")),
+        _ => text(args, "name")?,
+    };
+    let st = api.hub.lock();
+    let changed = tasks::update_list(st.store.connection(), actor, id, name.as_deref(), args.get("columns"))?;
+    api.hub.list_put(&st, &changed);
+    let list = &changed.list;
+    Ok(json!({"id": list.id, "name": list.name, "space_id": list.space_id, "columns": list.columns_wire()}))
+}
+
 /// Deletes a list and its tasks; nothing to do (already gone, or not the caller's to see) is fine too.
 pub fn delete_list(api: &Api, actor: &Actor, id: &str) -> Result<()> {
     let mut st = api.hub.lock();
@@ -273,7 +288,7 @@ pub fn get_task(api: &Api, actor: &Actor, id: &str) -> Result<(Value, i64)> {
     })
 }
 
-pub const CREATE_FIELDS: [&str; 13] = [
+pub const CREATE_FIELDS: [&str; 14] = [
     "title",
     "note",
     "list_id",
@@ -287,6 +302,7 @@ pub const CREATE_FIELDS: [&str; 13] = [
     "tags",
     "subtasks",
     "assignee_ids",
+    "column_id",
 ];
 
 /// A new task: its answer, and whether it is an earlier one given back (the same request again).
@@ -315,6 +331,7 @@ pub fn create_task(api: &Api, actor: &Actor, args: &Object, key: Option<&str>) -
         tags: args.get("tags").cloned(),
         subtasks: args.get("subtasks").cloned(),
         assignees: args.get("assignee_ids").cloned(),
+        column_id: text(args, "column_id")?,
     };
     let created = tasks::create_task(db, actor, &clock, &new, key)?;
     if !created.replayed {
@@ -329,7 +346,7 @@ fn written(task: &tasks::Task, clock: &Clock, changed: bool) -> Value {
     json!({"task_id": task.id, "changed": changed, "version": task.version, "task": task.api(clock)})
 }
 
-pub const UPDATE_FIELDS: [&str; 12] = [
+pub const UPDATE_FIELDS: [&str; 13] = [
     "title",
     "note",
     "list_id",
@@ -342,6 +359,7 @@ pub const UPDATE_FIELDS: [&str; 12] = [
     "tags",
     "subtasks",
     "assignee_ids",
+    "column_id",
 ];
 
 pub fn patch_of(args: &Object, extra: &[&str]) -> Result<Patch> {
@@ -367,6 +385,7 @@ pub fn patch_of(args: &Object, extra: &[&str]) -> Result<Patch> {
         tags: args.get("tags").cloned(),
         subtasks: args.get("subtasks").cloned(),
         assignees: args.get("assignee_ids").cloned(),
+        column_id: Change::of(args, "column_id")?,
     })
 }
 
