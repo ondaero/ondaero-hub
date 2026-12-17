@@ -31,7 +31,15 @@ sudo systemctl enable --now ondaero-hub
 journalctl -u ondaero-hub   # the code of your first device
 ```
 
-`ondaero-hub devices` lists the devices in the hub's database.
+On the hub's computer, the program also manages what is in it:
+
+```sh
+ondaero-hub devices                     # the devices, as JSON
+ondaero-hub users                       # the people; ondaero-hub user add NAME adds one
+ondaero-hub token add --name X [--write] # a token for the tasks API and MCP (see below)
+ondaero-hub tokens                      # the tokens (never the tokens themselves); token revoke ID
+ondaero-hub signin-code [--write]       # a one-time code to connect an MCP client with OAuth
+```
 
 ### Build
 
@@ -53,8 +61,11 @@ cargo zigbuild --release --target aarch64-unknown-linux-musl
 ### Moving from the Python hub (0.6)
 
 The Rust hub uses the same database and certificate: stop the old service, put the program in place, change
-`ExecStart` to `/usr/local/bin/ondaero-hub`, start it. Devices keep their tokens, and their pins stay valid. The old
-program can go back the same way: nothing in the data changes shape.
+`ExecStart` to `/usr/local/bin/ondaero-hub`, start it. Devices keep their tokens, and their pins stay valid.
+
+**Back up the database first** (`sync.db`, with the service stopped). From 0.8 on, the hub adds people, spaces,
+the tasks' new fields and the API's tokens to it on its first start. An older hub can't use the changed database,
+so going back means that program and that backup together, and loses what changed since.
 
 ## Network
 
@@ -62,7 +73,7 @@ program can go back the same way: nothing in the data changes shape.
 |---|---|
 | 47801/tcp | devices (TLS) |
 | 47802/udp | devices find the hub on the local network |
-| 47800/tcp | only while devices move from protocol 1 (plain, see `docs/protocol.md`) |
+| 47800/tcp | protocol 1 (plain), only while devices move from it: closed with `ONDAERO_HUB_PLAIN=0` once every device is on 47801 (see `docs/protocol.md`) |
 | 47803/tcp | the tasks API and MCP, on 127.0.0.1 only (see [docs/api.md](docs/api.md)) |
 
 Away from home, devices reach the hub through a VPN you already use (WireGuard, Tailscale, NetBird…) or through a
@@ -82,7 +93,8 @@ All optional, as environment variables:
 | `ONDAERO_HUB_BIND` | every address | one address to listen on, such as `127.0.0.1` |
 | `ONDAERO_HUB_TOKEN_FILE` | `/etc/ondaero-hub/token` | only to move devices from protocol 1 (see `docs/protocol.md`) |
 | `ONDAERO_HUB_PHONE_FILE` | `/etc/ondaero-hub/phone-url` | protocol 1: the phone asked to reject a call |
-| `ONDAERO_HUB_PORT` | `47800` | protocol 1: the plain port, open while the token file is there |
+| `ONDAERO_HUB_PLAIN` | `1` while the token file is there | protocol 1: `0` closes the plain port and the old requests, and keeps the token file |
+| `ONDAERO_HUB_PORT` | `47800` | protocol 1: the plain port's number |
 | `ONDAERO_HUB_TZ` | the system's | the time zone of due times and "today" (IANA, such as `Europe/Kyiv`) |
 | `ONDAERO_HUB_API_PORT` | `47803` | the tasks API and MCP; `0` turns them off |
 | `ONDAERO_HUB_API_BIND` | `127.0.0.1` | its address: keep it local and put an HTTPS proxy in front for anything else |
@@ -91,6 +103,17 @@ All optional, as environment variables:
 | `RUST_LOG` | `info` | how much the log tells |
 
 `ISLE_HUB_*`, the names from before Ondaero, still work.
+
+## People, spaces and tasks
+
+A **person** has devices. A device belongs to the person the owner picked when letting it in; a hub from before
+0.8 keeps all its devices under its first person, `Owner`. A person's tasks are in **lists**, and lists are in
+**spaces**: each person has a space of their own, `Personal`, and a space can be shared with others as owners,
+editors or viewers. A device sees only its person's spaces.
+
+A task has a title, a note, a due date (with or without a time), a day in My day, its own reminder (once or
+repeating daily, weekly, monthly or yearly), a pin, tags, subtasks, assignees, files and comments. What they mean
+on the wire is in [docs/protocol.md](docs/protocol.md), under "Timer and tasks".
 
 ## Tasks API and MCP
 
@@ -127,7 +150,8 @@ The protocol: [docs/protocol.md](docs/protocol.md). The code:
 | `src/hub.rs` | the devices, their sockets and what they share; every change goes through it, under one lock |
 | `src/http/` | the HTTP side, one router each: `v1` (joining, devices), `ws` (the socket), `files`, `legacy` (protocol 1) |
 | `src/net.rs`, `src/identity.rs` | listening, TLS with the hub's own certificate |
-| `src/store.rs` | the SQLite file, the same tables as the Python hub's |
+| `src/store.rs` | the SQLite file: the Python hub's tables, and what 0.8 on added to them |
+| `src/tasks.rs`, `src/api/` | people, spaces, lists and tasks; the REST API and MCP over them |
 | `src/joining.rs`, `src/pomodoro.rs`, `src/discovery.rs` | invites and proofs, the timer, the local network |
 | `src/py.rs` | the Python hub's JSON text, `str()`, `int()` and `urlencode`, so devices get the same bytes |
 

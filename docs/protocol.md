@@ -212,4 +212,9 @@ socket.
 A hub that still has the old setup token (`ONDAERO_HUB_TOKEN_FILE`) also listens on the plain port 47800 and keeps
 `POST /v1/register` and the first hub's GET lines. A device that connects there gets `welcome.tls` and moves to
 TLS, pinning that fingerprint (the line it learnt it on was already authenticated by its own token). When every
-device moved, remove the token file: the plain port and the old requests close.
+device moved, set `ONDAERO_HUB_PLAIN=0` (or remove the token file): the plain port and the old requests close.
+
+`ONDAERO_HUB_PLAIN=0` keeps the token file, so a phone set up only by `ONDAERO_HUB_PHONE_FILE` (an automation, not
+the Ondaero app) can still be asked to reject a call. The Ondaero apps send the phone's notifications, calls and
+batteries as protocol 2 `event`s and device updates, and they leave the first hub's line alone while protocol 2 is
+up.
