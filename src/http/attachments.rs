@@ -67,7 +67,19 @@ async fn attachment_put(State(hub): State<AppState>, UrlPath(task_id): UrlPath<S
     let folder = folder(&hub)?;
     let room = {
         let st = hub.lock();
-        tasks::attachment_room(st.store.connection(), &device.user_id, &task_id).map_err(failure)?
+        // A cloud hub has no pool for everyone: each account's storage is its own.
+        let pool = if hub.is_cloud() {
+            u64::MAX
+        } else {
+            tasks::ATTACHMENTS_TOTAL
+        };
+        tasks::attachment_room_in(st.store.connection(), &device.user_id, &task_id, pool).map_err(failure)?
+    };
+    let room = match hub.cloud() {
+        Some(cloud) => room
+            .min(cloud.limits.file)
+            .min(super::files::storage_left(&hub, &device.user_id, cloud.limits.storage).await),
+        None => room,
     };
     let length = request
         .headers()

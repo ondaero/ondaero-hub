@@ -88,14 +88,20 @@ fn too_large(limit: u64, actual: u64) -> Failure {
 }
 
 async fn file_put(State(hub): State<AppState>, request: Request) -> Answer {
-    authorized(&hub, request.headers())?;
+    let device = authorized(&hub, request.headers())?;
     let folder = files_dir(hub.config.data_dir.as_deref())?;
     let scanned = folder.clone();
     let used = tokio::task::spawn_blocking(move || clean_files(&scanned, FILE_HOURS))
         .await
         .unwrap_or(0);
-    let room = FILES_TOTAL.saturating_sub(used);
-    let limit = FILE_MAX.min(room);
+    let mut room = FILES_TOTAL.saturating_sub(used);
+    let mut limit = FILE_MAX.min(room);
+    if let Some(cloud) = hub.cloud() {
+        // A cloud account's sent files and attachments share its storage.
+        let left = storage_left(&hub, &device.user_id, cloud.limits.storage).await;
+        limit = limit.min(cloud.limits.file).min(left);
+        room = room.min(left);
+    }
     let length = request
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -137,11 +143,19 @@ async fn file_put(State(hub): State<AppState>, request: Request) -> Answer {
             return Err(failure);
         }
     };
-    let mut named = path.into_os_string();
+    let mut named = path.clone().into_os_string();
     named.push(".name");
     tokio::fs::write(&named, name.as_bytes())
         .await
         .map_err(|_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR))?;
+    if hub.is_cloud() {
+        // Whose it is: only that account's devices fetch it.
+        let mut owner = path.into_os_string();
+        owner.push(".owner");
+        tokio::fs::write(&owner, device.user_id.as_bytes())
+            .await
+            .map_err(|_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR))?;
+    }
     Ok(json(&json!({"id": file_id, "name": name, "size": size})))
 }
 
@@ -168,13 +182,17 @@ async fn file_get(
     headers: HeaderMap,
     uri: Uri,
 ) -> Answer {
-    authorized(&hub, &headers)?;
+    let device = authorized(&hub, &headers)?;
     let plain: String = file_id.chars().filter(|ch| *ch != '-' && *ch != '_').collect();
     if plain.is_empty() || !plain.chars().all(char::is_alphanumeric) {
         return Err(Failure::status(StatusCode::NOT_FOUND));
     }
     let path = files_dir(hub.config.data_dir.as_deref())?.join(&file_id);
     if !path.is_file() {
+        return Err(Failure::status(StatusCode::NOT_FOUND));
+    }
+    if hub.is_cloud() && read(&path.with_file_name(format!("{file_id}.owner"))) != device.user_id {
+        // Another account's file is not known here.
         return Err(Failure::status(StatusCode::NOT_FOUND));
     }
     let name = read(&path.with_file_name(format!("{file_id}.name")));
@@ -217,6 +235,38 @@ async fn app_apk(State(hub): State<AppState>, headers: HeaderMap, uri: Uri) -> A
         HeaderValue::from_static("application/vnd.android.package-archive"),
     );
     Ok(response)
+}
+
+/// The bytes of the files `person` sent that are still kept (a cloud hub's `<id>.owner` names whose each is).
+pub fn owned_bytes(folder: &Path, person: &str) -> u64 {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let id = name.strip_suffix(".owner")?;
+            (read(&entry.path()) == person).then(|| std::fs::metadata(folder.join(id)).map_or(0, |meta| meta.len()))
+        })
+        .sum()
+}
+
+/// What is left of a cloud account's storage (`storage` bytes): its attachments and sent files take from it.
+pub async fn storage_left(hub: &AppState, person: &str, storage: u64) -> u64 {
+    let attachments = {
+        let st = hub.lock();
+        crate::hub::logged(crate::tasks::attachment_bytes(st.store.connection(), person).map_err(crate::hub::db_error))
+    };
+    let folder = hub.config.data_dir.as_deref().map(|data| data.join("files"));
+    let person = person.to_string();
+    let files = match folder {
+        Some(folder) => tokio::task::spawn_blocking(move || owned_bytes(&folder, &person))
+            .await
+            .unwrap_or(0),
+        None => 0,
+    };
+    storage.saturating_sub(attachments + files)
 }
 
 #[cfg(test)]

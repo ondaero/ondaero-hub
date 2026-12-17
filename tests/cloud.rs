@@ -1048,3 +1048,74 @@ async fn people_and_email_changes_are_scoped() {
     assert_eq!(refused.status, 422);
     assert_eq!(refused.json()["error"]["field"], "email");
 }
+
+// 9: each account's storage
+
+async fn put(client: &common::Client, path: &str, token: &str, size: usize) -> common::Reply {
+    client.request("POST", path, Some(token), Some(vec![7u8; size])).await
+}
+
+#[tokio::test]
+async fn files_are_their_account_s_and_storage_is_counted_per_account() {
+    let mut cloud = ondaero_hub::config::Cloud::new(common::CLOUD_URL);
+    cloud.limits.storage = 1000;
+    cloud.limits.file = 600;
+    let hub = TestHub::start_cloud_with(cloud).await;
+    let world = world(&hub).await;
+    let client = hub.client();
+    let (a, a2, b) = (&world.a.tokens[0], &world.a.tokens[1], &world.b.tokens[0]);
+    let sent = put(&client, "/v1/files?name=a.txt", a, 500).await;
+    assert_eq!(sent.status, 200, "{}", sent.text());
+    let id = sent.json()["id"].as_str().unwrap().to_string();
+    // A's other device fetches it; B's gets what an unknown id gets.
+    assert_eq!(client.get(&format!("/v1/files/{id}"), Some(a2)).await.status, 200);
+    let unknown = client.get("/v1/files/AAAAAAAAAAAAAAAAAAAAAAAA", Some(b)).await;
+    let tried = client.get(&format!("/v1/files/{id}"), Some(b)).await;
+    assert_eq!((tried.status, tried.body), (unknown.status, unknown.body));
+    assert_eq!(unknown.status, 404);
+    // One file at most 600 bytes; 1000 for the account in all.
+    assert_eq!(put(&client, "/v1/files?name=big", b, 601).await.status, 413);
+    assert_eq!(put(&client, "/v1/files?name=b", b, 600).await.status, 200);
+    assert_eq!(put(&client, "/v1/files?name=a2", a, 600).await.status, 413);
+    // Attachments take from the same storage.
+    let task = client
+        .post("/api/v1/tasks", Some(a), json!({"title": "with a file"}))
+        .await;
+    assert_eq!(task.status, 201, "{}", task.text());
+    let task = task.json()["task"]["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/tasks/{task}/attachments?name=f.bin");
+    let attached = put(&client, &path, a, 400).await;
+    assert_eq!(attached.status, 201, "{}", attached.text());
+    assert_eq!(put(&client, &path, a, 200).await.status, 413);
+    // B's attachment is B's own: A's use does not count for B.
+    let b_task = client
+        .post("/api/v1/tasks", Some(b), json!({"title": "b"}))
+        .await
+        .json()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let b_path = format!("/v1/tasks/{b_task}/attachments?name=f.bin");
+    assert_eq!(put(&client, &b_path, b, 400).await.status, 201);
+    let attachment = attached.json()["id"].as_str().unwrap().to_string();
+    let unknown = client.get("/v1/attachments/AAAAAAAAAAAAAAAAAAAAAAAA", Some(b)).await;
+    let tried = client.get(&format!("/v1/attachments/{attachment}"), Some(b)).await;
+    assert_eq!((tried.status, tried.body), (unknown.status, unknown.body));
+}
+
+#[tokio::test]
+async fn a_self_hosted_hub_still_shares_its_files() {
+    let hub = TestHub::start(None).await;
+    let world = world(&hub).await;
+    let client = hub.client();
+    let sent = put(&client, "/v1/files?name=a.txt", &world.a.tokens[0], 500).await;
+    let id = sent.json()["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        client
+            .get(&format!("/v1/files/{id}"), Some(&world.b.tokens[0]))
+            .await
+            .status,
+        200
+    );
+    assert!(!hub.path().join("files").join(format!("{id}.owner")).exists());
+}

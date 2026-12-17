@@ -2782,6 +2782,11 @@ pub const ATTACHMENTS_TOTAL: u64 = 2 * 1024 * 1024 * 1024;
 /// How much more may be put on the task by `user` (who must be able to change it): the least of one file's
 /// limit, the task's room and the hub's.
 pub fn attachment_room(db: &Connection, user: &str, task_id: &str) -> Result<u64> {
+    attachment_room_in(db, user, task_id, ATTACHMENTS_TOTAL)
+}
+
+/// As `attachment_room`, with the hub's pool `hub_total` (a cloud hub counts each account's storage instead).
+pub fn attachment_room_in(db: &Connection, user: &str, task_id: &str, hub_total: u64) -> Result<u64> {
     let task = get_task(db, &device_actor(user), task_id)?;
     if !role(db, user, &task.space_id)?.is_some_and(Role::writes) {
         return Err(Error::Forbidden("you only view this task's space".into()));
@@ -2800,7 +2805,7 @@ pub fn attachment_room(db: &Connection, user: &str, task_id: &str) -> Result<u64
         .max(0) as u64;
     Ok(ATTACHMENT_MAX
         .min(TASK_ATTACHMENTS_MAX.saturating_sub(on_task))
-        .min(ATTACHMENTS_TOTAL.saturating_sub(on_hub)))
+        .min(hub_total.saturating_sub(on_hub)))
 }
 
 /// A file put on a task (its bytes already kept under `id`): the task as it is now.
@@ -3083,4 +3088,15 @@ pub fn backfill_due(db: &Connection, clock: &Clock) -> Result<usize> {
         }
     }
     Ok(found.len())
+}
+
+/// The bytes of the attachments a person put (on a cloud hub: their account's storage, with their sent files).
+pub fn attachment_bytes(db: &Connection, person: &str) -> Result<u64> {
+    Ok(db
+        .query_row(
+            "SELECT COALESCE(SUM(size), 0) FROM attachments WHERE created_by = ?",
+            [person],
+            |row| row.get::<_, i64>(0),
+        )?
+        .max(0) as u64)
 }
