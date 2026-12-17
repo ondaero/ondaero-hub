@@ -212,6 +212,12 @@
         }
       }
     },
+    "/invites": {
+      "get": {"operationId":"listInvites","summary":"List current pending invitations addressed to the caller","responses":{"200":{"description":"Pending invitations"}}},
+      "post": {"operationId":"createInvite","summary":"Invite a registered person as editor or viewer","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"required":["space_id","person_id","role"],"properties":{"space_id":{"type":"string"},"person_id":{"type":"string"},"role":{"enum":["viewer","editor"]}}}}}},"responses":{"201":{"description":"Invitation created, no membership yet"},"403":{"description":"Caller lacks write scope or owner permission"}}}
+    },
+    "/invites/{id}/accept": {"parameters":[{"$ref":"#/components/parameters/id"}],"post":{"operationId":"acceptInvite","summary":"Accept an invitation addressed to the caller","responses":{"200":{"description":"Invitation accepted"},"404":{"description":"No live invitation for this caller"}}}},
+    "/invites/{id}": {"parameters":[{"$ref":"#/components/parameters/id"}],"delete":{"operationId":"revokeInvite","summary":"Revoke a pending invitation as the space owner","responses":{"204":{"description":"Invitation revoked"},"403":{"description":"Caller lacks owner permission"}}}},
     "/tasks/{id}/comments": {
       "parameters": [{"$ref":"#/components/parameters/id"}],
       "get": {"operationId":"listComments","summary":"List comments on a visible task","responses":{"200":{"description":"Comments, oldest first"},"404":{"description":"Task is not visible"}}},

@@ -761,6 +761,10 @@ async fn mcp_follows_the_transport_rules() {
             "list_lists",
             "list_tasks",
             "list_people",
+            "list_invites",
+            "create_invite",
+            "accept_invite",
+            "revoke_invite",
             "list_comments",
             "add_comment",
             "get_task",
@@ -1061,9 +1065,19 @@ async fn team_space_and_list_from_mcp_are_visible_to_rest_members_only() {
     let (space, error) = tool(&api, &owner, "create_space", json!({"name": "Build team"})).await;
     assert!(!error, "{space}");
     let space_id = space["id"].as_str().unwrap();
-    let roster = call(&api, "PUT", &format!("/api/v1/spaces/{space_id}/members/{member_id}"),
-        &owner, Some(json!({"role": "editor"})), &[]).await;
-    assert_eq!(roster.status, 200, "{}", roster.text());
+    let (invite, error) = tool(&api, &owner, "create_invite", json!({
+        "space_id": space_id, "person_id": member_id, "role": "editor"
+    })).await;
+    assert!(!error, "{invite}");
+    let invite_id = invite["id"].as_str().unwrap();
+    let (inbox, error) = tool(&api, &member, "list_invites", json!({})).await;
+    assert!(!error, "{inbox}");
+    assert_eq!(inbox["invites"], json!([invite]));
+    let (_, denied) = tool(&api, &outsider, "accept_invite", json!({"invite_id": invite_id})).await;
+    assert!(denied);
+    let joined = call(&api, "POST", &format!("/api/v1/invites/{invite_id}/accept"), &member, None, &[]).await;
+    assert_eq!(joined.status, 200, "{}", joined.text());
+    assert_eq!(joined.json()["joined"], true);
     let (list, error) = tool(&api, &member, "create_list", json!({"name": "Sprint", "space_id": space_id})).await;
     assert!(!error, "{list}");
     let list_id = list["id"].as_str().unwrap();

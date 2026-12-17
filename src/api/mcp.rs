@@ -330,6 +330,30 @@ fn tools() -> Vec<Value> {
             "annotations": read,
         }),
         json!({
+            "name": "list_invites",
+            "description": "List pending invites addressed to the signed-in person.",
+            "inputSchema": {"type":"object","properties":{},"additionalProperties":false},
+            "annotations": read,
+        }),
+        json!({
+            "name": "create_invite",
+            "description": "As space owner invite an existing Hub person as editor or viewer; they must accept.",
+            "inputSchema": {"type":"object","properties":{"space_id":string("Team space id."),"person_id":string("Recipient person id."),"role":{"type":"string","enum":["editor","viewer"]}},"required":["space_id","person_id","role"],"additionalProperties":false},
+            "annotations": write(false),
+        }),
+        json!({
+            "name": "accept_invite",
+            "description": "Accept an invite addressed to the signed-in person.",
+            "inputSchema": {"type":"object","properties":{"invite_id":string("Invitation id.")},"required":["invite_id"],"additionalProperties":false},
+            "annotations": write(true),
+        }),
+        json!({
+            "name": "revoke_invite",
+            "description": "As space owner revoke a pending invite, without removing members.",
+            "inputSchema": {"type":"object","properties":{"invite_id":string("Invitation id.")},"required":["invite_id"],"additionalProperties":false},
+            "annotations": {"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false},
+        }),
+        json!({
             "name": "list_comments",
             "description": "Read comments on a visible task.",
             "inputSchema": {"type":"object","properties":{"task_id":task_id},"required":["task_id"],"additionalProperties":false},
@@ -466,6 +490,17 @@ fn call(api: &Api, actor: &Actor, params: &Object) -> Result<Value, Failure> {
         "list_lists" => ops::only(&args, &[]).and_then(|()| ops::lists(api, actor)),
         "list_people" => ops::only(&args, &[]).and_then(|()| ops::spaces(api, actor)),
         "list_tasks" => ops::query_of(&args).and_then(|query| ops::list_tasks(api, actor, &query)),
+        "list_invites" => ops::only(&args, &[]).and_then(|()| ops::invite_list(api, actor)),
+        "create_invite" => ops::invite_create(api, actor, &args),
+        "accept_invite" | "revoke_invite" => (|| {
+            ops::only(&args, &["invite_id"])?;
+            let invite = ops::required(&args, "invite_id")?;
+            if name == "accept_invite" {
+                ops::invite_accept(api, actor, &invite)
+            } else {
+                ops::invite_revoke(api, actor, &invite)
+            }
+        })(),
         "list_comments" => task_id(&args, &[]).and_then(|id| ops::list_comments(api, actor, &id)),
         "add_comment" => task_id(&args, &["text"]).and_then(|id| {
             let mut fields = args.clone();

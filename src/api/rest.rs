@@ -30,6 +30,9 @@ pub fn routes() -> Router<Arc<Api>> {
             "/api/v1/spaces/{space}/members/{person}",
             put(set_member).delete(remove_member),
         )
+        .route("/api/v1/invites", get(invite_list).post(invite_create))
+        .route("/api/v1/invites/{id}/accept", post(invite_accept))
+        .route("/api/v1/invites/{id}", axum::routing::delete(invite_revoke))
         .route("/api/v1/tasks", get(list_tasks).post(create_task))
         .route("/api/v1/tasks/{id}", get(get_task).patch(update_task))
         .route("/api/v1/tasks/{id}/comments", get(list_comments).post(add_comment))
@@ -191,6 +194,26 @@ async fn create_task(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> An
     Ok(with_etag(response, &value))
 }
 
+async fn invite_list(State(api): Shared, headers: HeaderMap) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest)?;
+    Ok(reply(StatusCode::OK, &ops::invite_list(&api, &actor).map_err(fail(&api))?))
+}
+
+async fn invite_create(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest)?;
+    Ok(reply(StatusCode::CREATED, &ops::invite_create(&api, &actor, &body(&bytes)?).map_err(fail(&api))?))
+}
+
+async fn invite_accept(State(api): Shared, headers: HeaderMap, Path(id): Path<String>) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest)?;
+    Ok(reply(StatusCode::OK, &ops::invite_accept(&api, &actor, &id).map_err(fail(&api))?))
+}
+
+async fn invite_revoke(State(api): Shared, headers: HeaderMap, Path(id): Path<String>) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest)?;
+    ops::invite_revoke(&api, &actor, &id).map_err(fail(&api))?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
 async fn list_comments(State(api): Shared, headers: HeaderMap, Path(id): Path<String>) -> Answer {
     let actor = actor(&api, &headers, Door::Rest)?;
     let value = ops::list_comments(&api, &actor, &id).map_err(fail(&api))?;

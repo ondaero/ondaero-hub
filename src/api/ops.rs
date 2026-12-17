@@ -127,6 +127,36 @@ pub fn remove_member(api: &Api, actor: &Actor, space: &str, person: &str) -> Res
     Ok(())
 }
 
+pub fn invite_list(api: &Api, actor: &Actor) -> Result<Value> {
+    reading(api, |db, _| Ok(json!({"invites": tasks::space_invites(db, actor)?})))
+}
+
+pub fn invite_create(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
+    only(args, &["space_id", "person_id", "role"])?;
+    let space = required(args, "space_id")?;
+    let person = required(args, "person_id")?;
+    let role = required(args, "role")?;
+    let st = api.hub.lock();
+    let invite = tasks::create_space_invite(st.store.connection(), actor, &space, &person, &role)?;
+    api.hub.send_users(&st, &[person], &json!({"t":"team_invites_changed"}));
+    Ok(invite)
+}
+
+pub fn invite_accept(api: &Api, actor: &Actor, invite: &str) -> Result<Value> {
+    let st = api.hub.lock();
+    let (space, joined) = tasks::accept_space_invite(st.store.connection(), actor, invite)?;
+    if joined {
+        api.hub.member_put(&st, &space, &actor.user_id, true);
+    }
+    api.hub.send_users(&st, std::slice::from_ref(&actor.user_id), &json!({"t":"team_invites_changed"}));
+    Ok(json!({"space_id":space,"joined":joined}))
+}
+
+pub fn invite_revoke(api: &Api, actor: &Actor, invite: &str) -> Result<Value> {
+    let st = api.hub.lock();
+    tasks::revoke_space_invite(st.store.connection(), actor, invite)?;
+    Ok(json!({}))
+}
 pub fn list_comments(api: &Api, actor: &Actor, id: &str) -> Result<Value> {
     reading(api, |db, _| {
         let comments = tasks::comments_of(db, &actor.user_id, id)?.ok_or(tasks::Error::NotFound("task"))?;
