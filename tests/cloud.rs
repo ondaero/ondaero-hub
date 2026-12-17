@@ -392,3 +392,54 @@ async fn a_self_hosted_hub_still_shares_its_mesh() {
         .await;
     assert_eq!(renamed.status, 200);
 }
+
+// 4: the cloud listener
+
+#[tokio::test]
+async fn a_cloud_hub_serves_devices_and_the_api_on_one_plain_port() {
+    let hub = TestHub::start_cloud().await;
+    let client = hub.client();
+    let health = client.get("/healthz", None).await;
+    assert_eq!((health.status, health.text().as_str()), (200, "ok"));
+
+    let info = client.get("/v1/info", None).await.json();
+    assert_eq!(info["cloud"], true);
+    assert_eq!(info["signup"], true);
+    assert_eq!(info["url"], common::CLOUD_URL);
+    assert_eq!(info["port"], 443);
+    assert_eq!(info["fingerprint"], "");
+    assert_eq!(info["setup"], false);
+    assert_eq!(info["email_signin"], true);
+    assert!(hub.hub.first_invite(&mut hub.hub.lock()).is_none());
+
+    // No setup, no setup token, no first hub's requests.
+    for (method, path) in [
+        ("POST", "/v1/setup"),
+        ("POST", "/v1/register"),
+        ("GET", "/health"),
+        ("GET", "/note?token=x"),
+        ("GET", "/events?token=x"),
+        ("GET", "/phone?token=x"),
+    ] {
+        let reply = client.request(method, path, None, Some(b"{}".to_vec())).await;
+        assert_eq!(reply.status, 404, "{method} {path}");
+    }
+
+    // The API on the same port, with a device's token.
+    let person = common::account(&hub, "a@example.test");
+    let (token, _) = common::device_for(&hub, &person, "A's PC", "windows", "owner");
+    let me = client.get("/api/v1/me", Some(&token)).await;
+    assert_eq!(me.status, 200, "{}", me.text());
+    assert_eq!(me.json()["user"]["email"], "a@example.test");
+    let missing = client.get("/api/v1/nothing", Some(&token)).await;
+    assert_eq!(
+        (missing.status, missing.json()["error"]["code"].clone()),
+        (404, json!("not_found"))
+    );
+    assert_eq!(client.get("/nothing", None).await.status, 404);
+
+    // The socket over plain HTTP; no TLS to move to.
+    let (_ws, welcome) = client.connect_ws(&token).await;
+    assert_eq!(welcome["tls"], Value::Null);
+    assert_eq!(welcome["me"]["person_id"], person.as_str());
+}

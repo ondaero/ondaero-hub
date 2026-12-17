@@ -31,7 +31,7 @@ pub type AppState = Arc<Hub>;
 
 pub fn router(hub: Arc<Hub>) -> Router {
     Router::new()
-        .merge(v1::routes())
+        .merge(v1::routes(false))
         .merge(ws::routes())
         .merge(files::routes())
         .merge(attachments::routes())
@@ -39,6 +39,28 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .fallback(|| async { Failure::status(StatusCode::NOT_FOUND) })
         .layer(DefaultBodyLimit::max(BODY_MAX))
         .with_state(hub)
+}
+
+/// A cloud hub's device side, without a fallback (it is merged with the API's routes): no first-hub requests, no
+/// setup or setup token, and `/healthz` for the platform.
+pub fn cloud_routes(hub: Arc<Hub>) -> Router {
+    Router::new()
+        .merge(v1::routes(true))
+        .merge(ws::routes())
+        .merge(files::routes())
+        .merge(attachments::routes())
+        .route("/healthz", axum::routing::get(healthz))
+        .layer(DefaultBodyLimit::max(BODY_MAX))
+        .with_state(hub)
+}
+
+/// `GET /healthz`: `ok` while the database answers; nothing else.
+async fn healthz(axum::extract::State(hub): axum::extract::State<AppState>) -> Answer {
+    let st = hub.lock();
+    st.store
+        .connection()
+        .query_row("SELECT 1", [], |row| row.get::<_, i64>(0))?;
+    Ok("ok".into_response())
 }
 
 /// Where a request came from (set by `net` for each connection).

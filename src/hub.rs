@@ -414,6 +414,22 @@ impl Hub {
 
     /// Who this hub is, to anyone asking (`GET /v1/info`, the local network): nothing private.
     pub fn announcement(&self, st: &State) -> Value {
+        if let Some(cloud) = self.cloud() {
+            // The apps reach it at its https address, trusting the system's certificates: no fingerprint to pin.
+            return json!({
+                "ondaero": 1,
+                "protocol": PROTOCOL,
+                "version": VERSION,
+                "name": self.name(st),
+                "cloud": true,
+                "signup": cloud.signup_open,
+                "url": cloud.public_url,
+                "port": self.config.tls_port,
+                "fingerprint": "",
+                "setup": false,
+                "email_signin": true,
+            });
+        }
         json!({
             "ondaero": 1,
             "protocol": PROTOCOL,
@@ -430,6 +446,10 @@ impl Hub {
     /// hours from when it was made, and made again when that has passed while the hub still has no devices. `None`
     /// once a device is in.
     pub fn first_invite(&self, st: &mut State) -> Option<String> {
+        if self.is_cloud() {
+            // A cloud hub is never set up from a device: nobody is its owner.
+            return None;
+        }
         if !st.devices.is_empty() {
             if !logged(st.store.get("first_code")).is_null() {
                 logged(st.store.put("first_code", &Value::Null));

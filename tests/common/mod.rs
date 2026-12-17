@@ -52,10 +52,47 @@ impl TestHub {
         TestHub::start_with(dir, setup, None).await
     }
 
-    /// A cloud hub (`ONDAERO_HUB_MODE=cloud`) at `CLOUD_URL`, sign-up open, with an empty database.
+    /// A cloud hub (`ONDAERO_HUB_MODE=cloud`) at `CLOUD_URL`, sign-up open, with an empty database: its one plain
+    /// port (as behind the platform's proxy) serves the devices and the API.
     pub async fn start_cloud() -> TestHub {
-        let cloud = ondaero_hub::config::Cloud::new(CLOUD_URL);
-        TestHub::start_with(tempfile::tempdir().expect("a folder"), None, Some(cloud)).await
+        TestHub::start_cloud_with(ondaero_hub::config::Cloud::new(CLOUD_URL)).await
+    }
+
+    pub async fn start_cloud_with(cloud: ondaero_hub::config::Cloud) -> TestHub {
+        let dir = tempfile::tempdir().expect("a folder");
+        let store = Store::open_in(&dir.path().join("sync.db"), ondaero_hub::config::Mode::Cloud).expect("a database");
+        store.claim_mode(ondaero_hub::config::Mode::Cloud, false).unwrap();
+        let public_url = cloud.public_url.clone();
+        let hub = Hub::new(
+            store,
+            HubConfig {
+                name: "Ondaero".into(),
+                tls_port: ondaero_hub::public_port(&public_url),
+                fingerprint: String::new(),
+                data_dir: Some(dir.path().to_path_buf()),
+                setup_token: None,
+                phone_url: None,
+                clock: ondaero_hub::tasks::Clock::utc(),
+                cloud: Some(cloud),
+            },
+        )
+        .expect("a hub");
+        hub.start();
+        let listener = ondaero_hub::net::listen(Some("127.0.0.1".parse().unwrap()), 0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(ondaero_hub::net::serve(
+            listener,
+            None,
+            ondaero_hub::cloud_router(Arc::clone(&hub), &public_url),
+        ));
+        TestHub {
+            hub,
+            tls_port: 0,
+            plain_port: port,
+            fingerprint: String::new(),
+            dir,
+            api_port: port,
+        }
     }
 
     pub async fn start_with(dir: TempDir, setup: Option<&str>, cloud: Option<ondaero_hub::config::Cloud>) -> TestHub {
@@ -110,9 +147,9 @@ impl TestHub {
         Client::tls(self.tls_port, &self.fingerprint)
     }
 
-    /// A client of the device side: over TLS on a self-hosted hub.
+    /// A client of the device side: over TLS on a self-hosted hub, on the one plain port of a cloud one.
     pub fn client(&self) -> Client {
-        self.tls()
+        if self.hub.is_cloud() { self.plain() } else { self.tls() }
     }
 
     /// A client of the API listener.

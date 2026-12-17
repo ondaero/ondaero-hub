@@ -60,9 +60,24 @@ pub fn router(api: Arc<Api>) -> Router {
         .merge(rest::routes())
         .merge(mcp::routes())
         .merge(oauth::routes())
-        .fallback(|| async { Problem::new(StatusCode::NOT_FOUND, "not_found", "no such address").into_response() })
+        .fallback(|| async { not_found() })
         .layer(DefaultBodyLimit::max(BODY_MAX))
         .with_state(api)
+}
+
+/// The API's routes for a cloud hub, without a fallback (they are merged with the device side's).
+pub fn cloud_routes(api: Arc<Api>) -> Router {
+    Router::new()
+        .merge(rest::routes())
+        .merge(mcp::routes())
+        .merge(oauth::routes())
+        .layer(DefaultBodyLimit::max(BODY_MAX))
+        .with_state(api)
+}
+
+/// The API's answer to an address it does not have.
+pub fn not_found() -> Response {
+    Problem::new(StatusCode::NOT_FOUND, "not_found", "no such address").into_response()
 }
 
 /// Where a token may be used.

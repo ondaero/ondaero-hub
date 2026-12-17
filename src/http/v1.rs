@@ -18,17 +18,23 @@ use crate::py;
 use crate::store::{ROLES, digest};
 use crate::tasks;
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+/// `cloud`: a cloud hub's, without the setup token's `/v1/register` and without `/v1/setup`.
+pub fn routes(cloud: bool) -> Router<AppState> {
+    let routes = Router::new()
         .route("/v1/info", get(info))
-        .route("/v1/register", post(register))
         .route("/v1/invites", post(invite_make))
         .route("/v1/join", post(join))
-        .route("/v1/setup", post(setup))
         .route("/v1/email-code", post(email_code))
         .route("/v1/joins/{join_id}", get(join_status).post(join_answer))
         .route("/v1/devices", get(devices_list))
-        .route("/v1/devices/{device_id}", patch(device_rename).delete(device_remove))
+        .route("/v1/devices/{device_id}", patch(device_rename).delete(device_remove));
+    if cloud {
+        routes
+    } else {
+        routes
+            .route("/v1/register", post(register))
+            .route("/v1/setup", post(setup))
+    }
 }
 
 async fn info(State(hub): State<AppState>) -> Answer {
