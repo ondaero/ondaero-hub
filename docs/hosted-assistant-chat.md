@@ -14,3 +14,9 @@ The provider is fixed to [OpenAI Chat Completions](https://developers.openai.com
 - `{"t":"assistant_chat","op":"send","request_id":"r2","text":"question"}` submits a chat turn. On success the result echoes the ID and contains `messages` as `[{role,text}]`. Do not automatically resend on timeout: request IDs are for correlation, not durable idempotency.
 - `{"t":"assistant_chat","op":"history","request_id":"r3"}` reads that person's bounded history. Results go to the requesting device only; other paired devices refetch when opened. Generic errors: `invalid`, `not_configured`, `busy` or `provider_unavailable`. A failed provider request does not append a turn.
 - The client UI must disclose the provider and send only when the user takes an explicit action. Adding task context needs a preview and original Hub ACLs. Task mutations require a separate confirmation plus current task ID/version and ACL check. File-working Codex and Claude Code stay on the local origin. The Hub adapter does not execute providers' shell/file calls or run coding agents.
+
+## Review build with workspace email
+
+The SMTP invitation and hosted chat switches are independent and off by default, and neither is usable over legacy plaintext device connections. SMTP provisioning follows [workspace email](workspace-email.md); chat uses the systemd credential and person mapping above. Test each with synthetic data before enabling either in an existing Hub.
+
+Task assistance is a separate feature: accept only a task explicitly selected by the authenticated caller, check existing task ACLs, preview the exact fields before provider submission, and return a structured draft. Apply a draft only after explicit confirmation, checking the exact task ID, version and current write permissions again. Model output must never be treated as authorization or an executable command. This review build does not implement that workflow.
