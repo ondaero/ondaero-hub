@@ -600,3 +600,23 @@ async fn personal_plan_stays_private_on_shared_tasks_and_survives_reconnect() {
     assert!(tasks::personal_plan(db, &bob_actor).unwrap().is_empty());
     assert!(tasks::set_personal_plan(db, &bob_actor, &shared.id, None).is_err());
 }
+
+#[tokio::test]
+async fn hosted_assistant_socket_is_disabled_by_default_and_rejects_an_actor_override() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let (mut first, _, _) = device_of(&hub, "Own first device", None).await;
+    let (mut second, _, _) = device_of(&hub, "Own paired device", None).await;
+    let other = person(&hub, "Workspace outsider");
+    let (mut outsider, _, _) = device_of(&hub, "Other device", Some(&other)).await;
+    first.send(json!({"t":"assistant_chat","op":"send","request_id":"first","text":"Synthetic text only"})).await;
+    let unavailable = first.next_of("assistant_chat_result").await;
+    assert_eq!(unavailable["request_id"],"first");
+    assert_eq!(unavailable["error"],"not_configured");
+    assert!(unavailable.get("messages").is_none());
+    second.send(json!({"t":"assistant_chat","op":"history","request_id":"pair"})).await;
+    assert_eq!(second.next_of("assistant_chat_result").await["error"],"not_configured");
+    outsider.send(json!({"t":"assistant_chat","op":"history","request_id":"forged","person_id":"fake-owner"})).await;
+    let denied = outsider.next_of("assistant_chat_result").await;
+    assert_eq!(denied["error"],"invalid");
+    assert!(denied.get("messages").is_none());
+}

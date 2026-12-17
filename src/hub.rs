@@ -92,6 +92,7 @@ pub struct State {
     /// Each device's open sockets, by connection.
     pub sockets: IndexMap<String, IndexMap<u64, Peer>>,
     pub devices: IndexMap<String, Device>,
+    assistant_chat: crate::assistant_chat::Chat,
     pub media: IndexMap<String, Value>,
     pub invites: IndexMap<String, Invite>,
     pub joins: HashMap<String, Join>,
@@ -160,6 +161,7 @@ impl Hub {
             focus_log,
             sockets: IndexMap::new(),
             devices,
+            assistant_chat: Default::default(),
             media: IndexMap::new(),
             invites: IndexMap::new(),
             joins: HashMap::new(),
@@ -622,6 +624,12 @@ impl Hub {
                 }
                 "task" => {
                     self.task(&mut st, &device, &message);
+                    None
+                }
+                "assistant_chat" => {
+                    if let Some(result) = st.assistant_chat.handle(&device.user_id, &message) {
+                        self.send_device(&st, &device.id, &result);
+                    }
                     None
                 }
                 "team" => {

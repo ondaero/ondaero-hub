@@ -122,3 +122,5 @@ async fn stopped() {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
+
+mod assistant_chat;
