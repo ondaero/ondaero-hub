@@ -2072,8 +2072,8 @@ pub fn device_delete(db: &Connection, user: &str, id: &str, updated: i64) -> Res
 }
 
 /// A list made or renamed on a device of `user` (the device makes its id): kept if it is newer than what is kept
-/// and the person may change lists there. A new one goes to `space_id` if given and theirs to change, else to the
-/// space of their default list.
+/// and the person may change lists there. A new one goes to the space of their default list if
+/// `space_id` is missing or null, to `space_id` if it is theirs to change, and is dropped otherwise.
 pub fn device_list_put(db: &Connection, user: &str, put: &Object) -> Result<Option<List>> {
     let id = py::cut(&py::text_of(put, "id", ""), 64);
     let name = py::clean(&py::text_of(put, "name", ""), LIST_NAME_MAX);
@@ -2096,7 +2096,7 @@ pub fn device_list_put(db: &Connection, user: &str, put: &Object) -> Result<Opti
             || list.updated_ms >= updated
             || put
                 .get("space_id")
-                .is_some_and(|space| space.as_str() != Some(list.space_id.as_str()))
+                .is_some_and(|space| !space.is_null() && space.as_str() != Some(list.space_id.as_str()))
         {
             return Ok(None);
         }
@@ -2110,9 +2110,10 @@ pub fn device_list_put(db: &Connection, user: &str, put: &Object) -> Result<Opti
         return Ok(Some(list));
     }
     let space = match put.get("space_id") {
+        // Missing or null (what phones send for a list made on them): the person's default space.
+        None | Some(Value::Null) => default_list(db, user)?.space_id,
         Some(Value::String(space)) if writes(space)? => space.clone(),
         Some(_) => return Ok(None),
-        None => default_list(db, user)?.space_id,
     };
     let position = match position {
         Some(position) => position,

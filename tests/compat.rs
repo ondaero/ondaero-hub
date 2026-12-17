@@ -330,3 +330,41 @@ async fn devices_sign_in_with_their_tokens_and_see_their_data() {
     let info = client.get("/v1/info", None).await.json();
     assert_eq!(info["setup"], false);
 }
+
+/// Phones on the first hub's protocol send `"space_id": null` for a list made on them: it goes to the person's
+/// default space, and a rename with null keeps the list where it is.
+#[test]
+fn a_list_from_a_phone_with_a_null_space_is_kept() {
+    let (_dir, path) = copy_of("sync.db");
+    let store = Store::open(&path).unwrap();
+    let db = store.connection();
+    let user = store.first_user().unwrap();
+    let home = tasks::lists_of(db, &user)
+        .unwrap()
+        .into_iter()
+        .find(|list| list.is_default)
+        .unwrap()
+        .space_id;
+    let made = tasks::device_list_put(
+        db,
+        &user,
+        &object(&json!({"id": "phone-list", "name": "Groceries", "space_id": null, "updated_ms": 1_000})),
+    )
+    .unwrap()
+    .expect("a new list with a null space is kept");
+    assert_eq!(made.space_id, home);
+    let renamed = tasks::device_list_put(
+        db,
+        &user,
+        &object(&json!({"id": "phone-list", "name": "Shopping", "space_id": null, "updated_ms": 2_000})),
+    )
+    .unwrap()
+    .expect("a rename with a null space is kept");
+    assert_eq!(
+        (renamed.name.as_str(), renamed.space_id.as_str()),
+        ("Shopping", home.as_str())
+    );
+    // A space the person cannot write is still refused.
+    let foreign = json!({"id": "other-list", "name": "X", "space_id": "not-a-space", "updated_ms": 1_000});
+    assert!(tasks::device_list_put(db, &user, &object(&foreign)).unwrap().is_none());
+}
