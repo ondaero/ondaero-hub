@@ -59,6 +59,7 @@ impl TestHub {
                 setup_token: setup.map(str::to_string),
                 phone_url: None,
                 clock: ondaero_hub::tasks::Clock::utc(),
+                cloud: None,
             },
         )
         .expect("a hub");

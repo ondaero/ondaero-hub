@@ -36,6 +36,7 @@ pub async fn serve(config: config::Config) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(failed("the database's folder"))?;
     }
     let store = store::Store::open(&config.db).map_err(|error| format!("the database: {error}"))?;
+    store.claim_mode(config.mode, config.force_mode)?;
     let identity = identity::identity(&config.data_dir.join("tls")).map_err(failed("the certificate"))?;
     let hub = hub::Hub::new(
         store,
@@ -47,6 +48,7 @@ pub async fn serve(config: config::Config) -> Result<(), String> {
             setup_token: config.setup_token.clone(),
             phone_url: config.phone_url.clone(),
             clock: tasks::Clock::new(&config.time_zone)?,
+            cloud: config.cloud.clone(),
         },
     )
     .map_err(|error| format!("the database: {error}"))?;

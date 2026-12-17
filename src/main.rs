@@ -10,6 +10,7 @@ use serde_json::json;
 
 const USAGE: &str = "\
 Usage: ondaero-hub                      run the hub (settings: ONDAERO_HUB_* in the environment, see README.md)
+       ondaero-hub --force-mode         run it even if its database was last run in the other mode (MODE)
        ondaero-hub devices              list the devices in the hub's database, as JSON
        ondaero-hub users                list the people
        ondaero-hub user add NAME        a new person, with a space and a list of their own
@@ -46,9 +47,15 @@ fn main() -> ExitCode {
     };
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match words.as_slice() {
-        [] => tokio::runtime::Runtime::new()
-            .map_err(|error| error.to_string())
-            .and_then(|runtime| runtime.block_on(ondaero_hub::serve(config))),
+        [] | ["--force-mode"] => {
+            let config = Config {
+                force_mode: !words.is_empty(),
+                ..config
+            };
+            tokio::runtime::Runtime::new()
+                .map_err(|error| error.to_string())
+                .and_then(|runtime| runtime.block_on(ondaero_hub::serve(config)))
+        }
         ["--version" | "-V"] => {
             println!("ondaero-hub {}", ondaero_hub::VERSION);
             Ok(())

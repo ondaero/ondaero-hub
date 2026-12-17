@@ -243,6 +243,34 @@ impl Store {
         Ok(())
     }
 
+    /// The mode the database is run in (kv `hub_mode`), written on its first start. A start in the other mode is
+    /// refused unless `force`: a family's database served as a cloud hub would let anyone see everything, and a cloud
+    /// database served self-hosted would let every device see every other. A database from before modes is a
+    /// self-hosted one's; it may become a cloud hub's only while it has no devices.
+    pub fn claim_mode(&self, mode: crate::config::Mode, force: bool) -> std::result::Result<(), String> {
+        let failed = |error: rusqlite::Error| format!("the database: {error}");
+        let kept = self.get("hub_mode").map_err(failed)?;
+        let refused = match kept.as_str() {
+            Some(kept) if kept == mode.as_str() => return Ok(()),
+            Some(kept) => Some(format!(
+                "this database is a {kept} hub's, not a {} one's (ondaero-hub --force-mode to change it)",
+                mode.as_str()
+            )),
+            None if mode == crate::config::Mode::Cloud && self.count_devices().map_err(failed)? > 0 => Some(
+                "this database has devices of a self-hosted hub; a cloud hub starts on a new one (or --force-mode)"
+                    .to_string(),
+            ),
+            None => None,
+        };
+        if let Some(refused) = refused {
+            if !force {
+                return Err(refused);
+            }
+            tracing::warn!("the database becomes a {} hub's (--force-mode)", mode.as_str());
+        }
+        self.put("hub_mode", &json!(mode.as_str())).map_err(failed)
+    }
+
     // Values: JSON text under a key. A missing key reads as null.
 
     pub fn get(&self, key: &str) -> Result<Value> {

@@ -60,6 +60,8 @@ pub struct HubConfig {
     pub phone_url: Option<String>,
     /// The hub's time zone: due times and "today" are in it.
     pub clock: tasks::Clock,
+    /// Cloud mode (`None`: self-hosted): its address, sign-up and limits.
+    pub cloud: Option<crate::config::Cloud>,
 }
 
 /// What a socket's writer is told to do.
@@ -255,6 +257,15 @@ impl Hub {
     /// Hands an e-mail to the queue: whether it was taken.
     pub fn send_mail(&self, to: &str, subject: &str, text: &str) -> bool {
         self.mail.get().is_some_and(|mail| mail(to, subject, text))
+    }
+
+    /// Cloud mode's settings, if the hub runs in it.
+    pub fn cloud(&self) -> Option<&crate::config::Cloud> {
+        self.config.cloud.as_ref()
+    }
+
+    pub fn is_cloud(&self) -> bool {
+        self.config.cloud.is_some()
     }
 
     /// The hub's name: the one given at setup, else the configured one.
