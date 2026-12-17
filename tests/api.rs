@@ -1067,9 +1067,15 @@ async fn team_space_and_list_from_mcp_are_visible_to_rest_members_only() {
     let (space, error) = tool(&api, &owner, "create_space", json!({"name": "Build team"})).await;
     assert!(!error, "{space}");
     let space_id = space["id"].as_str().unwrap();
-    let (invite, error) = tool(&api, &owner, "create_invite", json!({
-        "space_id": space_id, "person_id": member_id, "role": "editor"
-    })).await;
+    let (invite, error) = tool(
+        &api,
+        &owner,
+        "create_invite",
+        json!({
+            "space_id": space_id, "person_id": member_id, "role": "editor"
+        }),
+    )
+    .await;
     assert!(!error, "{invite}");
     let invite_id = invite["id"].as_str().unwrap();
     let (inbox, error) = tool(&api, &member, "list_invites", json!({})).await;
@@ -1077,39 +1083,97 @@ async fn team_space_and_list_from_mcp_are_visible_to_rest_members_only() {
     assert_eq!(inbox["invites"], json!([invite]));
     let (_, denied) = tool(&api, &outsider, "accept_invite", json!({"invite_id": invite_id})).await;
     assert!(denied);
-    let joined = call(&api, "POST", &format!("/api/v1/invites/{invite_id}/accept"), &member, None, &[]).await;
+    let joined = call(
+        &api,
+        "POST",
+        &format!("/api/v1/invites/{invite_id}/accept"),
+        &member,
+        None,
+        &[],
+    )
+    .await;
     assert_eq!(joined.status, 200, "{}", joined.text());
     assert_eq!(joined.json()["joined"], true);
-    let (list, error) = tool(&api, &member, "create_list", json!({"name": "Sprint", "space_id": space_id})).await;
+    let (list, error) = tool(
+        &api,
+        &member,
+        "create_list",
+        json!({"name": "Sprint", "space_id": space_id}),
+    )
+    .await;
     assert!(!error, "{list}");
     let list_id = list["id"].as_str().unwrap();
-    let (_, denied) = tool(&api, &outsider, "create_list", json!({"name": "No", "space_id": space_id})).await;
+    let (_, denied) = tool(
+        &api,
+        &outsider,
+        "create_list",
+        json!({"name": "No", "space_id": space_id}),
+    )
+    .await;
     assert!(denied);
-    let (made, error) = tool(&api, &member, "create_task", json!({
-        "title": "Shared marker", "list_id": list_id, "assignee_ids": [member_id], "request_id": "team-marker"
-    })).await;
+    let (made, error) = tool(
+        &api,
+        &member,
+        "create_task",
+        json!({
+            "title": "Shared marker", "list_id": list_id, "assignee_ids": [member_id], "request_id": "team-marker"
+        }),
+    )
+    .await;
     assert!(!error, "{made}");
     let path = format!("/api/v1/tasks/{}", made["task_id"].as_str().unwrap());
     let visible = call(&api, "GET", &path, &owner, None, &[]).await;
     assert_eq!(visible.status, 200, "{}", visible.text());
     let id = made["task_id"].as_str().unwrap();
-    let (plan, error) = tool(&api, &member, "set_personal_plan", json!({"task_id":id,"day":"2026-12-25"})).await;
+    let (plan, error) = tool(
+        &api,
+        &member,
+        "set_personal_plan",
+        json!({"task_id":id,"day":"2026-12-25"}),
+    )
+    .await;
     assert!(!error, "{plan}");
     let own_plan = call(&api, "GET", "/api/v1/personal-plan", &member, None, &[]).await;
     assert_eq!(own_plan.status, 200, "{}", own_plan.text());
     assert_eq!(own_plan.json()["tasks"], json!([{"task_id":id,"day":"2026-12-25"}]));
     let owner_plan = call(&api, "GET", "/api/v1/personal-plan", &owner, None, &[]).await;
     assert_eq!(owner_plan.json()["tasks"], json!([]));
-    let (_, denied) = tool(&api, &outsider, "set_personal_plan", json!({"task_id":id,"day":"2026-12-25"})).await;
+    let (_, denied) = tool(
+        &api,
+        &outsider,
+        "set_personal_plan",
+        json!({"task_id":id,"day":"2026-12-25"}),
+    )
+    .await;
     assert!(denied);
-    let (_, denied_read) = tool(&api, &read, "set_personal_plan", json!({"task_id":id,"day":"2026-12-25"})).await;
+    let (_, denied_read) = tool(
+        &api,
+        &read,
+        "set_personal_plan",
+        json!({"task_id":id,"day":"2026-12-25"}),
+    )
+    .await;
     assert!(denied_read);
-    let cleared = call(&api,"PUT",&format!("/api/v1/personal-plan/{id}"),&member,Some(json!({"day":null})),&[]).await;
-    assert_eq!(cleared.status,200,"{}",cleared.text());
-    let (empty_plan,error) = tool(&api,&member,"list_personal_plan",json!({})).await;
+    let cleared = call(
+        &api,
+        "PUT",
+        &format!("/api/v1/personal-plan/{id}"),
+        &member,
+        Some(json!({"day":null})),
+        &[],
+    )
+    .await;
+    assert_eq!(cleared.status, 200, "{}", cleared.text());
+    let (empty_plan, error) = tool(&api, &member, "list_personal_plan", json!({})).await;
     assert!(!error);
-    assert_eq!(empty_plan["tasks"],json!([]));
-    let (comment, error) = tool(&api, &member, "add_comment", json!({"task_id": id, "text": "Shared progress"})).await;
+    assert_eq!(empty_plan["tasks"], json!([]));
+    let (comment, error) = tool(
+        &api,
+        &member,
+        "add_comment",
+        json!({"task_id": id, "text": "Shared progress"}),
+    )
+    .await;
     assert!(!error, "{comment}");
     let (_, denied) = tool(&api, &read, "add_comment", json!({"task_id": id, "text": "Denied"})).await;
     assert!(denied);

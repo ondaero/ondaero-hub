@@ -129,8 +129,10 @@ pub fn remove_member(api: &Api, actor: &Actor, space: &str, person: &str) -> Res
 
 pub fn list_personal_plan(api: &Api, actor: &Actor) -> Result<Value> {
     reading(api, |db, clock| {
-        let tasks: Vec<Value> = tasks::personal_plan(db, actor)?.into_iter()
-            .map(|(task_id, day)| json!({"task_id":task_id,"day":day})).collect();
+        let tasks: Vec<Value> = tasks::personal_plan(db, actor)?
+            .into_iter()
+            .map(|(task_id, day)| json!({"task_id":task_id,"day":day}))
+            .collect();
         Ok(json!({"tasks":tasks,"today":today(clock)}))
     })
 }
@@ -143,7 +145,11 @@ pub fn set_personal_plan(api: &Api, actor: &Actor, id: &str, args: &Object) -> R
     let day = text(args, "day")?;
     let st = api.hub.lock();
     tasks::set_personal_plan(st.store.connection(), actor, id, day.as_deref())?;
-    api.hub.send_users(&st, std::slice::from_ref(&actor.user_id), &json!({"t":"team_plan_changed","task_id":id,"day":day}));
+    api.hub.send_users(
+        &st,
+        std::slice::from_ref(&actor.user_id),
+        &json!({"t":"team_plan_changed","task_id":id,"day":day}),
+    );
     Ok(json!({"task_id":id,"day":day}))
 }
 pub fn invite_list(api: &Api, actor: &Actor) -> Result<Value> {
@@ -167,7 +173,11 @@ pub fn invite_accept(api: &Api, actor: &Actor, invite: &str) -> Result<Value> {
     if joined {
         api.hub.member_put(&st, &space, &actor.user_id, true);
     }
-    api.hub.send_users(&st, std::slice::from_ref(&actor.user_id), &json!({"t":"team_invites_changed"}));
+    api.hub.send_users(
+        &st,
+        std::slice::from_ref(&actor.user_id),
+        &json!({"t":"team_invites_changed"}),
+    );
     Ok(json!({"space_id":space,"joined":joined}))
 }
 
@@ -196,7 +206,8 @@ pub fn add_comment(api: &Api, actor: &Actor, id: &str, args: &Object) -> Result<
     let put = json!({"id": crate::random::id(), "task_id": id, "text": text});
     let (comment, space) = tasks::comment_put(st.store.connection(), &actor.user_id, put.as_object().unwrap())?
         .ok_or(tasks::Error::NotFound("writable task"))?;
-    api.hub.send_space(&st, &space, &json!({"t": "comment", "op": "put", "comment": comment}));
+    api.hub
+        .send_space(&st, &space, &json!({"t": "comment", "op": "put", "comment": comment}));
     Ok(comment)
 }
 pub const QUERY_FIELDS: [&str; 12] = [

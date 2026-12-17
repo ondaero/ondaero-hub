@@ -409,7 +409,6 @@ const MIGRATIONS: [&str; 7] = [
     );
     CREATE INDEX email_space_invites_issuer ON email_space_invites(invited_by, created_ms);
     ",
-
     // 7: reserve a unique binding for future verified external sign-in. No login route reads this yet.
     "
     CREATE TABLE external_identity_bindings (

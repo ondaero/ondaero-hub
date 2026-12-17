@@ -549,8 +549,10 @@ impl Hub {
     // What a device says over its socket
 
     pub(crate) fn configure_hosted_assistant(&self, plain: bool) -> Result<(), &'static str> {
-        if let Some(hosted)=crate::hosted_openai::Hosted::from_systemd(plain)? {
-            self.hosted_assistant.set(hosted).map_err(|_| "hosted assistant already configured")?;
+        if let Some(hosted) = crate::hosted_openai::Hosted::from_systemd(plain)? {
+            self.hosted_assistant
+                .set(hosted)
+                .map_err(|_| "hosted assistant already configured")?;
         }
         Ok(())
     }
@@ -559,17 +561,22 @@ impl Hub {
         let Some(Value::String(kind)) = message.get("t") else {
             return;
         };
-        if kind=="assistant_chat" {
-            if let Some(hosted)=self.hosted_assistant.get() {
-                let owner={
-                    let st=self.lock();
-                    st.devices.get(device_id).filter(|d|hosted.owns(&d.user_id)).map(|d|d.user_id.clone())
+        if kind == "assistant_chat" {
+            if let Some(hosted) = self.hosted_assistant.get() {
+                let owner = {
+                    let st = self.lock();
+                    st.devices
+                        .get(device_id)
+                        .filter(|d| hosted.owns(&d.user_id))
+                        .map(|d| d.user_id.clone())
                 };
-                if let Some(owner)=owner {
-                    let answer=hosted.handle(&message).await;
-                    let st=self.lock();
-                    if st.devices.get(device_id).is_some_and(|d|d.user_id==owner) {
-                        if let Some(answer)=answer { self.send_device(&st,device_id,&answer); }
+                if let Some(owner) = owner {
+                    let answer = hosted.handle(&message).await;
+                    let st = self.lock();
+                    if st.devices.get(device_id).is_some_and(|d| d.user_id == owner) {
+                        if let Some(answer) = answer {
+                            self.send_device(&st, device_id, &answer);
+                        }
                     }
                     return;
                 }

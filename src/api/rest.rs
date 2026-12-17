@@ -198,26 +198,41 @@ async fn create_task(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> An
 
 async fn list_personal_plan(State(api): Shared, headers: HeaderMap) -> Answer {
     let actor = actor(&api, &headers, Door::Rest)?;
-    Ok(reply(StatusCode::OK, &ops::list_personal_plan(&api, &actor).map_err(fail(&api))?))
+    Ok(reply(
+        StatusCode::OK,
+        &ops::list_personal_plan(&api, &actor).map_err(fail(&api))?,
+    ))
 }
 
 async fn set_personal_plan(State(api): Shared, headers: HeaderMap, Path(id): Path<String>, bytes: Bytes) -> Answer {
     let actor = actor(&api, &headers, Door::Rest)?;
-    Ok(reply(StatusCode::OK, &ops::set_personal_plan(&api, &actor, &id, &body(&bytes)?).map_err(fail(&api))?))
+    Ok(reply(
+        StatusCode::OK,
+        &ops::set_personal_plan(&api, &actor, &id, &body(&bytes)?).map_err(fail(&api))?,
+    ))
 }
 async fn invite_list(State(api): Shared, headers: HeaderMap) -> Answer {
     let actor = actor(&api, &headers, Door::Rest)?;
-    Ok(reply(StatusCode::OK, &ops::invite_list(&api, &actor).map_err(fail(&api))?))
+    Ok(reply(
+        StatusCode::OK,
+        &ops::invite_list(&api, &actor).map_err(fail(&api))?,
+    ))
 }
 
 async fn invite_create(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answer {
     let actor = actor(&api, &headers, Door::Rest)?;
-    Ok(reply(StatusCode::CREATED, &ops::invite_create(&api, &actor, &body(&bytes)?).map_err(fail(&api))?))
+    Ok(reply(
+        StatusCode::CREATED,
+        &ops::invite_create(&api, &actor, &body(&bytes)?).map_err(fail(&api))?,
+    ))
 }
 
 async fn invite_accept(State(api): Shared, headers: HeaderMap, Path(id): Path<String>) -> Answer {
     let actor = actor(&api, &headers, Door::Rest)?;
-    Ok(reply(StatusCode::OK, &ops::invite_accept(&api, &actor, &id).map_err(fail(&api))?))
+    Ok(reply(
+        StatusCode::OK,
+        &ops::invite_accept(&api, &actor, &id).map_err(fail(&api))?,
+    ))
 }
 
 async fn invite_revoke(State(api): Shared, headers: HeaderMap, Path(id): Path<String>) -> Answer {

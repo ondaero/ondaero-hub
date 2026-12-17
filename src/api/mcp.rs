@@ -271,7 +271,6 @@ fn tools() -> Vec<Value> {
     let read = json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false});
     let write = |idempotent: bool| json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": idempotent, "openWorldHint": false});
     vec![
-
         json!({
             "name": "list_spaces",
             "description": "Lists the caller's spaces and their members. Does not expose any other spaces.",
@@ -290,7 +289,6 @@ fn tools() -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {"name": string("List name."), "space_id": string("Optional team space id.")}, "required": ["name"], "additionalProperties": false},
             "annotations": write(false),
         }),
-
         json!({
             "name": "list_lists",
             "title": "List lists",
@@ -494,7 +492,6 @@ fn call(api: &Api, actor: &Actor, params: &Object) -> Result<Value, Failure> {
         }
     };
     let outcome = match name {
-
         "list_spaces" => ops::only(&args, &[]).and_then(|()| ops::spaces(api, actor)),
         "create_space" => ops::create_space(api, actor, &args),
         "create_list" => ops::create_list(api, actor, &args),
