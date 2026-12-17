@@ -2048,3 +2048,92 @@ async fn a_self_hosted_hub_takes_no_token_from_a_subprotocol() {
     let offered = format!("ondaero.v1, bearer.{}", world.a.tokens[0]);
     assert_eq!(hub.client().ws_offering(&offered).await.err(), Some(401));
 }
+
+#[tokio::test]
+async fn the_documented_sign_in_contract_holds() {
+    let hub = TestHub::start_cloud().await;
+    // More codes to one address than an hour allows.
+    hub.hub.lock().email_codes = joining::Window::new(100, 3600);
+    let inbox = mail_on(&hub);
+    let client = hub.client();
+    let first = email_signin(&hub, &inbox, "k@example.test", json!({"kind": "web"}))
+        .await
+        .json();
+    let keys = |value: &Value| {
+        let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    let approved = [
+        "created",
+        "device",
+        "device_id",
+        "person_id",
+        "server",
+        "status",
+        "token",
+    ];
+    assert_eq!(keys(&first), approved);
+    assert_eq!(keys(&first["server"]), ["name", "url"]);
+    let token = first["token"].as_str().unwrap().to_string();
+    let (mut ws, _) = client.connect_ws(&token).await;
+
+    // Denied: said once, then the request is gone.
+    let waiting = email_signin(&hub, &inbox, "k@example.test", json!({})).await.json();
+    assert_eq!(
+        keys(&waiting),
+        [
+            "check",
+            "created",
+            "expires_in",
+            "join",
+            "person_id",
+            "recover_after_ms",
+            "status"
+        ]
+    );
+    let join = waiting["join"].as_str().unwrap().to_string();
+    let request = ws.next_of("join_request").await;
+    assert_eq!(request["people"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        client.get(&format!("/v1/joins/{join}?wait=0"), None).await.json(),
+        json!({"status": "pending"})
+    );
+    let said = client
+        .post(&format!("/v1/joins/{join}"), Some(&token), json!({"allow": false}))
+        .await;
+    assert_eq!(said.json(), json!({"status": "denied"}));
+    assert_eq!(
+        client.get(&format!("/v1/joins/{join}?wait=5"), None).await.json(),
+        json!({"status": "denied"})
+    );
+    assert_eq!(client.get(&format!("/v1/joins/{join}"), None).await.status, 404);
+
+    // Approved while the new device waits: the long poll returns with the token, once.
+    let waiting = email_signin(&hub, &inbox, "k@example.test", json!({})).await.json();
+    let join = waiting["join"].as_str().unwrap().to_string();
+    let poll = {
+        let client = client.clone();
+        let join = join.clone();
+        tokio::spawn(async move { client.get(&format!("/v1/joins/{join}?wait=25"), None).await.json() })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let said = client
+        .post(&format!("/v1/joins/{join}"), Some(&token), json!({"allow": true}))
+        .await;
+    assert_eq!(said.json(), json!({"status": "approved"}));
+    let got = poll.await.unwrap();
+    assert_eq!(keys(&got), approved);
+    assert_eq!(client.get(&format!("/v1/joins/{join}"), None).await.status, 404);
+
+    // Account deletion's first step.
+    let sent = client
+        .post("/v1/account/delete-code", Some(&token), json!({}))
+        .await
+        .json();
+    assert_eq!(sent, json!({"sent": true, "expires_in": 600}));
+    let wrong = client
+        .post("/v1/account/delete", Some(&token), json!({"proof": "00"}))
+        .await;
+    assert_eq!(wrong.json()["error"]["code"], "wrong_code");
+}

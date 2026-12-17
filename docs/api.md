@@ -44,6 +44,151 @@ with; a task, list, space, invite, token or attachment of another account answer
 `{me, exported_ms, spaces, lists, tasks, comments, plan, attachments: [{id, task_id, name, size, url}]}`; each
 attachment is fetched at its `url` with the same token.
 
+### A cloud hub's account requests, exactly
+
+What the web app and the apps send to a cloud hub, and what comes back. The page and the hub share an origin
+(the site proxies `/api` and `/v1` to the hub), so no CORS is involved. Bodies are JSON (`Content-Type:
+application/json`); a device's token goes as `Authorization: Bearer <token>`.
+
+**Errors.** The requests under `/v1/email-*` and `/v1/account/*`, and `POST /v1/joins/{join}` at the device
+limit, answer errors as `{"error": {"code": "<code>", "message": "<text for people>"}}`:
+
+| Status | `code` | When |
+|---|---|---|
+| 403 | `signup_closed` | sign-up is closed and the address has no account |
+| 403 | `wrong_code` | wrong, expired, used or too often tried code (its proof) |
+| 403 | `account_disabled` | the operator disabled the account |
+| 409 | `device_limit` | the account has as many devices as it may (10) |
+| 409 | `no_email` | the account has no e-mail (for deleting it) |
+| 429 | `rate_limited` | too many asks from this client or for this address; try later |
+| 503 | `mail_busy` | the hub sends no more mail for now |
+
+401 (no or unknown token), 404 and a body that is not JSON (400) are plain text. REST (`/api/v1`) errors are
+`{"error": {"code", "message", "field"?}}` as everywhere in this API (`unauthorized` 401, `forbidden` 403,
+`not_found` 404, `invalid` 422 with `field`).
+
+**The proof.** A code never travels after it is typed: requests carry `proof = hex(HMAC-SHA256(key = code,
+message = "ondaero-join:" + url))`, where the code is as typed in upper case with everything but letters and
+digits dropped (six digits here) and `url` is `GET /v1/info`'s `url`, the hub's public address with no trailing
+slash (such as `https://hub.example.com`).
+
+#### Signing in
+
+`POST /v1/email-code`
+
+```json
+{"email": "ann@example.com"}
+```
+
+202 `{"status": "accepted"}`: a code is mailed if one may be (not more than three an hour and ten a day to one
+address: past that the answer is the same and nothing is sent). Errors: 403 `signup_closed`, 429 `rate_limited`
+(ten asks an hour from one client), 503 `mail_busy`.
+
+`POST /v1/email-signin`
+
+```json
+{"email": "ann@example.com", "proof": "<64 hex>", "name": "Chrome on Windows", "kind": "web",
+ "platform": "Windows 11", "app_version": "1.4.0", "tz": "Europe/Kyiv", "person_name": "Ann"}
+```
+
+`name` is the device's (up to 40 characters; the web app names the browser and system), `kind` one of `phone`,
+`windows`, `gnome`, `other`, `web`; `tz` (IANA) and `person_name` (a new account's name, else the address's part
+before `@`) may be left out. `"recover": true` is added only to recover (below). Answers:
+
+- **The device is in** (a new account, or an account with no devices): 200
+
+  ```json
+  {"status": "approved", "token": "<device token>", "device_id": "<id>", "person_id": "<id>", "created": true,
+   "device": {"id", "name", "kind", "battery": null, "charging": false, "online": false, "last_seen_ms": 0,
+              "role": "owner", "platform", "app_version", "accepts": null},
+   "server": {"name": "Ondaero", "url": "https://hub.example.com"}}
+  ```
+
+  `created` is whether the account was made now. Keep the token: it is shown this once.
+- **One of the account's devices must say yes**: 200
+
+  ```json
+  {"status": "pending", "join": "<join id>", "check": "123456", "expires_in": 300, "person_id": "<id>",
+   "created": false, "recover_after_ms": 1797636683658}
+  ```
+
+  Show `check`: the account's devices show the same six digits in their `join_request`. Wait for the answer with
+  `GET /v1/joins/{join}?wait=25` (no token), again and again: it holds up to `wait` seconds (at most 25) until
+  there is an answer, then says
+  - `{"status": "pending"}`: ask again;
+  - `{"status": "approved", "token", "device_id", "person_id", "created": false, "device": {…}, "server":
+    {"name", "url"}}`, given once (the same shape as above);
+  - `{"status": "denied"}`, given once;
+  - 404 `no such request` (plain text): it ran out after `expires_in` seconds, or its answer was already given.
+    Start again with a new code.
+- **Recovery** (no device of the account can say yes): from `recover_after_ms` on, 24 hours after the first such
+  wait, a new code and the same request with `"recover": true` gives `"status": "approved"` at once. Before that,
+  `recover` does nothing (the answer is pending again). The account's devices and its mailbox are told.
+- Errors: 403 `signup_closed`, 403 `wrong_code` (20 of these from one client in 10 minutes and it is 429
+  `rate_limited`), 403 `account_disabled`, 409 `device_limit`, 429 `rate_limited` (five new accounts a day from one
+  client).
+
+Every device that comes in is mailed to the account ("New sign-in to your Ondaero account") and told to its other
+devices: `{"t": "device_signed_in", "device", "person_id", "person_name", "via": "email" | "approved" |
+"recovery"}`.
+
+**Saying yes from a device.** The account's devices get, over their socket, `{"t": "join_request", "join_id",
+"name", "kind", "platform", "check", "expires_in", "people": [{"id", "name"}]}` (`people` is the account
+itself). The device answers `POST /v1/joins/{join_id}` with its token and `{"allow": true}` or `{"allow":
+false}` (no `person_id` or `new_person` on a cloud hub: 403), and gets `{"status": "approved" | "denied"}`; 404
+for a request of another account, one that ran out or one already answered; 409 `device_limit`. Its devices then
+hear `{"t": "join_done", "join_id", "allowed", "person_id"}`.
+
+**The socket.** `GET /v1/ws` with `Authorization: Bearer <token>`, or from a browser
+`new WebSocket("wss://<host>/v1/ws", ["ondaero.v1", "bearer." + token])`: the hub answers the subprotocol
+`ondaero.v1`. A refused token is 401 before the upgrade; a device removed or an account deleted or disabled while
+connected is closed with 4001 `removed`, 4003 `account_deleted` or 4003 `disabled` (see `docs/protocol.md`).
+
+#### Devices
+
+With a device's token; only the account's own devices are seen or touched (another account's id is 404, as an
+unknown one).
+
+- `GET /v1/devices` → 200 `{"devices": [{"id", "name", "kind", "battery", "charging", "online", "last_seen_ms",
+  "role", "platform", "app_version", "accepts"}]}`.
+- `PATCH /v1/devices/{id}` `{"name": "Work laptop"}` → 200 `{"device": {…}}`; 400 `name` (plain text) for an
+  empty name.
+- `DELETE /v1/devices/{id}` → 200 `{"removed": "<id>"}`. Its token stops working at once, its sockets close with
+  4001 `removed`, and the account's devices hear `{"t": "device_removed", "id"}`. A device may remove itself
+  (signing out).
+
+#### Changing the e-mail
+
+`PATCH /api/v1/me` with a device's token (or an API token with `tasks:write`):
+
+1. `{"email": "new@example.com"}` (with `"name"` too, if wanted) → 200, the caller as `GET /api/v1/me` gives it,
+   with the e-mail still the old one, and `"pending": "email"`:
+
+   ```json
+   {"user": {"id", "name", "email": "ann@example.com"}, "scopes": ["tasks:read", "tasks:write"],
+    "spaces": [{"id", "name", "role"}], "today": "2026-12-18", "pending": "email"}
+   ```
+
+   A code is mailed to the new address ("Confirm your new Ondaero e-mail", good for 10 minutes). The answer is the
+   same whether someone has that address or not. The same address as now: no `pending`, nothing mailed.
+2. `{"email_code": "123456"}` (as typed) → 200, the same shape with the new `email` and no `pending`.
+
+Errors (422, `{"error": {"code": "invalid", "message", "field"}}`): `field` `email` (not an address, or by now
+someone else's), `email_code` (wrong or expired code), `mail_rate_limit` (too many codes asked for this address,
+wait an hour), `mail_failed` (the code could not be sent). Over the socket the same is `{"t": "profile", "email"}`
+then `{"t": "profile", "email_code"}`, answered with `profile_result` (`"pending": "email"`, or `"error":
+"invalid" | "mail_rate_limit"`).
+
+#### Deleting the account
+
+1. `POST /v1/account/delete-code` with a device's token, body `{}` → 200 `{"sent": true, "expires_in": 600}`: a
+   code to the account's address. Errors: 409 `no_email`, 429 `rate_limited`, 503 `mail_busy`.
+2. `POST /v1/account/delete` with the token and `{"proof": "<proof of that code>"}` → 200 `{"deleted": true}`.
+   The account and its devices are gone at once (sockets close with 4003 `account_deleted`); what it wrote in
+   spaces it shared stays, by "Deleted account". Error: 403 `wrong_code`.
+
+Take the export first if wanted: `GET /api/v1/me/export` (above).
+
 ## The model
 
 - A **person** (user) has a name, an optional e-mail (unique on the hub), devices and tokens. A hub that existed
