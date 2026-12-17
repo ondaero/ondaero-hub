@@ -271,6 +271,26 @@ fn tools() -> Vec<Value> {
     let read = json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false});
     let write = |idempotent: bool| json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": idempotent, "openWorldHint": false});
     vec![
+
+        json!({
+            "name": "list_spaces",
+            "description": "Lists the caller's spaces and their members. Does not expose any other spaces.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "annotations": read,
+        }),
+        json!({
+            "name": "create_space",
+            "description": "Creates a new team space with the caller as owner and a default list.",
+            "inputSchema": {"type": "object", "properties": {"name": string("Space name.")}, "required": ["name"], "additionalProperties": false},
+            "annotations": write(false),
+        }),
+        json!({
+            "name": "create_list",
+            "description": "Creates a personal list or a list in an editable team space.",
+            "inputSchema": {"type": "object", "properties": {"name": string("List name."), "space_id": string("Optional team space id.")}, "required": ["name"], "additionalProperties": false},
+            "annotations": write(false),
+        }),
+
         json!({
             "name": "list_lists",
             "title": "List lists",
@@ -308,6 +328,18 @@ fn tools() -> Vec<Value> {
             "description": "The person you act for (me), the spaces they are in with their role, and the people of those spaces with theirs: the ids assignee_ids takes.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
             "annotations": read,
+        }),
+        json!({
+            "name": "list_comments",
+            "description": "Read comments on a visible task.",
+            "inputSchema": {"type":"object","properties":{"task_id":task_id},"required":["task_id"],"additionalProperties":false},
+            "annotations": read,
+        }),
+        json!({
+            "name": "add_comment",
+            "description": "Add a comment to a writable task. Do not retry automatically after an ambiguous timeout.",
+            "inputSchema": {"type":"object","properties":{"task_id":task_id,"text":string("Comment text.")},"required":["task_id","text"],"additionalProperties":false},
+            "annotations": write(false),
         }),
         json!({
             "name": "get_task",
@@ -426,9 +458,20 @@ fn call(api: &Api, actor: &Actor, params: &Object) -> Result<Value, Failure> {
         }
     };
     let outcome = match name {
+
+        "list_spaces" => ops::only(&args, &[]).and_then(|()| ops::spaces(api, actor)),
+        "create_space" => ops::create_space(api, actor, &args),
+        "create_list" => ops::create_list(api, actor, &args),
+
         "list_lists" => ops::only(&args, &[]).and_then(|()| ops::lists(api, actor)),
         "list_people" => ops::only(&args, &[]).and_then(|()| ops::spaces(api, actor)),
         "list_tasks" => ops::query_of(&args).and_then(|query| ops::list_tasks(api, actor, &query)),
+        "list_comments" => task_id(&args, &[]).and_then(|id| ops::list_comments(api, actor, &id)),
+        "add_comment" => task_id(&args, &["text"]).and_then(|id| {
+            let mut fields = args.clone();
+            fields.remove("task_id");
+            ops::add_comment(api, actor, &id, &fields)
+        }),
         "get_task" => task_id(&args, &[]).and_then(|id| ops::get_task(api, actor, &id).map(|(task, _)| task)),
         "create_task" => ops::text(&args, "request_id").and_then(|key| {
             ops::create_task(api, actor, &args, key.as_deref()).map(|(mut value, replayed)| {

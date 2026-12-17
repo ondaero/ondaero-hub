@@ -127,6 +127,29 @@ pub fn remove_member(api: &Api, actor: &Actor, space: &str, person: &str) -> Res
     Ok(())
 }
 
+pub fn list_comments(api: &Api, actor: &Actor, id: &str) -> Result<Value> {
+    reading(api, |db, _| {
+        let comments = tasks::comments_of(db, &actor.user_id, id)?.ok_or(tasks::Error::NotFound("task"))?;
+        Ok(json!({"task_id": id, "comments": comments}))
+    })
+}
+
+pub fn add_comment(api: &Api, actor: &Actor, id: &str, args: &Object) -> Result<Value> {
+    if !actor.write {
+        return Err(tasks::Error::Scope);
+    }
+    only(args, &["text"])?;
+    let text = required(args, "text")?;
+    if text.trim().is_empty() || text.chars().count() > tasks::COMMENT_MAX {
+        return Err(invalid("text", "comment text is empty or too long"));
+    }
+    let st = api.hub.lock();
+    let put = json!({"id": crate::random::id(), "task_id": id, "text": text});
+    let (comment, space) = tasks::comment_put(st.store.connection(), &actor.user_id, put.as_object().unwrap())?
+        .ok_or(tasks::Error::NotFound("writable task"))?;
+    api.hub.send_space(&st, &space, &json!({"t": "comment", "op": "put", "comment": comment}));
+    Ok(comment)
+}
 pub const QUERY_FIELDS: [&str; 12] = [
     "list_id", "status", "due_from", "due_to", "my_day", "query", "tag", "pinned", "assignee", "sort", "limit",
     "cursor",

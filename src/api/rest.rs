@@ -32,6 +32,7 @@ pub fn routes() -> Router<Arc<Api>> {
         )
         .route("/api/v1/tasks", get(list_tasks).post(create_task))
         .route("/api/v1/tasks/{id}", get(get_task).patch(update_task))
+        .route("/api/v1/tasks/{id}/comments", get(list_comments).post(add_comment))
         .route("/api/v1/tasks/{id}/complete", post(complete))
         .route("/api/v1/tasks/{id}/reopen", post(reopen))
         .route("/api/v1/tasks/{id}/my-day", put(set_my_day).delete(clear_my_day))
@@ -190,6 +191,18 @@ async fn create_task(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> An
     Ok(with_etag(response, &value))
 }
 
+async fn list_comments(State(api): Shared, headers: HeaderMap, Path(id): Path<String>) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest)?;
+    let value = ops::list_comments(&api, &actor, &id).map_err(fail(&api))?;
+    Ok(reply(StatusCode::OK, &value))
+}
+
+async fn add_comment(State(api): Shared, headers: HeaderMap, Path(id): Path<String>, bytes: Bytes) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest)?;
+    let args = body(&bytes)?;
+    let value = ops::add_comment(&api, &actor, &id, &args).map_err(fail(&api))?;
+    Ok(reply(StatusCode::CREATED, &value))
+}
 async fn get_task(State(api): Shared, headers: HeaderMap, Path(id): Path<String>) -> Answer {
     let actor = actor(&api, &headers, Door::Rest)?;
     let (task, version) = ops::get_task(&api, &actor, &id).map_err(fail(&api))?;

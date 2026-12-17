@@ -212,6 +212,11 @@
         }
       }
     },
+    "/tasks/{id}/comments": {
+      "parameters": [{"$ref":"#/components/parameters/id"}],
+      "get": {"operationId":"listComments","summary":"List comments on a visible task","responses":{"200":{"description":"Comments, oldest first"},"404":{"description":"Task is not visible"}}},
+      "post": {"operationId":"addComment","summary":"Add a comment to a writable task","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","minLength":1,"maxLength":10000}}}}}},"responses":{"201":{"description":"Created comment, including its id"},"403":{"description":"Write scope required"},"404":{"description":"Task not found or not writable"}}}
+    },
     "/tasks/{id}/complete": {"parameters": [{"$ref": "#/components/parameters/id"}], "post": {"summary": "Mark it done", "responses": {"200": {"$ref": "#/components/responses/Written"}}}},
     "/tasks/{id}/reopen": {"parameters": [{"$ref": "#/components/parameters/id"}], "post": {"summary": "Mark it open again", "responses": {"200": {"$ref": "#/components/responses/Written"}}}},
     "/tasks/{id}/my-day": {

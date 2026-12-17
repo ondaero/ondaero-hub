@@ -239,3 +239,10 @@ Not checked:
 - claude.ai or another cloud client signing in with OAuth.
 - Fetching a real Client ID Metadata Document.
 - The Windows and Android apps themselves: their Tasks screens do not use the hub's lists, My day or reminders yet.
+
+### Team operations and task views
+
+- MCP `list_spaces`, `create_space(name)` and `create_list(name, space_id?)` use the same operations as REST. Creating a space makes the caller its owner. Use `list_people` to resolve visible assignees.
+- Read task comments using REST `GET /api/v1/tasks/{id}/comments` or MCP `list_comments(task_id)`. To add one, POST `{"text":"..."}` to that path, or call MCP `add_comment(task_id,text)`. A write needs token write scope and task edit permission. A successful reply includes the comment ID. If a request times out, read the comments before retrying.
+- For My Day use `list_tasks(my_day=date)`, with the Hub's date from `list_lists`. This matches the existing shared task plan date, not a per-person selection. For Next Seven Days, filter `due_from=today` through `due_to=today+6 calendar days`, inclusive, and set `sort=due`. For All Tasks use `status=all` without date filters. Follow `next_cursor`. REST uses those same filters on `GET /api/v1/tasks`.
+- Codex and Claude Code should connect to the same privately reachable Hub. Start with a personal read credential; grant write scope only when needed. The Hub continues to enforce space membership. Do not put live credentials in prompts, repository files or checked-in MCP configuration. The Hub tests exercise the transport; they do not configure either assistant.

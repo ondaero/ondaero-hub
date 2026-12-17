@@ -755,9 +755,14 @@ async fn mcp_follows_the_transport_rules() {
     assert_eq!(
         names,
         [
+            "list_spaces",
+            "create_space",
+            "create_list",
             "list_lists",
             "list_tasks",
             "list_people",
+            "list_comments",
+            "add_comment",
             "get_task",
             "create_task",
             "update_task",
@@ -1035,4 +1040,52 @@ async fn an_mcp_client_signs_in_with_oauth() {
             .unwrap()
             .contains("insufficient_scope")
     );
+}
+
+#[tokio::test]
+async fn team_space_and_list_from_mcp_are_visible_to_rest_members_only() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let api = hub.api();
+    let owner = token(&hub, true);
+    let read = token(&hub, false);
+    let outsider = stranger(&hub);
+    let (member_id, member) = {
+        let st = hub.hub.lock();
+        let db = st.store.connection();
+        let (id, _, _) = tasks::add_user(db, "Member").unwrap();
+        let token = tasks::add_token(db, &id, "member-test", true, None).unwrap().1;
+        (id, token)
+    };
+    let (_, error) = tool(&api, &read, "create_space", json!({"name": "Denied"})).await;
+    assert!(error);
+    let (space, error) = tool(&api, &owner, "create_space", json!({"name": "Build team"})).await;
+    assert!(!error, "{space}");
+    let space_id = space["id"].as_str().unwrap();
+    let roster = call(&api, "PUT", &format!("/api/v1/spaces/{space_id}/members/{member_id}"),
+        &owner, Some(json!({"role": "editor"})), &[]).await;
+    assert_eq!(roster.status, 200, "{}", roster.text());
+    let (list, error) = tool(&api, &member, "create_list", json!({"name": "Sprint", "space_id": space_id})).await;
+    assert!(!error, "{list}");
+    let list_id = list["id"].as_str().unwrap();
+    let (_, denied) = tool(&api, &outsider, "create_list", json!({"name": "No", "space_id": space_id})).await;
+    assert!(denied);
+    let (made, error) = tool(&api, &member, "create_task", json!({
+        "title": "Shared marker", "list_id": list_id, "assignee_ids": [member_id], "request_id": "team-marker"
+    })).await;
+    assert!(!error, "{made}");
+    let path = format!("/api/v1/tasks/{}", made["task_id"].as_str().unwrap());
+    let visible = call(&api, "GET", &path, &owner, None, &[]).await;
+    assert_eq!(visible.status, 200, "{}", visible.text());
+    let id = made["task_id"].as_str().unwrap();
+    let (comment, error) = tool(&api, &member, "add_comment", json!({"task_id": id, "text": "Shared progress"})).await;
+    assert!(!error, "{comment}");
+    let (_, denied) = tool(&api, &read, "add_comment", json!({"task_id": id, "text": "Denied"})).await;
+    assert!(denied);
+    let comments = call(&api, "GET", &format!("{path}/comments"), &owner, None, &[]).await;
+    assert_eq!(comments.status, 200, "{}", comments.text());
+    assert_eq!(comments.json()["comments"], json!([comment]));
+    let hidden_comments = call(&api, "GET", &format!("{path}/comments"), &outsider, None, &[]).await;
+    assert_eq!(hidden_comments.status, 404, "{}", hidden_comments.text());
+    let hidden = call(&api, "GET", &path, &outsider, None, &[]).await;
+    assert_eq!(hidden.status, 404, "{}", hidden.text());
 }
