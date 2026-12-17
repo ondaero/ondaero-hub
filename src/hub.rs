@@ -6,7 +6,7 @@
 //! timer, reminders, asking the first hub's phone) runs in its own task. The HTTP side (`http`) only reads requests
 //! and calls in here, so a dashboard can call the same methods.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -92,6 +92,8 @@ pub struct State {
     /// Each device's open sockets, by connection.
     pub sockets: IndexMap<String, IndexMap<u64, Peer>>,
     pub devices: IndexMap<String, Device>,
+    /// Devices with an `assistant_chat` request still with the hosted assistant: one at a time each.
+    assistant_busy: HashSet<String>,
     pub media: IndexMap<String, Value>,
     pub invites: IndexMap<String, Invite>,
     pub joins: HashMap<String, Join>,
@@ -180,6 +182,7 @@ impl Hub {
             focus_log,
             sockets: IndexMap::new(),
             devices,
+            assistant_busy: HashSet::new(),
             media: IndexMap::new(),
             invites: IndexMap::new(),
             joins: HashMap::new(),
@@ -574,30 +577,75 @@ impl Hub {
         Ok(())
     }
 
+    /// Whether the hosted assistant is set up for this device's person (`welcome.team_capabilities.assistant_chat`).
+    pub fn hosted_assistant_for(&self, user_id: &str) -> bool {
+        self.hosted_assistant.get().is_some_and(|hosted| hosted.owns(user_id))
+    }
+
+    /// An `assistant_chat` for the hosted assistant, if it is set up for this device's person (else `false`, and
+    /// the message is refused as any other). The provider may take seconds: it is asked in a task of its own, so
+    /// the device's socket keeps reading (and answering pings), and the answer goes to the device when it comes.
+    /// One request per device at a time; another meanwhile gets `busy`.
+    fn ask_hosted_assistant(self: &Arc<Self>, device_id: &str, message: &Object) -> bool {
+        let Some(hosted) = self.hosted_assistant.get() else {
+            return false;
+        };
+        let mut st = self.lock();
+        let Some(owner) = st
+            .devices
+            .get(device_id)
+            .filter(|device| hosted.owns(&device.user_id))
+            .map(|device| device.user_id.clone())
+        else {
+            return false;
+        };
+        if !st.assistant_busy.insert(device_id.to_owned()) {
+            if let Some(request_id) = message
+                .get("request_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty() && id.len() <= 80)
+            {
+                let busy =
+                    json!({"t": "assistant_chat_result", "request_id": request_id, "ok": false, "error": "busy"});
+                self.send_device(&st, device_id, &busy);
+            }
+            return true;
+        }
+        drop(st);
+        /// Frees the device for its next request however the task ends (an answer, a panic, the hub stopping).
+        struct InFlight(Arc<Hub>, String);
+        impl Drop for InFlight {
+            fn drop(&mut self) {
+                self.0.lock().assistant_busy.remove(&self.1);
+            }
+        }
+        let in_flight = InFlight(Arc::clone(self), device_id.to_owned());
+        let message = message.clone();
+        tokio::spawn(async move {
+            let Some(hosted) = in_flight.0.hosted_assistant.get() else {
+                return;
+            };
+            let answer = hosted.handle(&message).await;
+            let (hub, device_id) = (Arc::clone(&in_flight.0), in_flight.1.clone());
+            drop(in_flight);
+            let Some(answer) = answer else {
+                return;
+            };
+            let st = hub.lock();
+            // Still the same person's device (it may have been removed meanwhile).
+            if st.devices.get(&device_id).is_some_and(|device| device.user_id == owner) {
+                hub.send_device(&st, &device_id, &answer);
+            }
+        });
+        true
+    }
+
     pub async fn received(self: &Arc<Self>, device_id: &str, message: Object) {
         let Some(Value::String(kind)) = message.get("t") else {
             return;
         };
-        if kind == "assistant_chat" {
-            if let Some(hosted) = self.hosted_assistant.get() {
-                let owner = {
-                    let st = self.lock();
-                    st.devices
-                        .get(device_id)
-                        .filter(|d| hosted.owns(&d.user_id))
-                        .map(|d| d.user_id.clone())
-                };
-                if let Some(owner) = owner {
-                    let answer = hosted.handle(&message).await;
-                    let st = self.lock();
-                    if st.devices.get(device_id).is_some_and(|d| d.user_id == owner) {
-                        if let Some(answer) = answer {
-                            self.send_device(&st, device_id, &answer);
-                        }
-                    }
-                    return;
-                }
-            }
+        if kind == "assistant_chat" && self.ask_hosted_assistant(device_id, &message) {
+            return;
         }
         // Asking the first hub's phone waits on the network: done outside the lock.
         let ask_phone = {
