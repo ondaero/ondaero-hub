@@ -69,6 +69,7 @@ async fn connected(hub: Arc<Hub>, device_id: String, host: Option<String>, socke
         let you = device.public(true);
         let (kind, owner) = (device.kind.clone(), device.is_owner());
         let user = device.user_id.clone();
+        let mesh = hub.mesh_of(device);
         let team = crate::hub::logged(tasks::team_of(st.store.connection(), &user).map_err(crate::hub::db_error));
         st.sockets
             .entry(device_id.clone())
@@ -94,8 +95,8 @@ async fn connected(hub: Arc<Hub>, device_id: String, host: Option<String>, socke
                    else { json!({"port": hub.config.tls_port, "fingerprint": hub.config.fingerprint}) },
             "you": you,
             "server_ms": now_ms(),
-            "devices": hub.device_list(&st),
-            "timer": st.timer.state(now_ms()),
+            "devices": hub.device_list(&st, &mesh),
+            "timer": st.mesh(&mesh).timer.state(now_ms()),
             "tasks": crate::hub::logged(tasks::tasks_of(st.store.connection(), &user).map_err(crate::hub::db_error))
                 .iter().map(tasks::Task::wire).collect::<Vec<_>>(),
             "lists": crate::hub::logged(tasks::lists_of(st.store.connection(), &user).map_err(crate::hub::db_error))
@@ -103,16 +104,16 @@ async fn connected(hub: Arc<Hub>, device_id: String, host: Option<String>, socke
             "me": team["me"],
             "spaces": team["spaces"],
             "members": team["members"],
-            "media": Value::Object(st.media.iter().map(|(key, value)| (key.clone(), value.clone())).collect()),
-            "settings": Value::Object(st.settings.clone()),
-            "focus_log": Value::Array(st.focus_log.clone()),
+            "media": Value::Object(hub.media_of(&st, &mesh)),
+            "settings": Value::Object(st.mesh(&mesh).settings.clone()),
+            "focus_log": Value::Array(st.mesh(&mesh).focus_log.clone()),
         });
         let _ = peer.send(Outgoing::Text(py::dumps(&welcome, true)));
         // Asks to join made while this owner was away.
         if owner {
             let now = Instant::now();
             for pending in st.joins.values() {
-                if pending.status == Status::Pending && pending.until > now {
+                if pending.status == Status::Pending && pending.until > now && pending.mesh == mesh {
                     let _ = peer.send(Outgoing::Text(py::dumps(&hub.join_request(&st, pending), true)));
                 }
             }
@@ -209,8 +210,10 @@ async fn connected(hub: Arc<Hub>, device_id: String, host: Option<String>, socke
             crate::hub::logged(store.seen(device));
         }
         if st.media.shift_remove(&device_id).is_some() {
+            let mesh = hub.mesh_of_id(&st, &device_id);
             hub.send(
                 &st,
+                &mesh,
                 &json!({"t": "media", "device": device_id, "data": null}),
                 "all",
                 None,

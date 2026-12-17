@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::{Answer, AppState, Failure, Peer, authorized, body, json, query};
-use crate::hub::JOIN_WAIT;
+use crate::hub::{JOIN_WAIT, Mesh};
 use crate::joining::{self, Grant, Invite, Join, Status};
 use crate::py;
 use crate::store::{ROLES, digest};
@@ -195,6 +195,17 @@ async fn join(State(hub): State<AppState>, peer: Option<Extension<Peer>>, bytes:
         status: Status::Pending,
         token: None,
         device: None,
+        mesh: match &way {
+            Way::Code(Invite {
+                grant: Grant::Asked(by),
+                ..
+            }) => hub.mesh_of_id(&st, by),
+            Way::Code(Invite {
+                grant: Grant::Person(person),
+                ..
+            }) => hub.mesh_of_person(person),
+            _ => Mesh::Hub,
+        },
         changed,
     };
     let (join_id, check, kind, request) = (
@@ -216,10 +227,11 @@ async fn join(State(hub): State<AppState>, peer: Option<Extension<Peer>>, bytes:
             grant: Grant::Asked(by),
             ..
         }) => {
-            let mut asked = hub.send(&st, &request, by, None, None);
-            for owner in hub.owners(&st) {
+            let mesh = hub.mesh_of_id(&st, by);
+            let mut asked = hub.send(&st, &mesh, &request, by, None, None);
+            for owner in hub.owners(&st, &mesh) {
                 if &owner != by {
-                    asked += hub.send(&st, &request, &owner, None, None);
+                    asked += hub.send(&st, &mesh, &request, &owner, None, None);
                 }
             }
             tracing::info!("a device asks to join ({kind}), {asked} asked");
@@ -451,7 +463,7 @@ async fn join_answer(
     {
         let st = hub.lock();
         let pending = st.joins.get(&join_id).ok_or_else(missing)?;
-        if pending.until < Instant::now() || pending.status != Status::Pending {
+        if pending.until < Instant::now() || pending.status != Status::Pending || pending.mesh != hub.mesh_of(&owner) {
             return Err(missing());
         }
     }
@@ -490,8 +502,10 @@ async fn join_answer(
         hub.admit(&mut st, &join_id, person.as_deref())?;
     }
     tracing::info!("a join was {}", if allow { "allowed" } else { "refused" });
+    let mesh = hub.mesh_of(&owner);
     hub.to_owners(
         &mut st,
+        &mesh,
         &json!({"t": "join_done", "join_id": join_id, "allowed": allow, "person_id": person}),
     );
     let status = st
@@ -502,13 +516,14 @@ async fn join_answer(
 }
 
 async fn devices_list(State(hub): State<AppState>, headers: HeaderMap) -> Answer {
-    authorized(&hub, &headers)?;
+    let asking = authorized(&hub, &headers)?;
     let st = hub.lock();
-    Ok(json(&json!({"devices": hub.device_list(&st)})))
+    Ok(json(&json!({"devices": hub.device_list(&st, &hub.mesh_of(&asking))})))
 }
 
-/// The device id in the path, if the asking device may change it: an owner any, a member only itself.
-fn allowed_over(hub: &AppState, headers: &HeaderMap, device_id: &str) -> Result<(), Failure> {
+/// The device id in the path, if the asking device may change it: an owner any of its mesh, a member only itself.
+/// The asking device's mesh, in which the device must be (one of another mesh is not known here).
+fn allowed_over(hub: &AppState, headers: &HeaderMap, device_id: &str) -> Result<Mesh, Failure> {
     let asking = authorized(hub, headers)?;
     if !asking.is_owner() && asking.id != device_id {
         return Err(Failure::new(
@@ -516,7 +531,14 @@ fn allowed_over(hub: &AppState, headers: &HeaderMap, device_id: &str) -> Result<
             "only an owner changes other devices",
         ));
     }
-    Ok(())
+    Ok(hub.mesh_of(&asking))
+}
+
+/// Whether `device_id` is a device of `mesh`.
+fn in_mesh(hub: &AppState, st: &crate::hub::State, mesh: &Mesh, device_id: &str) -> bool {
+    st.devices
+        .get(device_id)
+        .is_some_and(|device| hub.mesh_of(device) == *mesh)
 }
 
 async fn device_rename(
@@ -525,8 +547,8 @@ async fn device_rename(
     headers: HeaderMap,
     bytes: Bytes,
 ) -> Answer {
-    allowed_over(&hub, &headers, &device_id)?;
-    let known = hub.lock().devices.contains_key(&device_id);
+    let mesh = allowed_over(&hub, &headers, &device_id)?;
+    let known = in_mesh(&hub, &hub.lock(), &mesh, &device_id);
     let name = py::clean(&py::text_of(&body(&bytes)?, "name", ""), 40);
     if !known {
         return Err(Failure::status(StatusCode::NOT_FOUND));
@@ -535,6 +557,9 @@ async fn device_rename(
         return Err(Failure::new(StatusCode::BAD_REQUEST, "name"));
     }
     let mut st = hub.lock();
+    if !in_mesh(&hub, &st, &mesh, &device_id) {
+        return Err(Failure::status(StatusCode::NOT_FOUND));
+    }
     st.store.rename_device(&device_id, &name)?;
     let online = st.sockets.contains_key(&device_id);
     let device = st
@@ -549,12 +574,16 @@ async fn device_rename(
 
 /// A device's access taken away: its token stops working at once, and it needs a new invite to come back.
 async fn device_remove(State(hub): State<AppState>, Path(device_id): Path<String>, headers: HeaderMap) -> Answer {
-    allowed_over(&hub, &headers, &device_id)?;
+    let mesh = allowed_over(&hub, &headers, &device_id)?;
     let mut st = hub.lock();
+    if st.devices.contains_key(&device_id) && !in_mesh(&hub, &st, &mesh, &device_id) {
+        return Err(Failure::status(StatusCode::NOT_FOUND));
+    }
+    let in_this_mesh = st.devices.values().filter(|device| hub.mesh_of(device) == mesh).count();
     if let Some(removing) = st.devices.get(&device_id)
         && removing.is_owner()
-        && hub.owners(&st) == [device_id.clone()]
-        && st.devices.len() > 1
+        && hub.owners(&st, &mesh) == [device_id.clone()]
+        && in_this_mesh > 1
     {
         return Err(Failure::new(
             StatusCode::CONFLICT,
@@ -569,7 +598,14 @@ async fn device_remove(State(hub): State<AppState>, Path(device_id): Path<String
     for peer in st.sockets.shift_remove(&device_id).unwrap_or_default().values() {
         let _ = peer.send(crate::hub::Outgoing::Close(4001, "removed"));
     }
-    hub.send(&st, &json!({"t": "device_removed", "id": device_id}), "all", None, None);
+    hub.send(
+        &st,
+        &mesh,
+        &json!({"t": "device_removed", "id": device_id}),
+        "all",
+        None,
+        None,
+    );
     tracing::info!("a device was removed");
     Ok(json(&json!({"removed": device_id})))
 }

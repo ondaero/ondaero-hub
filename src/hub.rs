@@ -91,10 +91,76 @@ pub struct LegacyDevice {
     pub charging: bool,
 }
 
-pub struct State {
-    pub store: Store,
+/// The devices that see one another: what one sends with `to` (a device id, `all`, `others`, …), their list, their
+/// presence, media, shared settings, timer and focus log. A self-hosted hub is one mesh, `Hub`; on a cloud hub each
+/// account (person) is a mesh of its own, `Person`, and nothing of the mesh crosses to another.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Mesh {
+    Hub,
+    Person(String),
+}
+
+/// What the devices of one mesh share.
+pub struct MeshState {
     pub settings: Object,
     pub focus_log: Vec<Value>,
+    pub timer: Pomodoro,
+    timer_task: Option<AbortHandle>,
+}
+
+impl MeshState {
+    /// As kept: the hub's mesh in the kv table (as always), a person's in `person_state`.
+    fn load(store: &Store, mesh: &Mesh) -> MeshState {
+        let get = |key: &str| logged(mesh_get(store, mesh, key));
+        let mut settings = default_settings();
+        settings.extend(object(get("settings")));
+        let focus_log = match get("focus_log") {
+            Value::Array(entries) => entries,
+            _ => Vec::new(),
+        };
+        MeshState {
+            settings,
+            focus_log,
+            timer: Pomodoro::load(&object(get("timer"))),
+            timer_task: None,
+        }
+    }
+}
+
+fn mesh_get(store: &Store, mesh: &Mesh, key: &str) -> rusqlite::Result<Value> {
+    match mesh {
+        Mesh::Hub => store.get(key),
+        Mesh::Person(person) => {
+            let text: Option<String> = rusqlite::OptionalExtension::optional(store.connection().query_row(
+                "SELECT value FROM person_state WHERE person_id = ? AND key = ?",
+                [person, key],
+                |row| row.get(0),
+            ))?;
+            Ok(text
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or(Value::Null))
+        }
+    }
+}
+
+fn mesh_put(store: &Store, mesh: &Mesh, key: &str, value: &Value) -> rusqlite::Result<()> {
+    match mesh {
+        Mesh::Hub => store.put(key, value),
+        Mesh::Person(person) => {
+            store.connection().execute(
+                "INSERT INTO person_state (person_id, key, value) VALUES (?, ?, ?) \
+                 ON CONFLICT(person_id, key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![person, key, py::dumps(value, true)],
+            )?;
+            Ok(())
+        }
+    }
+}
+
+pub struct State {
+    pub store: Store,
+    /// Each mesh's shared state, loaded as it is first needed.
+    pub meshes: HashMap<Mesh, MeshState>,
     /// Each device's open sockets, by connection.
     pub sockets: IndexMap<String, IndexMap<u64, Peer>>,
     pub devices: IndexMap<String, Device>,
@@ -111,8 +177,6 @@ pub struct State {
     pub hub_name: Option<String>,
     /// The host each device last reached the hub at (its socket's `Host`), for the links of its invites.
     pub hosts: HashMap<String, String>,
-    pub timer: Pomodoro,
-    timer_task: Option<AbortHandle>,
     remind_task: Option<AbortHandle>,
     // The first hub's listeners, its devices, and what is replayed to a listener as it comes.
     pub legacy: Vec<LegacyListener>,
@@ -121,6 +185,16 @@ pub struct State {
     pub legacy_lines: IndexMap<String, String>,
     pub ringing: Option<(String, Instant)>,
     pub sent: u64,
+}
+
+impl State {
+    /// A mesh's shared state, read from the database the first time.
+    pub fn mesh(&mut self, mesh: &Mesh) -> &mut MeshState {
+        let State { store, meshes, .. } = self;
+        meshes
+            .entry(mesh.clone())
+            .or_insert_with(|| MeshState::load(store, mesh))
+    }
 }
 
 pub struct Hub {
@@ -178,26 +252,22 @@ fn object(value: Value) -> Object {
 impl Hub {
     pub fn new(store: Store, config: HubConfig) -> rusqlite::Result<Arc<Hub>> {
         tasks::backfill_due(store.connection(), &config.clock).map_err(db_error)?;
-        let mut settings = default_settings();
-        settings.extend(object(store.get("settings")?));
-        let focus_log = match store.get("focus_log")? {
-            Value::Array(entries) => entries,
-            _ => Vec::new(),
-        };
+        let mut meshes = HashMap::new();
+        if config.cloud.is_none() {
+            meshes.insert(Mesh::Hub, MeshState::load(&store, &Mesh::Hub));
+        }
         let devices = store
             .devices()?
             .into_iter()
             .map(|device| (device.id.clone(), device))
             .collect();
-        let timer = Pomodoro::load(&object(store.get("timer")?));
         let hub_name = match store.get("hub_name")? {
             Value::String(name) if !name.trim().is_empty() => Some(name),
             _ => None,
         };
         let state = State {
             store,
-            settings,
-            focus_log,
+            meshes,
             sockets: IndexMap::new(),
             devices,
             assistant_busy: HashSet::new(),
@@ -209,8 +279,6 @@ impl Hub {
             email_ips: Window::new(joining::EMAIL_CODES_PER_IP, joining::EMAIL_CODES_SECONDS),
             hub_name,
             hosts: HashMap::new(),
-            timer,
-            timer_task: None,
             remind_task: None,
             legacy: Vec::new(),
             legacy_phones: Vec::new(),
@@ -280,11 +348,53 @@ impl Hub {
     /// The timer's wake-up and the reminders, as the hub starts.
     pub fn start(self: &Arc<Self>) {
         let mut st = self.lock();
-        self.schedule_timer(&mut st);
+        if self.is_cloud() {
+            // Each person's running timer, so it moves on while none of their devices is connected.
+            let running: Vec<String> = logged((|| {
+                let mut query = st
+                    .store
+                    .connection()
+                    .prepare("SELECT person_id FROM person_state WHERE key = 'timer'")?;
+                query.query_map([], |row| row.get(0))?.collect()
+            })());
+            for person in running {
+                let mesh = Mesh::Person(person);
+                if st.mesh(&mesh).timer.ends_at_ms.is_some() {
+                    self.schedule_timer(&mut st, &mesh);
+                }
+            }
+        } else {
+            self.schedule_timer(&mut st, &Mesh::Hub);
+        }
         self.schedule_reminders(&mut st);
     }
 
     // Who
+
+    /// The mesh a device is in: the hub's, or on a cloud hub its person's.
+    pub fn mesh_of(&self, device: &Device) -> Mesh {
+        if self.is_cloud() {
+            Mesh::Person(device.user_id.clone())
+        } else {
+            Mesh::Hub
+        }
+    }
+
+    /// The mesh of a person's devices.
+    pub fn mesh_of_person(&self, person: &str) -> Mesh {
+        if self.is_cloud() {
+            Mesh::Person(person.to_string())
+        } else {
+            Mesh::Hub
+        }
+    }
+
+    /// The mesh of the device `device_id` (a first hub's device, or one not known: the hub's).
+    pub fn mesh_of_id(&self, st: &State, device_id: &str) -> Mesh {
+        st.devices
+            .get(device_id)
+            .map_or(Mesh::Hub, |device| self.mesh_of(device))
+    }
 
     /// The device a token belongs to.
     pub fn device_of(&self, st: &State, token: &str) -> Option<Device> {
@@ -371,27 +481,33 @@ impl Hub {
         st.invites.values().cloned().collect()
     }
 
-    pub fn owners(&self, st: &State) -> Vec<String> {
+    /// The owner devices of a mesh.
+    pub fn owners(&self, st: &State, mesh: &Mesh) -> Vec<String> {
         st.devices
             .values()
-            .filter(|device| device.is_owner())
+            .filter(|device| device.is_owner() && self.mesh_of(device) == *mesh)
             .map(|device| device.id.clone())
             .collect()
     }
 
-    pub fn to_owners(&self, st: &mut State, message: &Value) -> usize {
-        self.owners(st)
+    pub fn to_owners(&self, st: &mut State, mesh: &Mesh, message: &Value) -> usize {
+        self.owners(st, mesh)
             .iter()
-            .map(|owner| self.send(st, message, owner, None, None))
+            .map(|owner| self.send(st, mesh, message, owner, None, None))
             .sum()
     }
 
-    pub fn device_list(&self, st: &State) -> Vec<Value> {
+    /// The devices of a mesh, as devices list them (the first hub's are the hub's mesh's).
+    pub fn device_list(&self, st: &State, mesh: &Mesh) -> Vec<Value> {
         let mut listed: Vec<Value> = st
             .devices
             .values()
+            .filter(|device| self.mesh_of(device) == *mesh)
             .map(|device| device.public(st.sockets.contains_key(&device.id)))
             .collect();
+        if *mesh != Mesh::Hub {
+            return listed;
+        }
         for (key, legacy) in &st.legacy_devices {
             listed.push(json!({
                 "id": key,
@@ -407,18 +523,36 @@ impl Hub {
         listed
     }
 
+    /// What is playing on the devices of a mesh, by device.
+    pub fn media_of(&self, st: &State, mesh: &Mesh) -> Object {
+        st.media
+            .iter()
+            .filter(|(device_id, _)| self.mesh_of_id(st, device_id) == *mesh)
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    }
+
     // Sending
 
-    /// `message` to the devices `to` names (a device's id, "all", "others", "computers", "phones"): how many
-    /// sockets it went to. A `command` goes only to devices that run it (those that said which commands they run).
-    pub fn send(&self, st: &State, message: &Value, to: &str, sender: Option<&str>, command: Option<&str>) -> usize {
+    /// `message` to the devices of `mesh` that `to` names (a device's id, "all", "others", "computers",
+    /// "phones"): how many sockets it went to. A `command` goes only to devices that run it (those that said which
+    /// commands they run). A device of another mesh is never reached, even by its id.
+    pub fn send(
+        &self,
+        st: &State,
+        mesh: &Mesh,
+        message: &Value,
+        to: &str,
+        sender: Option<&str>,
+        command: Option<&str>,
+    ) -> usize {
         let data = py::dumps(message, false);
         let mut count = 0;
         for (device_id, peers) in &st.sockets {
             let Some(device) = st.devices.get(device_id) else {
                 continue;
             };
-            if !addressed(device, to, sender) {
+            if !addressed(mesh, &self.mesh_of(device), device, to, sender) {
                 continue;
             }
             if let (Some(command), Some(accepts)) = (command, &device.accepts)
@@ -445,82 +579,106 @@ impl Hub {
         st.sent += 1;
     }
 
+    /// A device's presence, battery or name changed: the devices of its mesh hear of it.
     pub fn device_changed(&self, st: &State, device_id: &str) {
-        if let Some(listed) = self.device_list(st).into_iter().find(|item| item["id"] == device_id) {
-            self.send(st, &json!({"t": "device", "device": listed}), "all", None, None);
+        let mesh = self.mesh_of_id(st, device_id);
+        if let Some(listed) = self
+            .device_list(st, &mesh)
+            .into_iter()
+            .find(|item| item["id"] == device_id)
+        {
+            self.send(st, &mesh, &json!({"t": "device", "device": listed}), "all", None, None);
         }
     }
 
-    // The timer
+    // The timer: one for each mesh
 
-    pub fn timer_changed(self: &Arc<Self>, st: &mut State, transition: Option<Transition>) {
-        logged(st.store.put("timer", &st.timer.dump()));
-        let mut message = json!({"t": "timer", "state": st.timer.state(now_ms())});
+    pub fn timer_changed(self: &Arc<Self>, st: &mut State, mesh: &Mesh, transition: Option<Transition>) {
+        let state = st.mesh(mesh);
+        let (dump, now_state) = (state.timer.dump(), state.timer.state(now_ms()));
+        logged(mesh_put(&st.store, mesh, "timer", &dump));
+        let mut message = json!({"t": "timer", "state": now_state});
         if let Some((finished, next)) = transition {
             message["finished"] = json!(finished.as_str());
             message["next"] = json!(next.as_str());
         }
-        self.send(st, &message, "all", None, None);
-        self.schedule_timer(st);
+        self.send(st, mesh, &message, "all", None, None);
+        self.schedule_timer(st, mesh);
     }
 
-    fn schedule_timer(self: &Arc<Self>, st: &mut State) {
-        if let Some(task) = st.timer_task.take() {
+    fn schedule_timer(self: &Arc<Self>, st: &mut State, mesh: &Mesh) {
+        let state = st.mesh(mesh);
+        if let Some(task) = state.timer_task.take() {
             task.abort();
         }
-        if let Some(at) = st.timer.ends_at_ms {
+        if let Some(at) = state.timer.ends_at_ms {
             let hub = Arc::clone(self);
-            st.timer_task = Some(tokio::spawn(async move { hub.timer_wake(at).await }).abort_handle());
+            let woken = mesh.clone();
+            state.timer_task = Some(tokio::spawn(async move { hub.timer_wake(woken, at).await }).abort_handle());
         }
     }
 
-    async fn timer_wake(self: Arc<Self>, at: i64) {
+    async fn timer_wake(self: Arc<Self>, mesh: Mesh, at: i64) {
         sleep_until_ms(at).await;
         let mut st = self.lock();
-        let lasted = st.timer.duration_ms;
-        if let Some(transition) = st.timer.tick(now_ms()) {
-            st.timer_task = None;
+        let state = st.mesh(&mesh);
+        let lasted = state.timer.duration_ms;
+        if let Some(transition) = state.timer.tick(now_ms()) {
+            state.timer_task = None;
             if transition.0 == Phase::Focus {
-                self.focus_done(&mut st, lasted);
+                self.focus_done(&mut st, &mesh, lasted);
             }
-            self.timer_changed(&mut st, Some(transition));
+            self.timer_changed(&mut st, &mesh, Some(transition));
         }
     }
 
     /// A focus session ran to its end: kept for the statistics, and told.
-    pub fn focus_done(&self, st: &mut State, lasted_ms: i64) {
+    pub fn focus_done(&self, st: &mut State, mesh: &Mesh, lasted_ms: i64) {
         let now = now_ms();
         let entry = json!({"end_ms": now, "minutes": py::round(lasted_ms as f64 / 60_000.0).max(1)});
         let since = now - FOCUS_DAYS * 24 * 3600 * 1000;
-        st.focus_log.retain(|kept| {
+        let state = st.mesh(mesh);
+        state.focus_log.retain(|kept| {
             kept.get("end_ms")
                 .and_then(Value::as_i64)
                 .is_some_and(|end| end >= since)
         });
-        st.focus_log.push(entry.clone());
-        logged(st.store.put("focus_log", &Value::Array(st.focus_log.clone())));
-        self.send(st, &json!({"t": "focus_log", "entry": entry}), "all", None, None);
+        state.focus_log.push(entry.clone());
+        let log = Value::Array(state.focus_log.clone());
+        logged(mesh_put(&st.store, mesh, "focus_log", &log));
+        self.send(st, mesh, &json!({"t": "focus_log", "entry": entry}), "all", None, None);
     }
 
     // Shared settings: each key's last word wins.
 
-    pub fn settings_changed(&self, st: &mut State, data: &Object) {
-        let mut merged = st.settings.clone();
+    pub fn settings_changed(&self, st: &mut State, mesh: &Mesh, data: &Object) {
+        let mut merged = st.mesh(mesh).settings.clone();
         merged.extend(data.clone());
         let merged = Value::Object(merged);
         if py::dumps(&merged, true).len() > SETTINGS_MAX {
             return;
         }
-        logged(st.store.put("settings", &merged));
-        self.send(st, &json!({"t": "settings", "data": merged}), "all", None, None);
-        st.settings = object(merged);
+        logged(mesh_put(&st.store, mesh, "settings", &merged));
+        self.send(st, mesh, &json!({"t": "settings", "data": merged}), "all", None, None);
+        st.mesh(mesh).settings = object(merged);
     }
 
     // What the hub itself tells: a low battery, a task's reminder.
 
-    /// A note from Ondaero to every device but the one it is about (over both the sockets and the first hub).
-    /// `title` and `text` are English; `code` and `args` let each device word it in its own language.
-    pub fn alert(&self, st: &State, title: &str, text: &str, about: Option<&Device>, code: &str, args: Value) {
+    /// A note from Ondaero to every device of the mesh but the one it is about (over both the sockets and, in the
+    /// hub's mesh, the first hub). `title` and `text` are English; `code` and `args` let each device word it in its
+    /// own language.
+    #[allow(clippy::too_many_arguments)]
+    pub fn alert(
+        &self,
+        st: &State,
+        mesh: &Mesh,
+        title: &str,
+        text: &str,
+        about: Option<&Device>,
+        code: &str,
+        args: Value,
+    ) {
         let mut data = json!({"app": "Ondaero", "title": title, "text": text});
         if !code.is_empty() {
             data["code"] = json!(code);
@@ -529,11 +687,15 @@ impl Hub {
         let about_id = about.map(|device| device.id.as_str());
         self.send(
             st,
+            mesh,
             &json!({"t": "event", "from": "hub", "kind": "note", "data": data}),
             "others",
             about_id,
             None,
         );
+        if *mesh != Mesh::Hub {
+            return;
+        }
         let line = format!(
             "/note?{}",
             py::urlencode([("app", "Ondaero"), ("title", title), ("text", text)])
@@ -546,16 +708,18 @@ impl Hub {
         }
     }
 
-    fn battery_news(&self, st: &State, device: &Device, before: Option<i64>, level: i64, charging: bool) {
-        let low = py::int_or(&st.settings, "battery_low", 0);
-        let full = py::int_or(&st.settings, "battery_full", 0);
+    fn battery_news(&self, st: &mut State, device: &Device, before: Option<i64>, level: i64, charging: bool) {
+        let mesh = self.mesh_of(device);
+        let settings = &st.mesh(&mesh).settings;
+        let low = py::int_or(settings, "battery_low", 0);
+        let full = py::int_or(settings, "battery_full", 0);
         let args = json!({"device": device.name, "level": level});
         if low != 0 && !charging && level <= low && before.is_none_or(|before| before > low) {
             let text = format!("{}: {level}% left", device.name);
-            self.alert(st, "Battery low", &text, Some(device), "battery_low", args);
+            self.alert(st, &mesh, "Battery low", &text, Some(device), "battery_low", args);
         } else if full != 0 && charging && before.is_some_and(|before| before < full) && full <= level {
             let text = format!("{}: {level}%, you can unplug it", device.name);
-            self.alert(st, "Charged", &text, Some(device), "battery_full", args);
+            self.alert(st, &mesh, "Charged", &text, Some(device), "battery_full", args);
         }
     }
 
@@ -728,6 +892,7 @@ impl Hub {
             let Some(device) = st.devices.get(device_id).cloned() else {
                 return;
             };
+            let mesh = self.mesh_of(&device);
             match kind.as_str() {
                 "event" => {
                     let data = match message.get("data") {
@@ -740,7 +905,7 @@ impl Hub {
                 }
                 "settings" => {
                     if let Some(Value::Object(data)) = message.get("data") {
-                        self.settings_changed(&mut st, data);
+                        self.settings_changed(&mut st, &mesh, data);
                     }
                     None
                 }
@@ -781,7 +946,7 @@ impl Hub {
                         }
                     };
                     let told = json!({"t": "media", "device": device.id, "data": data});
-                    self.send(&st, &told, "others", Some(&device.id), None);
+                    self.send(&st, &mesh, &told, "others", Some(&device.id), None);
                     None
                 }
                 "timer" => {
@@ -790,8 +955,8 @@ impl Hub {
                         _ => Object::new(),
                     };
                     let action = py::text_of(&message, "action", "");
-                    let transition = st.timer.apply(&action, &args, now_ms());
-                    self.timer_changed(&mut st, transition);
+                    let transition = st.mesh(&mesh).timer.apply(&action, &args, now_ms());
+                    self.timer_changed(&mut st, &mesh, transition);
                     None
                 }
                 "task" => {
@@ -862,7 +1027,8 @@ impl Hub {
             let reached = self.tell_phone().await;
             let mut st = self.lock();
             if name == "reject" {
-                self.call_ended(&mut st);
+                let mesh = self.mesh_of_id(&st, device_id);
+                self.call_ended(&mut st, &mesh);
             }
             tracing::info!("{} asks {name} ({} sent)", device_id, sent + usize::from(reached));
         }
@@ -1106,7 +1272,8 @@ impl Hub {
         let name = logged(tasks::user_name(st.store.connection(), &device.user_id).map_err(db_error));
         let told = json!({"t": "device_signed_in", "device": device.public(false), "person_id": device.user_id,
                           "person_name": name, "via": via});
-        self.to_owners(st, &told);
+        let mesh = self.mesh_of(device);
+        self.to_owners(st, &mesh, &told);
     }
 
     fn command(self: &Arc<Self>, st: &mut State, device: &Device, message: &Object) -> Option<(String, usize)> {
@@ -1125,7 +1292,8 @@ impl Hub {
             "name": name,
             "args": args,
         });
-        let mut sent = self.send(st, &command, &to, Some(&device.id), Some(&name));
+        let mesh = self.mesh_of(device);
+        let mut sent = self.send(st, &mesh, &command, &to, Some(&device.id), Some(&name));
         if (name == "reject" || name == "find") && ["phones", "others", "all"].contains(&to.as_str()) {
             let (count, ask_phone) = self.legacy_phone_ask(st, &name);
             sent += count;
@@ -1134,7 +1302,7 @@ impl Hub {
             }
         }
         if name == "reject" {
-            self.call_ended(st);
+            self.call_ended(st, &mesh);
         }
         tracing::info!("{} asks {name} of {to} ({sent})", device.name);
         None
@@ -1188,7 +1356,7 @@ impl Hub {
             return;
         }
         let told = json!({"t": "event", "from": device.id, "kind": kind, "data": data});
-        self.send(st, &told, "others", Some(&device.id), None);
+        self.send(st, &self.mesh_of(device), &told, "others", Some(&device.id), None);
         if kind == "mixer" {
             return;
         }
@@ -1200,11 +1368,11 @@ impl Hub {
         self.legacy_send(st, &line, None);
     }
 
-    pub fn call_ended(&self, st: &mut State) {
+    pub fn call_ended(&self, st: &mut State, mesh: &Mesh) {
         st.ringing = None;
         self.legacy_send(st, "/call?state=end", None);
         let ended = json!({"t": "event", "from": "hub", "kind": "call", "data": {"state": "end"}});
-        self.send(st, &ended, "all", None, None);
+        self.send(st, mesh, &ended, "all", None, None);
     }
 
     fn task(self: &Arc<Self>, st: &mut State, device: &Device, message: &Object) {
@@ -1576,7 +1744,12 @@ pub fn one_line(text: &str) -> String {
         .to_string()
 }
 
-fn addressed(device: &Device, to: &str, sender: Option<&str>) -> bool {
+/// Whether a device of `device_mesh` is one of those `to` names, sent in `mesh` (by `sender`): never one of another
+/// mesh.
+fn addressed(mesh: &Mesh, device_mesh: &Mesh, device: &Device, to: &str, sender: Option<&str>) -> bool {
+    if mesh != device_mesh {
+        return false;
+    }
     let other = Some(device.id.as_str()) != sender;
     match to {
         "all" => true,
@@ -1651,5 +1824,43 @@ async fn tell_phone(url: &str, token: &str) -> bool {
             tracing::warn!("phone not reached: {error}");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mesh, addressed};
+    use crate::store::Device;
+
+    fn device(id: &str, kind: &str, person: &str) -> Device {
+        Device {
+            id: id.into(),
+            name: id.into(),
+            kind: kind.into(),
+            battery: None,
+            charging: false,
+            last_seen_ms: 0,
+            role: "owner".into(),
+            platform: String::new(),
+            app_version: String::new(),
+            user_id: person.into(),
+            accepts: None,
+        }
+    }
+
+    #[test]
+    fn addressed_never_reaches_another_mesh() {
+        let (a, b) = (Mesh::Person("a".into()), Mesh::Person("b".into()));
+        let phone = device("b-phone", "phone", "b");
+        for to in ["all", "others", "phones", "computers", "b-phone"] {
+            assert!(!addressed(&a, &b, &phone, to, Some("a-pc")), "{to}");
+            assert!(!addressed(&Mesh::Hub, &b, &phone, to, None), "{to}");
+            assert!(addressed(&b, &b, &phone, to, Some("b-pc")) || to == "computers", "{to}");
+        }
+        let pc = device("pc", "windows", "a");
+        assert!(addressed(&Mesh::Hub, &Mesh::Hub, &pc, "computers", Some("phone")));
+        assert!(!addressed(&Mesh::Hub, &Mesh::Hub, &pc, "others", Some("pc")));
+        assert!(!addressed(&Mesh::Hub, &Mesh::Hub, &pc, "phones", None));
+        assert!(addressed(&Mesh::Hub, &Mesh::Hub, &pc, "pc", None));
     }
 }

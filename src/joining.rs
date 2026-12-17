@@ -135,6 +135,8 @@ pub struct Join {
     pub status: Status,
     pub token: Option<String>,
     pub device: Option<Device>,
+    /// The devices that answer it: those of this mesh.
+    pub mesh: crate::hub::Mesh,
     /// Set once the answer is known.
     pub changed: watch::Sender<bool>,
 }

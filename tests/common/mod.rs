@@ -28,6 +28,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
 pub const SETUP: &str = "setup-token-0123456789";
+/// Where the apps reach a cloud hub in the tests.
+pub const CLOUD_URL: &str = "https://hub.example.test";
 
 pub struct TestHub {
     pub hub: Arc<Hub>,
@@ -47,6 +49,16 @@ impl TestHub {
 
     /// A hub on the data already in `dir` (`sync.db`, `tls/`).
     pub async fn start_in(dir: TempDir, setup: Option<&str>) -> TestHub {
+        TestHub::start_with(dir, setup, None).await
+    }
+
+    /// A cloud hub (`ONDAERO_HUB_MODE=cloud`) at `CLOUD_URL`, sign-up open, with an empty database.
+    pub async fn start_cloud() -> TestHub {
+        let cloud = ondaero_hub::config::Cloud::new(CLOUD_URL);
+        TestHub::start_with(tempfile::tempdir().expect("a folder"), None, Some(cloud)).await
+    }
+
+    pub async fn start_with(dir: TempDir, setup: Option<&str>, cloud: Option<ondaero_hub::config::Cloud>) -> TestHub {
         let made = identity(&dir.path().join("tls")).expect("a certificate");
         let store = Store::open(&dir.path().join("sync.db")).expect("a database");
         let hub = Hub::new(
@@ -59,7 +71,7 @@ impl TestHub {
                 setup_token: setup.map(str::to_string),
                 phone_url: None,
                 clock: ondaero_hub::tasks::Clock::utc(),
-                cloud: None,
+                cloud,
             },
         )
         .expect("a hub");
@@ -96,6 +108,11 @@ impl TestHub {
     /// A client over TLS, pinning the hub's fingerprint.
     pub fn tls(&self) -> Client {
         Client::tls(self.tls_port, &self.fingerprint)
+    }
+
+    /// A client of the device side: over TLS on a self-hosted hub.
+    pub fn client(&self) -> Client {
+        self.tls()
     }
 
     /// A client of the API listener.
@@ -400,5 +417,43 @@ pub fn share_a_space(db: &rusqlite::Connection, a: &str, b: &str) {
             [&space, person],
         )
         .unwrap();
+    }
+}
+
+/// A person with this e-mail, made straight in the database (as an account of a cloud hub).
+pub fn account(hub: &TestHub, email: &str) -> String {
+    let st = hub.hub.lock();
+    let db = st.store.connection();
+    let person = ondaero_hub::tasks::add_user(db, email.split('@').next().unwrap())
+        .unwrap()
+        .0;
+    ondaero_hub::tasks::set_profile(db, &person, None, Some(email)).unwrap();
+    person
+}
+
+/// A device of `person`, made straight in the database and known to the running hub: `(token, device id)`.
+pub fn device_for(hub: &TestHub, person: &str, name: &str, kind: &str, role: &str) -> (String, String) {
+    let mut st = hub.hub.lock();
+    let (device, token) = st
+        .store
+        .add_device(name, kind, role, "Test", "1", Some(person))
+        .unwrap();
+    st.devices.insert(device.id.clone(), device.clone());
+    (token, device.id)
+}
+
+impl Ws {
+    /// Everything that comes within `ms` milliseconds.
+    pub async fn drain(&mut self, ms: u64) -> Vec<Value> {
+        let mut got = Vec::new();
+        let until = tokio::time::Instant::now() + Duration::from_millis(ms);
+        while let Ok(message) = tokio::time::timeout_at(until, self.socket.next()).await {
+            match message {
+                Some(Ok(Message::Text(text))) => got.push(serde_json::from_str(text.as_str()).unwrap()),
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            }
+        }
+        got
     }
 }

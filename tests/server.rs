@@ -265,7 +265,8 @@ async fn a_finished_focus_is_logged() {
     let client = hub.plain();
     let (mut ws_phone, welcome) = client.connect_ws(&client.register("Phone", "phone").await).await;
     assert_eq!(welcome["focus_log"], json!([]));
-    hub.hub.focus_done(&mut hub.hub.lock(), 25 * 60_000);
+    hub.hub
+        .focus_done(&mut hub.hub.lock(), &ondaero_hub::hub::Mesh::Hub, 25 * 60_000);
     let told = ws_phone.next_of("focus_log").await;
     assert_eq!(told["entry"]["minutes"], 25);
 }
@@ -284,7 +285,7 @@ async fn a_running_focus_ends_by_itself() {
     let next = ws.next_of("timer").await;
     assert_eq!(next["finished"], "focus");
     assert_eq!(next["next"], "short_break");
-    assert_eq!(hub.hub.lock().focus_log.len(), 1);
+    assert_eq!(hub.hub.lock().mesh(&ondaero_hub::hub::Mesh::Hub).focus_log.len(), 1);
 }
 
 #[tokio::test]

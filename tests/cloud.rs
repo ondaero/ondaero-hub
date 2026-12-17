@@ -6,8 +6,10 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
+use common::{TestHub, Ws};
 use ondaero_hub::config::Mode;
 use ondaero_hub::store::Store;
+use serde_json::{Value, json};
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures")
@@ -169,4 +171,224 @@ fn a_cloud_database_never_adopts_rows_without_a_person() {
         .query_row("SELECT user_id FROM devices WHERE id = 'd'", [], |row| row.get(0))
         .unwrap();
     assert_eq!(owner, Some(store.first_user().unwrap()));
+}
+
+// 3 on: the isolation test. Accounts A and B with two devices each, and C, who shares a space with A. Everything
+// A's devices do must reach nothing of B; A's attempts on B's ids answer as unknown ids do.
+
+/// What marks A's doings: B must never see it.
+const SECRET: &str = "secret-of-a";
+
+struct Account {
+    person: String,
+    tokens: Vec<String>,
+    devices: Vec<String>,
+}
+
+async fn account_with_devices(hub: &TestHub, email: &str, kinds: &[&str]) -> Account {
+    let person = common::account(hub, email);
+    let mut account = Account {
+        person: person.clone(),
+        tokens: Vec::new(),
+        devices: Vec::new(),
+    };
+    for (index, kind) in kinds.iter().enumerate() {
+        let name = format!("{} {kind} {index}", email.split('@').next().unwrap());
+        let (token, id) = common::device_for(hub, &person, &name, kind, "owner");
+        account.tokens.push(token);
+        account.devices.push(id);
+    }
+    account
+}
+
+struct World {
+    a: Account,
+    b: Account,
+    c: Account,
+}
+
+async fn world(hub: &TestHub) -> World {
+    let a = account_with_devices(hub, "a@example.test", &["windows", "phone"]).await;
+    let b = account_with_devices(hub, "b@example.test", &["windows", "phone"]).await;
+    let c = account_with_devices(hub, "c@example.test", &["phone"]).await;
+    common::share_a_space(hub.hub.lock().store.connection(), &a.person, &c.person);
+    World { a, b, c }
+}
+
+/// A's first device does everything a device may say over its socket, naming `others` (B's device ids) too.
+async fn act(ws: &mut Ws, others: &[String]) {
+    let secret = json!({"title": SECRET, "text": SECRET, "app": SECRET, "name": SECRET, "number": SECRET});
+    ws.send(json!({"t": "hello", "platform": SECRET, "app_version": "9", "accepts": ["find", "clipboard"]}))
+        .await;
+    for kind in ["note", "call", "mixer"] {
+        ws.send(json!({"t": "event", "kind": kind, "data": secret})).await;
+    }
+    ws.send(json!({"t": "event", "kind": "call", "data": {"state": "ringing", "name": SECRET}}))
+        .await;
+    ws.send(json!({"t": "event", "kind": "battery", "data": {"level": 50, "charging": false}}))
+        .await;
+    ws.send(json!({"t": "event", "kind": "battery", "data": {"level": 3, "charging": false}}))
+        .await;
+    let mut targets: Vec<String> = ["all", "others", "phones", "computers"].map(String::from).to_vec();
+    targets.extend(others.iter().cloned());
+    for to in &targets {
+        for name in ["find", "clipboard", "reject"] {
+            ws.send(json!({"t": "command", "to": to, "name": name, "args": {"text": SECRET}}))
+                .await;
+        }
+    }
+    ws.send(json!({"t": "media", "data": {"title": SECRET, "artist": SECRET}}))
+        .await;
+    ws.send(json!({"t": "settings", "data": {"note": SECRET, "battery_low": 20}}))
+        .await;
+    ws.send(json!({"t": "timer", "action": "start", "args": {}})).await;
+    ws.send(json!({"t": "rename", "name": SECRET})).await;
+    let task = format!("{SECRET}-task");
+    ws.send(json!({"t": "task", "op": "put", "task": {"id": task, "title": SECRET, "updated_ms": 1}}))
+        .await;
+    ws.send(json!({"t": "comment", "op": "put", "comment": {"id": format!("{SECRET}-comment"), "task_id": task, "text": SECRET}}))
+        .await;
+    ws.send(json!({"t": "comments", "task_id": task})).await;
+    ws.send(
+        json!({"t": "list", "op": "put", "list": {"id": format!("{SECRET}-list"), "name": SECRET, "updated_ms": 1}}),
+    )
+    .await;
+    ws.send(json!({"t": "team", "op": "space_create", "request_id": "1", "name": SECRET}))
+        .await;
+    ws.send(json!({"t": "profile", "name": SECRET})).await;
+    ws.send(json!({"t": "media", "data": null})).await;
+    ws.send(json!({"t": "timer", "action": "stop", "args": {}})).await;
+}
+
+/// Nothing of A in what B got: no id, no name, nothing A said.
+fn nothing_of(a: &Account, got: &[Value], what: &str) {
+    for message in got {
+        let text = message.to_string();
+        assert!(!text.contains(SECRET), "{what} got {text}");
+        assert!(!text.contains(&a.person), "{what} got {text}");
+        for id in &a.devices {
+            assert!(!text.contains(id.as_str()), "{what} got {text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cloud_account_sees_nothing_of_another() {
+    let hub = TestHub::start_cloud().await;
+    let world = world(&hub).await;
+    let client = hub.client();
+    let mut b_sockets = Vec::new();
+    for token in &world.b.tokens {
+        let (ws, welcome) = client.connect_ws(token).await;
+        nothing_of(&world.a, &[welcome], "B's welcome");
+        b_sockets.push(ws);
+    }
+    let (mut c_ws, _) = client.connect_ws(&world.c.tokens[0]).await;
+    let (mut a2, welcome) = client.connect_ws(&world.a.tokens[1]).await;
+    // A sees its own devices, never B's.
+    let listed = welcome["devices"].to_string();
+    assert!(listed.contains(&world.a.devices[0]) && !listed.contains(&world.b.devices[0]));
+    let (mut a1, _) = client.connect_ws(&world.a.tokens[0]).await;
+    act(&mut a1, &world.b.devices).await;
+
+    // A's other device heard it all (the mesh still works within an account).
+    let heard = a2.drain(800).await;
+    for kind in ["event", "command", "media", "settings", "timer", "device"] {
+        assert!(
+            heard.iter().any(|message| message["t"] == kind),
+            "A's second device lacks {kind}"
+        );
+    }
+    assert!(
+        heard
+            .iter()
+            .any(|message| message["t"] == "event" && message["data"]["code"] == "battery_low")
+    );
+    for (index, ws) in b_sockets.iter_mut().enumerate() {
+        let got = ws.drain(300).await;
+        nothing_of(&world.a, &got, &format!("B's device {index}"));
+    }
+    // C shares a space with A but not A's devices: C hears none of A's device mesh.
+    let got = c_ws.drain(300).await;
+    for message in &got {
+        let kind = message["t"].as_str().unwrap_or_default();
+        assert!(
+            !["event", "command", "media", "settings", "timer", "focus_log"].contains(&kind),
+            "C got {message}"
+        );
+        if kind == "device" {
+            assert_eq!(message["device"]["id"], world.c.devices[0].as_str());
+        }
+        for id in &world.a.devices {
+            assert!(!message.to_string().contains(id.as_str()), "C got {message}");
+        }
+    }
+
+    // Over HTTP: B's list has none of A's; A's tries on B's devices answer as for unknown ids.
+    let devices = client.get("/v1/devices", Some(&world.b.tokens[0])).await;
+    assert_eq!(devices.status, 200);
+    nothing_of(&world.a, &[devices.json()], "B's /v1/devices");
+    let a_token = Some(world.a.tokens[0].as_str());
+    for method in ["PATCH", "DELETE"] {
+        let body = Some(json!({"name": "taken"}).to_string().into_bytes());
+        let unknown = client
+            .request(method, "/v1/devices/0123456789ab", a_token, body.clone())
+            .await;
+        for id in &world.b.devices {
+            let tried = client
+                .request(method, &format!("/v1/devices/{id}"), a_token, body.clone())
+                .await;
+            assert_eq!(
+                (tried.status, tried.body.clone()),
+                (unknown.status, unknown.body.clone()),
+                "{method}"
+            );
+            assert_eq!(tried.status, 404);
+        }
+    }
+    assert_eq!(hub.hub.lock().devices.len(), 5);
+    // A's settings and timer are A's own, kept for A: B's next welcome has none of them.
+    let (_ws, welcome) = client.connect_ws(&world.b.tokens[1]).await;
+    nothing_of(&world.a, std::slice::from_ref(&welcome), "B's later welcome");
+    assert_eq!(welcome["timer"]["phase"], "idle");
+    let (_ws, welcome) = client.connect_ws(&world.a.tokens[1]).await;
+    assert_eq!(welcome["settings"]["note"], SECRET);
+    let kept: i64 = hub
+        .hub
+        .lock()
+        .store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM person_state WHERE person_id = ?",
+            [&world.a.person],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(kept >= 2);
+}
+
+/// The same script on a self-hosted hub: the devices of two people share one mesh, as before.
+#[tokio::test]
+async fn a_self_hosted_hub_still_shares_its_mesh() {
+    let hub = TestHub::start(None).await;
+    let world = world(&hub).await;
+    let client = hub.client();
+    let (mut b1, welcome) = client.connect_ws(&world.b.tokens[0]).await;
+    assert!(welcome["devices"].to_string().contains(&world.a.devices[0]));
+    let (mut a1, _) = client.connect_ws(&world.a.tokens[0]).await;
+    act(&mut a1, &world.b.devices).await;
+    let got = b1.drain(800).await;
+    for kind in ["event", "command", "media", "settings", "timer", "device"] {
+        assert!(got.iter().any(|message| message["t"] == kind), "B lacks {kind}");
+    }
+    assert!(got.iter().any(|message| message.to_string().contains(SECRET)));
+    let renamed = client
+        .request(
+            "PATCH",
+            &format!("/v1/devices/{}", world.b.devices[1]),
+            Some(&world.a.tokens[0]),
+            Some(json!({"name": "renamed"}).to_string().into_bytes()),
+        )
+        .await;
+    assert_eq!(renamed.status, 200);
 }
