@@ -496,3 +496,53 @@ impl Ws {
         got
     }
 }
+
+/// The mail a hub sends, kept: `(to, subject, text)`.
+pub type Inbox = Arc<Mutex<Vec<(String, String, String)>>>;
+
+pub fn mail_on(hub: &TestHub) -> Inbox {
+    let inbox: Inbox = Arc::default();
+    let kept = Arc::clone(&inbox);
+    assert!(hub.hub.set_mail_sink(Arc::new(move |to, subject, text| {
+        kept.lock().unwrap().push((to.into(), subject.into(), text.into()));
+        true
+    })));
+    inbox
+}
+
+/// The six-digit code in a cloud hub's mail.
+pub fn digits_in(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|line| line.len() == 6 && line.bytes().all(|b| b.is_ascii_digit()))
+        .expect("a code")
+        .to_string()
+}
+
+/// Signs in to a cloud hub as `email` from scratch (code by mail, then `/v1/email-signin`): its answer.
+pub async fn email_signin(hub: &TestHub, inbox: &Inbox, email: &str, extra: Value) -> Reply {
+    let client = hub.client();
+    let asked = client.post("/v1/email-code", None, json!({"email": email})).await;
+    assert_eq!(asked.status, 202, "{}", asked.text());
+    let text = inbox
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(to, subject, _)| to == email && !subject.starts_with("New sign-in"))
+        .map(|(_, _, text)| text.clone())
+        .expect("a mail");
+    let code = digits_in(&text);
+    let mut body = json!({
+        "email": email,
+        "proof": ondaero_hub::joining::proof(&code, CLOUD_URL),
+        "name": "Device",
+        "kind": "phone",
+        "platform": "Test",
+        "app_version": "1",
+    });
+    if let (Value::Object(body), Value::Object(extra)) = (&mut body, extra) {
+        body.extend(extra);
+    }
+    client.post("/v1/email-signin", None, body).await
+}

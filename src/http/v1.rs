@@ -29,7 +29,7 @@ pub fn routes(cloud: bool) -> Router<AppState> {
         .route("/v1/devices", get(devices_list))
         .route("/v1/devices/{device_id}", patch(device_rename).delete(device_remove));
     if cloud {
-        routes
+        routes.route("/v1/email-signin", post(email_signin))
     } else {
         routes
             .route("/v1/register", post(register))
@@ -106,6 +106,15 @@ async fn invite_make(State(hub): State<AppState>, headers: HeaderMap, bytes: Byt
             until: Some(until),
         },
     );
+    if let Some(cloud) = hub.cloud() {
+        return Ok(json(&json!({
+            "code": joining::shown(&code),
+            "expires_in": joining::INVITE_SECONDS,
+            "url": cloud.public_url,
+            "name": hub.name(&st),
+            "link": hub.join_link(&st, &device.id, &code),
+        })));
+    }
     Ok(json(&json!({
         "code": joining::shown(&code),
         "expires_in": joining::INVITE_SECONDS,
@@ -139,11 +148,11 @@ async fn join(State(hub): State<AppState>, Address(address): Address, bytes: Byt
     let data = body(&bytes)?;
     let given = py::text_of(&data, "proof", "");
     let mut st = hub.lock();
-    let fingerprint = &hub.config.fingerprint;
+    let binding = hub.binding();
     let invite = hub
         .live_invites(&mut st)
         .into_iter()
-        .find(|invite| joining::same(&joining::proof(&invite.code, fingerprint), &given));
+        .find(|invite| joining::same(&joining::proof(&invite.code, &binding), &given));
     let way = match invite {
         Some(invite) => {
             st.invites.shift_remove(&invite.code);
@@ -374,6 +383,9 @@ async fn email_code(State(hub): State<AppState>, Address(address): Address, byte
     let Some(email) = tasks::clean_email(&py::text_of(&data, "email", "")) else {
         return accepted();
     };
+    if hub.is_cloud() {
+        return cloud_email_code(&hub, &mut st, &email);
+    }
     if !st.email_codes.take(&email) {
         return accepted();
     }
@@ -435,6 +447,17 @@ async fn join_status(State(hub): State<AppState>, Path(join_id): Path<String>, u
     let pending = st.joins.remove(&join_id).ok_or_else(missing)?;
     let device = pending.device.ok_or_else(missing)?;
     hub.device_changed(&st, &device.id);
+    if hub.is_cloud() {
+        return Ok(json(&json!({
+            "status": "approved",
+            "token": pending.token,
+            "device_id": device.id,
+            "person_id": device.user_id,
+            "created": false,
+            "device": device.public(false),
+            "server": cloud_server(&hub, &st),
+        })));
+    }
     Ok(json(&json!({
         "status": "approved",
         "token": pending.token,
@@ -484,6 +507,14 @@ async fn join_answer(
     } else {
         Some(owner.user_id.clone())
     };
+    if let (Some(cloud), Some(person)) = (hub.cloud(), &person)
+        && hub.devices_of(&st, person) >= cloud.limits.devices
+    {
+        return Err(Failure::new(
+            StatusCode::CONFLICT,
+            "this account has as many devices as it may: remove one first",
+        ));
+    }
     match st.joins.get_mut(&join_id) {
         Some(pending) if pending.status == Status::Pending => {
             if !allow {
@@ -495,6 +526,14 @@ async fn join_answer(
     }
     if allow {
         hub.admit(&mut st, &join_id, person.as_deref())?;
+    }
+    if hub.is_cloud() {
+        // A device of the account answered: no wait for recovery any more. Every device and the mailbox hear of
+        // a new one.
+        crate::hub::logged(crate::hub::set_recovery(&st.store, &owner.user_id, None));
+        if let Some(device) = st.joins.get(&join_id).and_then(|pending| pending.device.clone()) {
+            hub.signed_in(&mut st, &device, "approved");
+        }
     }
     tracing::info!("a join was {}", if allow { "allowed" } else { "refused" });
     let mesh = hub.mesh_of(&owner);
@@ -603,4 +642,227 @@ async fn device_remove(State(hub): State<AppState>, Path(device_id): Path<String
     );
     tracing::info!("a device was removed");
     Ok(json(&json!({"removed": device_id})))
+}
+
+fn accepted() -> Answer {
+    let mut answer = json(&json!({"status": "accepted"}));
+    *answer.status_mut() = StatusCode::ACCEPTED;
+    Ok(answer)
+}
+
+/// A cloud hub's `/v1/email-code`, once the client's limit passed: a six-digit code to any address, worded for
+/// signing in if it has an account and for making one otherwise (only while sign-up is open). The answer is the
+/// same whatever the address: 202, or 503 for everyone while the hub sent its hourly most.
+fn cloud_email_code(hub: &AppState, st: &mut crate::hub::State, email: &str) -> Answer {
+    let Some(cloud) = hub.cloud() else {
+        return accepted();
+    };
+    if !st.email_codes.take(email) || !st.mailed.per_address_day.take(email) {
+        return accepted();
+    }
+    let person = tasks::person_by_email(st.store.connection(), email).map_err(crate::hub::db_error)?;
+    if person.is_none() && !cloud.signup_open {
+        return accepted();
+    }
+    if person.as_deref().is_some_and(|person| {
+        crate::hub::logged(tasks::disabled(st.store.connection(), person).map_err(crate::hub::db_error))
+    }) {
+        return accepted();
+    }
+    if !st.mailed.mails.take("hub") {
+        let now = Instant::now();
+        if st
+            .mailed
+            .cap_logged
+            .is_none_or(|at| now.duration_since(at) > Duration::from_secs(3600))
+        {
+            st.mailed.cap_logged = Some(now);
+            tracing::warn!("the hub sent its most code mails for this hour; more are refused for now");
+        }
+        return Err(Failure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the hub sends no more codes for now, try again later",
+        ));
+    }
+    let code = st.mailed.issue(email, joining::Purpose::SignIn);
+    let (subject, text) = if person.is_some() {
+        (
+            "Your Ondaero sign-in code",
+            format!(
+                "Your code for signing in to Ondaero:\n\n{code}\n\n\
+                 Enter it in the Ondaero app. It works once, for 10 minutes.\n\n\
+                 If you did not ask for it, ignore this e-mail: nobody can sign in without the code.\n"
+            ),
+        )
+    } else {
+        (
+            "Create your Ondaero account",
+            format!(
+                "Your code for creating your Ondaero account:\n\n{code}\n\n\
+                 Enter it in the Ondaero app. It works once, for 10 minutes.\n\n\
+                 If you did not ask for it, ignore this e-mail: no account is made without the code.\n"
+            ),
+        )
+    };
+    if !hub.send_mail(email, subject, &text) {
+        st.mailed.forget(email);
+        tracing::warn!("a sign-in code e-mail could not be queued");
+    }
+    accepted()
+}
+
+/// What a cloud hub tells a device about itself as it comes in.
+fn cloud_server(hub: &AppState, st: &crate::hub::State) -> Value {
+    json!({"name": hub.name(st), "url": hub.cloud().map(|cloud| cloud.public_url.clone())})
+}
+
+/// A field that is a string or nothing.
+fn text_field(data: &crate::py::Object, key: &str) -> Option<String> {
+    data.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+/// A cloud hub's way in: the e-mailed code's proof (bound to the hub's address). An address with no account makes
+/// one (while sign-up is open), with this device its first; an account with no devices gets this one at once.
+/// An account with devices: the device waits for a yes from one of them (`join_request`, the check number shown on
+/// both) as a device asking with an invite does, and polls `/v1/joins/<id>`. If none says yes, the same request
+/// with `recover: true` and a new code a day after the first wait lets it in; every device and the mailbox hear of
+/// each sign-in.
+async fn email_signin(State(hub): State<AppState>, Address(address): Address, bytes: Bytes) -> Answer {
+    let Some(cloud) = hub.cloud().cloned() else {
+        return Err(Failure::status(StatusCode::NOT_FOUND));
+    };
+    let data = body(&bytes)?;
+    let mut st = hub.lock();
+    if st.mailed.wrong.full(&address) {
+        return Err(too_many());
+    }
+    let wrong = |st: &mut crate::hub::State| {
+        st.mailed.wrong.take(&address);
+        Err(Failure::new(StatusCode::FORBIDDEN, "wrong or expired code"))
+    };
+    let Some(email) = tasks::clean_email(&py::text_of(&data, "email", "")) else {
+        return wrong(&mut st);
+    };
+    let given = py::text_of(&data, "proof", "");
+    if st.mailed.prove(&email, &given, &hub.binding()) != Some(joining::Purpose::SignIn) {
+        return wrong(&mut st);
+    }
+    let name = py::cut(&py::text_of(&data, "name", ""), 40);
+    let kind = py::text_of(&data, "kind", "");
+    let platform = py::cut(&py::text_of(&data, "platform", ""), 60);
+    let app_version = py::cut(&py::text_of(&data, "app_version", ""), 20);
+    let time_zone = text_field(&data, "tz").filter(|zone| tasks::valid_time_zone(zone));
+    let person = tasks::person_by_email(st.store.connection(), &email).map_err(crate::hub::db_error)?;
+    let (person, created) = match person {
+        Some(person) => {
+            if tasks::disabled(st.store.connection(), &person).map_err(crate::hub::db_error)? {
+                return Err(Failure::new(StatusCode::FORBIDDEN, "this account is disabled"));
+            }
+            (person, false)
+        }
+        None => {
+            if !cloud.signup_open {
+                return Err(Failure::new(StatusCode::FORBIDDEN, "sign-up is closed"));
+            }
+            if !st.mailed.accounts.take(&address) {
+                return Err(Failure::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too many new accounts from here, try again tomorrow",
+                ));
+            }
+            let given_name = text_field(&data, "person_name").and_then(|name| tasks::person_name(&name).ok());
+            let local = email.split('@').next().unwrap_or_default();
+            let person_name = given_name
+                .or_else(|| tasks::person_name(&py::cut(local, tasks::PERSON_NAME_MAX)).ok())
+                .unwrap_or_else(|| "Me".to_string());
+            let person = tasks::add_account(st.store.connection(), &person_name, &email, time_zone.as_deref())
+                .map_err(crate::hub::db_error)?;
+            tracing::info!("an account was made");
+            (person, true)
+        }
+    };
+    if let Some(zone) = &time_zone {
+        crate::hub::logged(tasks::set_time_zone(st.store.connection(), &person, zone).map_err(crate::hub::db_error));
+    }
+    let devices = hub.devices_of(&st, &person);
+    if devices >= cloud.limits.devices {
+        return Err(Failure::new(
+            StatusCode::CONFLICT,
+            "this account has as many devices as it may: remove one in Settings, Devices",
+        ));
+    }
+    let mesh = hub.mesh_of_person(&person);
+    let recovery_ms = crate::hub::logged(crate::hub::recovery_since(&st.store, &person));
+    let recovered = py::truthy_of(&data, "recover")
+        && recovery_ms.is_some_and(|since| crate::store::now_ms() >= since + joining::RECOVERY_MS);
+    if devices == 0 || recovered {
+        let (device, token) = st
+            .store
+            .add_device(&name, &kind, "owner", &platform, &app_version, Some(&person))?;
+        st.devices.insert(device.id.clone(), device.clone());
+        if recovered {
+            crate::hub::logged(crate::hub::set_recovery(&st.store, &person, None));
+        }
+        hub.signed_in(&mut st, &device, if recovered { "recovery" } else { "email" });
+        hub.device_changed(&st, &device.id);
+        tracing::info!("a device signed in with an e-mailed code ({})", device.kind);
+        return Ok(json(&json!({
+            "status": "approved",
+            "token": token,
+            "device_id": device.id,
+            "person_id": person,
+            "created": created,
+            "device": device.public(false),
+            "server": cloud_server(&hub, &st),
+        })));
+    }
+    // The account has devices: one of them says yes. The day for recovery starts with the first such wait.
+    let since = match recovery_ms {
+        Some(since) => since,
+        None => {
+            let now = crate::store::now_ms();
+            crate::hub::logged(crate::hub::set_recovery(&st.store, &person, Some(now)));
+            now
+        }
+    };
+    let now = Instant::now();
+    st.joins.retain(|_, pending| pending.until > now);
+    let (changed, _) = watch::channel(false);
+    let pending = Join {
+        id: crate::random::token_urlsafe(24),
+        name: if name.trim().is_empty() {
+            "Device".into()
+        } else {
+            py::clean(&name, 40)
+        },
+        kind,
+        platform,
+        app_version,
+        check: format!("{:06}", crate::random::below(1_000_000)),
+        by: None,
+        role: "owner".into(),
+        until: now + Duration::from_secs(joining::JOIN_SECONDS),
+        status: Status::Pending,
+        token: None,
+        device: None,
+        mesh: mesh.clone(),
+        changed,
+    };
+    let (join_id, check, request) = (
+        pending.id.clone(),
+        pending.check.clone(),
+        hub.join_request(&st, &pending),
+    );
+    st.joins.insert(join_id.clone(), pending);
+    let asked = hub.to_owners(&mut st, &mesh, &request);
+    tracing::info!("a device of an account asks to come in, {asked} asked");
+    Ok(json(&json!({
+        "status": "pending",
+        "join": join_id,
+        "check": check,
+        "expires_in": joining::JOIN_SECONDS,
+        "person_id": person,
+        "created": false,
+        "recover_after_ms": since + joining::RECOVERY_MS,
+    })))
 }

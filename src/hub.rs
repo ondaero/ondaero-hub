@@ -157,6 +157,25 @@ fn mesh_put(store: &Store, mesh: &Mesh, key: &str, value: &Value) -> rusqlite::R
     }
 }
 
+/// When a cloud account's new device first waited for a yes from its devices (`person_state` `recovery_ms`).
+pub fn recovery_since(store: &Store, person: &str) -> rusqlite::Result<Option<i64>> {
+    Ok(mesh_get(store, &Mesh::Person(person.to_string()), "recovery_ms")?.as_i64())
+}
+
+/// Starts (`Some`) or ends (`None`) a cloud account's wait for recovery.
+pub fn set_recovery(store: &Store, person: &str, since: Option<i64>) -> rusqlite::Result<()> {
+    match since {
+        Some(since) => mesh_put(store, &Mesh::Person(person.to_string()), "recovery_ms", &json!(since)),
+        None => {
+            store.connection().execute(
+                "DELETE FROM person_state WHERE person_id = ? AND key = 'recovery_ms'",
+                [person],
+            )?;
+            Ok(())
+        }
+    }
+}
+
 pub struct State {
     pub store: Store,
     /// Each mesh's shared state, loaded as it is first needed.
@@ -173,6 +192,8 @@ pub struct State {
     /// E-mailed sign-in codes asked for, per address and per network address.
     pub email_codes: Window,
     pub email_ips: Window,
+    /// A cloud hub's mailed codes (six digits) and their limits.
+    pub mailed: joining::MailedCodes,
     /// The name given at setup (kv `hub_name`), over the configured one.
     pub hub_name: Option<String>,
     /// The host each device last reached the hub at (its socket's `Host`), for the links of its invites.
@@ -277,6 +298,7 @@ impl Hub {
             tries: Tries::default(),
             email_codes: Window::new(joining::EMAIL_CODES_PER_ADDRESS, joining::EMAIL_CODES_SECONDS),
             email_ips: Window::new(joining::EMAIL_CODES_PER_IP, joining::EMAIL_CODES_SECONDS),
+            mailed: joining::MailedCodes::default(),
             hub_name,
             hosts: HashMap::new(),
             remind_task: None,
@@ -933,6 +955,12 @@ impl Hub {
                     // What the device is and which commands it runs (devices show them; others are not sent to it).
                     let platform = py::text_of(&message, "platform", "");
                     let app_version = py::text_of(&message, "app_version", "");
+                    if self.is_cloud()
+                        && let Some(zone) = message.get("tz").and_then(Value::as_str)
+                        && tasks::valid_time_zone(zone)
+                    {
+                        logged(tasks::set_time_zone(st.store.connection(), &device.user_id, zone).map_err(db_error));
+                    }
                     let State { store, devices, .. } = &mut *st;
                     if let Some(kept) = devices.get_mut(device_id) {
                         logged(store.describe(kept, &platform, &app_version));
@@ -1222,7 +1250,16 @@ impl Hub {
 
     /// `ondaero://join?v=2&c=<code>&fp=<fp>&a=<hosts>&p=<port>&n=<hub name>`, with the host the inviting device
     /// reaches the hub at.
+    /// A cloud hub's: `ondaero://join?v=3&u=<its https address>&c=<code>&n=<name>`.
     pub fn join_link(&self, st: &State, device_id: &str, code: &str) -> String {
+        if let Some(cloud) = self.cloud() {
+            return format!(
+                "ondaero://join?v=3&u={}&c={}&n={}",
+                py::quote_plus(&cloud.public_url),
+                joining::normal(code),
+                py::quote(&self.name(st)),
+            );
+        }
         let hosts = st.hosts.get(device_id).cloned().unwrap_or_default();
         format!(
             "ondaero://join?v=2&c={}&fp={}&a={}&p={}&n={}",
@@ -1293,7 +1330,48 @@ impl Hub {
         let told = json!({"t": "device_signed_in", "device": device.public(false), "person_id": device.user_id,
                           "person_name": name, "via": via});
         let mesh = self.mesh_of(device);
+        if self.is_cloud() {
+            // Every other device of the account, and its mailbox.
+            self.send(st, &mesh, &told, "others", Some(&device.id), None);
+            self.mail_signed_in(st, device);
+            return;
+        }
         self.to_owners(st, &mesh, &told);
+    }
+
+    /// A cloud account's mailbox hears of each new sign-in (nothing of the device but its kind and system).
+    pub fn mail_signed_in(&self, st: &State, device: &Device) {
+        let email = logged(tasks::me_wire(st.store.connection(), &device.user_id).map_err(db_error))["email"]
+            .as_str()
+            .map(str::to_string);
+        let Some(email) = email else { return };
+        let platform = one_line(&device.platform);
+        let what = if platform.is_empty() {
+            device.kind.clone()
+        } else {
+            format!("{}, {platform}", device.kind)
+        };
+        let text = format!(
+            "A device signed in to your Ondaero account: {what}.\n\n\
+             If it was you, there is nothing to do. If not, remove it in Settings, Devices, on one of your devices.\n"
+        );
+        if !self.send_mail(&email, "New sign-in to your Ondaero account", &text) {
+            tracing::warn!("a sign-in notice could not be queued");
+        }
+    }
+
+    /// What a code's proof is bound to: the certificate's fingerprint the device sees, or on a cloud hub the
+    /// address the apps reach it at (a phishing hub relaying a code gets a proof for its own address).
+    pub fn binding(&self) -> String {
+        match self.cloud() {
+            Some(cloud) => cloud.public_url.clone(),
+            None => self.config.fingerprint.clone(),
+        }
+    }
+
+    /// How many devices a person has.
+    pub fn devices_of(&self, st: &State, person: &str) -> usize {
+        st.devices.values().filter(|device| device.user_id == person).count()
     }
 
     fn command(self: &Arc<Self>, st: &mut State, device: &Device, message: &Object) -> Option<(String, usize)> {

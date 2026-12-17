@@ -837,6 +837,48 @@ fn taken(error: rusqlite::Error) -> Error {
     }
 }
 
+// Cloud accounts
+
+/// A new cloud account: a person with this (verified) e-mail, a space and a list of their own, made in one go.
+pub fn add_account(db: &Connection, name: &str, email: &str, time_zone: Option<&str>) -> Result<String> {
+    let tx = db.unchecked_transaction()?;
+    let (person, _, _) = add_user(&tx, name)?;
+    tx.execute(
+        "UPDATE users SET email = ?, created_via = 'signup', time_zone = ? WHERE id = ?",
+        params![email, time_zone, person],
+    )
+    .map_err(taken)?;
+    tx.commit()?;
+    Ok(person)
+}
+
+/// An IANA time zone this hub knows (`Europe/Kyiv`).
+pub fn valid_time_zone(name: &str) -> bool {
+    name.len() <= 64 && jiff::tz::TimeZone::get(name).is_ok()
+}
+
+/// A person's own time zone, from their device. It is kept for when "today" becomes each person's; until then the
+/// hub's clock counts.
+pub fn set_time_zone(db: &Connection, person: &str, zone: &str) -> Result<()> {
+    if !valid_time_zone(zone) {
+        return Err(invalid("tz", "an IANA time zone"));
+    }
+    db.execute("UPDATE users SET time_zone = ? WHERE id = ?", params![zone, person])?;
+    Ok(())
+}
+
+/// Whether the operator blocked the person (`users.disabled_ms`).
+pub fn disabled(db: &Connection, person: &str) -> Result<bool> {
+    Ok(db
+        .query_row(
+            "SELECT disabled_ms IS NOT NULL FROM users WHERE id = ?",
+            [person],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
 /// Whether the person owns the hub: its first person ("Owner"), or anyone with an owner device.
 pub fn owns_hub(db: &Connection, person: &str) -> Result<bool> {
     Ok(db

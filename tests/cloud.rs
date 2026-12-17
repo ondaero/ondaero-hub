@@ -487,3 +487,401 @@ async fn a_forwarded_address_from_an_untrusted_peer_is_ignored() {
     // All of them came from the one peer.
     assert_eq!(code_asked(&client, "198.51.100.1").await, 429);
 }
+
+// 6: signing up and in with an e-mailed code
+
+use common::{Inbox, digits_in, email_signin, mail_on};
+use ondaero_hub::joining;
+
+fn signin_body(email: &str, proof: &str) -> Value {
+    json!({"email": email, "proof": proof, "name": "Phone", "kind": "phone", "platform": "Test", "app_version": "1"})
+}
+
+fn last_code(inbox: &Inbox, email: &str) -> String {
+    let inbox = inbox.lock().unwrap();
+    let (_, _, text) = inbox.iter().rev().find(|(to, _, _)| to == email).expect("a mail");
+    digits_in(text)
+}
+
+#[tokio::test]
+async fn an_unknown_address_signs_up_and_a_known_one_signs_in() {
+    let hub = TestHub::start_cloud().await;
+    let inbox = mail_on(&hub);
+    let client = hub.client();
+    // The same answer for an unknown address, a known one and no address at all.
+    common::account(&hub, "known@example.test");
+    let mut answers = Vec::new();
+    for email in ["new@example.test", "known@example.test", "not an address"] {
+        let reply = client.post("/v1/email-code", None, json!({"email": email})).await;
+        answers.push((reply.status, reply.body.clone()));
+    }
+    assert!(answers.iter().all(|answer| *answer == answers[0]));
+    assert_eq!(answers[0].0, 202);
+    {
+        let inbox = inbox.lock().unwrap();
+        assert_eq!(inbox.len(), 2);
+        assert_eq!(
+            (inbox[0].0.as_str(), inbox[0].1.as_str()),
+            ("new@example.test", "Create your Ondaero account")
+        );
+        assert_eq!(inbox[1].1, "Your Ondaero sign-in code");
+        for (_, _, text) in inbox.iter() {
+            assert!(!text.contains("Ondaero Hub"), "no hub name: {text}");
+        }
+    }
+    let code = last_code(&inbox, "new@example.test");
+    // A proof for another address of the hub is no good, nor is the code itself.
+    let elsewhere = joining::proof(&code, "https://phish.example.test");
+    let refused = client
+        .post("/v1/email-signin", None, signin_body("new@example.test", &elsewhere))
+        .await;
+    assert_eq!(refused.status, 403);
+    let refused = client
+        .post("/v1/email-signin", None, signin_body("new@example.test", &code))
+        .await;
+    assert_eq!(refused.status, 403);
+    let mut body = signin_body("new@example.test", &joining::proof(&code, common::CLOUD_URL));
+    body["person_name"] = json!("Nova");
+    body["tz"] = json!("Europe/Kyiv");
+    let made = client.post("/v1/email-signin", None, body.clone()).await;
+    assert_eq!(made.status, 200, "{}", made.text());
+    let made = made.json();
+    assert_eq!(made["created"], true);
+    assert_eq!(made["status"], "approved");
+    assert_eq!(made["server"]["url"], common::CLOUD_URL);
+    assert_eq!(made["device"]["role"], "owner");
+    let person = made["person_id"].as_str().unwrap().to_string();
+    let (via, zone): (String, String) = hub
+        .hub
+        .lock()
+        .store
+        .connection()
+        .query_row(
+            "SELECT created_via, time_zone FROM users WHERE id = ?",
+            [&person],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((via.as_str(), zone.as_str()), ("signup", "Europe/Kyiv"));
+    let (mut first, welcome) = client.connect_ws(made["token"].as_str().unwrap()).await;
+    assert_eq!(welcome["me"]["email"], "new@example.test");
+    assert_eq!(welcome["me"]["name"], "Nova");
+    // Once only.
+    assert_eq!(client.post("/v1/email-signin", None, body).await.status, 403);
+
+    // The same address again: the same person, and its device says yes first.
+    let waiting = email_signin(
+        &hub,
+        &inbox,
+        "new@example.test",
+        json!({"name": "Laptop", "kind": "windows"}),
+    )
+    .await;
+    assert_eq!(waiting.status, 200, "{}", waiting.text());
+    let waiting = waiting.json();
+    assert_eq!(waiting["status"], "pending");
+    let join = waiting["join"].as_str().unwrap().to_string();
+    let request = first.next_of("join_request").await;
+    assert_eq!(request["join_id"], join.as_str());
+    assert_eq!(request["check"], waiting["check"]);
+    let pending = client.get(&format!("/v1/joins/{join}"), None).await.json();
+    assert_eq!(pending["status"], "pending");
+    let allowed = client
+        .post(
+            &format!("/v1/joins/{join}"),
+            made["token"].as_str(),
+            json!({"allow": true}),
+        )
+        .await;
+    assert_eq!(allowed.status, 200, "{}", allowed.text());
+    let status = client.get(&format!("/v1/joins/{join}"), None).await.json();
+    assert_eq!(status["status"], "approved");
+    assert_eq!(status["person_id"], person.as_str());
+    assert_eq!(status["server"]["url"], common::CLOUD_URL);
+    let told = first.next_of("device_signed_in").await;
+    assert_eq!(told["via"], "approved");
+    let notices: Vec<_> = inbox
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(to, subject, _)| to == "new@example.test" && subject == "New sign-in to your Ondaero account")
+        .cloned()
+        .collect();
+    assert_eq!(notices.len(), 2, "every new sign-in is mailed");
+    assert!(notices[1].2.contains("windows, Test"));
+    let (_ws, welcome) = client.connect_ws(status["token"].as_str().unwrap()).await;
+    assert_eq!(welcome["me"]["person_id"], person.as_str());
+    assert_eq!(welcome["devices"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_known_account_with_no_devices_comes_in_at_once() {
+    let hub = TestHub::start_cloud().await;
+    let inbox = mail_on(&hub);
+    let person = common::account(&hub, "back@example.test");
+    let reply = email_signin(&hub, &inbox, "back@example.test", json!({})).await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let reply = reply.json();
+    assert_eq!(
+        (reply["status"].clone(), reply["created"].clone()),
+        (json!("approved"), json!(false))
+    );
+    assert_eq!(reply["person_id"], person.as_str());
+}
+
+#[tokio::test]
+async fn another_account_never_hears_a_join_request() {
+    let hub = TestHub::start_cloud().await;
+    let inbox = mail_on(&hub);
+    let a = email_signin(&hub, &inbox, "a@example.test", json!({})).await.json();
+    let b = email_signin(&hub, &inbox, "b@example.test", json!({})).await.json();
+    let client = hub.client();
+    let (mut b_ws, _) = client.connect_ws(b["token"].as_str().unwrap()).await;
+    let (mut a_ws, _) = client.connect_ws(a["token"].as_str().unwrap()).await;
+    let waiting = email_signin(&hub, &inbox, "a@example.test", json!({})).await.json();
+    let join = waiting["join"].as_str().unwrap();
+    a_ws.next_of("join_request").await;
+    assert!(
+        b_ws.drain(300)
+            .await
+            .iter()
+            .all(|message| message["t"] != "join_request")
+    );
+    // B cannot answer it: as if there were no such request.
+    let unknown = client
+        .post("/v1/joins/nothing", b["token"].as_str(), json!({"allow": true}))
+        .await;
+    let tried = client
+        .post(
+            &format!("/v1/joins/{join}"),
+            b["token"].as_str(),
+            json!({"allow": true}),
+        )
+        .await;
+    assert_eq!((tried.status, tried.body), (unknown.status, unknown.body));
+    // B's later socket is not told of it either.
+    let (mut again, _) = client.connect_ws(b["token"].as_str().unwrap()).await;
+    assert!(
+        again
+            .drain(300)
+            .await
+            .iter()
+            .all(|message| message["t"] != "join_request")
+    );
+    // A says no: the waiting device hears it.
+    let denied = client
+        .post(
+            &format!("/v1/joins/{join}"),
+            a["token"].as_str(),
+            json!({"allow": false}),
+        )
+        .await;
+    assert_eq!(denied.json()["status"], "denied");
+}
+
+#[tokio::test]
+async fn a_code_has_five_tries_and_a_client_twenty() {
+    let hub = TestHub::start_cloud().await;
+    let inbox = mail_on(&hub);
+    let client = hub.client();
+    client
+        .post("/v1/email-code", None, json!({"email": "t@example.test"}))
+        .await;
+    let code = last_code(&inbox, "t@example.test");
+    for _ in 0..5 {
+        let wrong = client
+            .post("/v1/email-signin", None, signin_body("t@example.test", "00"))
+            .await;
+        assert_eq!(wrong.status, 403);
+    }
+    let right = joining::proof(&code, common::CLOUD_URL);
+    assert_eq!(
+        client
+            .post("/v1/email-signin", None, signin_body("t@example.test", &right))
+            .await
+            .status,
+        403
+    );
+    // Twenty wrong proofs in ten minutes from one client, then it waits (whatever the address).
+    for _ in 0..15 {
+        client
+            .post("/v1/email-signin", None, signin_body("x@example.test", "00"))
+            .await;
+    }
+    client
+        .post("/v1/email-code", None, json!({"email": "t@example.test"}))
+        .await;
+    let right = joining::proof(&last_code(&inbox, "t@example.test"), common::CLOUD_URL);
+    assert_eq!(
+        client
+            .post("/v1/email-signin", None, signin_body("t@example.test", &right))
+            .await
+            .status,
+        429
+    );
+}
+
+#[tokio::test]
+async fn codes_are_limited_per_address_per_client_and_for_the_hub() {
+    let hub = TestHub::start_cloud().await;
+    let inbox = mail_on(&hub);
+    let client = hub.client();
+    let ask = |email: &str| {
+        let client = client.clone();
+        let email = email.to_string();
+        async move {
+            client
+                .post("/v1/email-code", None, json!({"email": email}))
+                .await
+                .status
+        }
+    };
+    // Three an hour for one address: then 202 with nothing sent.
+    for _ in 0..4 {
+        assert_eq!(ask("same@example.test").await, 202);
+    }
+    assert_eq!(inbox.lock().unwrap().len(), 3);
+    // A new code replaces the one before.
+    let codes: Vec<String> = inbox
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, _, text)| digits_in(text))
+        .collect();
+    let last = joining::proof(&codes[2], common::CLOUD_URL);
+    if codes[0] != codes[2] {
+        let first = joining::proof(&codes[0], common::CLOUD_URL);
+        assert_eq!(
+            client
+                .post("/v1/email-signin", None, signin_body("same@example.test", &first))
+                .await
+                .status,
+            403
+        );
+    }
+    assert_eq!(
+        client
+            .post("/v1/email-signin", None, signin_body("same@example.test", &last))
+            .await
+            .status,
+        200
+    );
+    // The hub's hourly most: 503 for anyone, nothing sent.
+    hub.hub.lock().mailed.mails = joining::Window::new(0, 3600);
+    assert_eq!(ask("other@example.test").await, 503);
+    assert_eq!(
+        inbox.lock().unwrap().len(),
+        3 + 1,
+        "the codes and the new account's sign-in notice"
+    );
+}
+
+#[tokio::test]
+async fn five_new_accounts_a_day_from_one_client() {
+    let hub = TestHub::start_cloud().await;
+    let inbox = mail_on(&hub);
+    for index in 0..5 {
+        let made = email_signin(&hub, &inbox, &format!("n{index}@example.test"), json!({})).await;
+        assert_eq!(made.status, 200);
+    }
+    assert_eq!(
+        email_signin(&hub, &inbox, "n5@example.test", json!({})).await.status,
+        429
+    );
+    // An account that exists still signs in.
+    hub.hub.lock().devices.clear();
+    assert_eq!(
+        email_signin(&hub, &inbox, "n0@example.test", json!({})).await.status,
+        200
+    );
+}
+
+#[tokio::test]
+async fn sign_up_closed_mails_only_accounts() {
+    let mut cloud = ondaero_hub::config::Cloud::new(common::CLOUD_URL);
+    cloud.signup_open = false;
+    let hub = TestHub::start_cloud_with(cloud).await;
+    let inbox = mail_on(&hub);
+    let client = hub.client();
+    assert_eq!(client.get("/v1/info", None).await.json()["signup"], false);
+    let unknown = client
+        .post("/v1/email-code", None, json!({"email": "nobody@example.test"}))
+        .await;
+    common::account(&hub, "member@example.test");
+    let known = client
+        .post("/v1/email-code", None, json!({"email": "member@example.test"}))
+        .await;
+    assert_eq!((unknown.status, unknown.body), (known.status, known.body));
+    let inbox = inbox.lock().unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].0, "member@example.test");
+}
+
+#[tokio::test]
+async fn an_account_has_at_most_its_devices() {
+    let mut cloud = ondaero_hub::config::Cloud::new(common::CLOUD_URL);
+    cloud.limits.devices = 1;
+    let hub = TestHub::start_cloud_with(cloud).await;
+    let inbox = mail_on(&hub);
+    assert_eq!(
+        email_signin(&hub, &inbox, "full@example.test", json!({})).await.status,
+        200
+    );
+    assert_eq!(
+        email_signin(&hub, &inbox, "full@example.test", json!({})).await.status,
+        409
+    );
+}
+
+#[tokio::test]
+async fn with_no_device_to_say_yes_a_second_code_a_day_later_lets_it_in() {
+    let hub = TestHub::start_cloud().await;
+    let inbox = mail_on(&hub);
+    // More codes to one address than an hour allows, here.
+    hub.hub.lock().email_codes = joining::Window::new(100, 3600);
+    let first = email_signin(&hub, &inbox, "lost@example.test", json!({})).await.json();
+    let person = first["person_id"].as_str().unwrap().to_string();
+    let client = hub.client();
+    let (mut old, _) = client.connect_ws(first["token"].as_str().unwrap()).await;
+    // The phone is lost: the new device waits; asking to recover at once only waits again.
+    let waiting = email_signin(&hub, &inbox, "lost@example.test", json!({"recover": true}))
+        .await
+        .json();
+    assert_eq!(waiting["status"], "pending");
+    let after = waiting["recover_after_ms"].as_i64().unwrap();
+    assert!(after > ondaero_hub::store::now_ms() + 23 * 3600 * 1000);
+    let again = email_signin(&hub, &inbox, "lost@example.test", json!({"recover": true}))
+        .await
+        .json();
+    assert_eq!(
+        (again["status"].clone(), again["recover_after_ms"].as_i64()),
+        (json!("pending"), Some(after))
+    );
+    // A day later.
+    ondaero_hub::hub::set_recovery(
+        &hub.hub.lock().store,
+        &person,
+        Some(ondaero_hub::store::now_ms() - 25 * 3600 * 1000),
+    )
+    .unwrap();
+    let without = email_signin(&hub, &inbox, "lost@example.test", json!({})).await.json();
+    assert_eq!(without["status"], "pending", "only when asked for");
+    let recovered = email_signin(&hub, &inbox, "lost@example.test", json!({"recover": true})).await;
+    assert_eq!(recovered.status, 200, "{}", recovered.text());
+    let recovered = recovered.json();
+    assert_eq!(recovered["status"], "approved");
+    assert_eq!(recovered["person_id"], person.as_str());
+    let told = old.next_of("device_signed_in").await;
+    assert_eq!(told["via"], "recovery");
+    let mailed = inbox
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, subject, _)| subject == "New sign-in to your Ondaero account")
+        .count();
+    assert_eq!(mailed, 2);
+    assert_eq!(
+        ondaero_hub::hub::recovery_since(&hub.hub.lock().store, &person).unwrap(),
+        None
+    );
+}

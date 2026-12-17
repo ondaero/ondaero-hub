@@ -224,3 +224,178 @@ impl Tries {
         }
     }
 }
+
+impl Window {
+    /// Whether `key` already had its `limit` (nothing counted).
+    pub fn full(&mut self, key: &str) -> bool {
+        let window = Duration::from_secs(self.seconds);
+        let now = Instant::now();
+        self.seen.get_mut(key).is_some_and(|times| {
+            times.retain(|at| now.duration_since(*at) < window);
+            times.len() >= self.limit
+        })
+    }
+}
+
+// A cloud hub's e-mailed codes: six digits, ten minutes, five tries each, proven against the hub's address.
+
+/// Digits in a code mailed by a cloud hub.
+pub const DIGITS: usize = 6;
+pub const DIGITS_SECONDS: u64 = 10 * 60;
+/// Wrong proofs of one code before it is void.
+pub const DIGITS_TRIES: u32 = 5;
+/// Codes mailed to one address in a day (besides `EMAIL_CODES_PER_ADDRESS` in an hour).
+pub const CODES_PER_ADDRESS_DAY: usize = 10;
+/// Wrong proofs from one client in ten minutes before it waits.
+pub const WRONG_PER_CLIENT: usize = 20;
+pub const WRONG_SECONDS: u64 = 10 * 60;
+/// New accounts from one client in a day.
+pub const ACCOUNTS_PER_CLIENT: usize = 5;
+/// Code mails the whole hub sends in an hour (the mail relay's reputation).
+pub const MAILS_PER_HOUR: usize = 1000;
+/// How long a new device of an account waits for a yes from one of its devices before a second code lets it in.
+pub const RECOVERY_MS: i64 = 24 * 3600 * 1000;
+const DAY_SECONDS: u64 = 24 * 3600;
+
+/// `DIGITS` random digits.
+pub fn digits() -> String {
+    format!(
+        "{:0width$}",
+        crate::random::below(10u32.pow(DIGITS as u32)),
+        width = DIGITS
+    )
+}
+
+/// What a mailed code lets its holder do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// Sign in to the account of the address (or make it).
+    SignIn,
+    /// Change the person's e-mail to this (verified) address.
+    Email(String),
+    /// Delete the person's account.
+    Delete,
+}
+
+pub struct Mailed {
+    code: String,
+    pub purpose: Purpose,
+    until: Instant,
+    tries: u32,
+}
+
+/// The codes a cloud hub mailed (in memory: a restart loses them, and people ask again) and its limits.
+pub struct MailedCodes {
+    /// By what they are for: an address (signing in), or `<purpose>:<person>`.
+    codes: HashMap<String, Mailed>,
+    pub per_address_day: Window,
+    pub wrong: Window,
+    pub accounts: Window,
+    pub mails: Window,
+    /// When "too many code mails" was last logged (once an hour).
+    pub cap_logged: Option<Instant>,
+}
+
+impl Default for MailedCodes {
+    fn default() -> MailedCodes {
+        MailedCodes {
+            codes: HashMap::new(),
+            per_address_day: Window::new(CODES_PER_ADDRESS_DAY, DAY_SECONDS),
+            wrong: Window::new(WRONG_PER_CLIENT, WRONG_SECONDS),
+            accounts: Window::new(ACCOUNTS_PER_CLIENT, DAY_SECONDS),
+            mails: Window::new(MAILS_PER_HOUR, EMAIL_CODES_SECONDS),
+            cap_logged: None,
+        }
+    }
+}
+
+impl MailedCodes {
+    /// A new code under `key`, in place of any before it.
+    pub fn issue(&mut self, key: &str, purpose: Purpose) -> String {
+        let now = Instant::now();
+        if self.codes.len() > 10_000 {
+            self.codes.retain(|_, mailed| mailed.until > now);
+        }
+        let code = digits();
+        self.codes.insert(
+            key.to_string(),
+            Mailed {
+                code: code.clone(),
+                purpose,
+                until: now + Duration::from_secs(DIGITS_SECONDS),
+                tries: DIGITS_TRIES,
+            },
+        );
+        code
+    }
+
+    pub fn forget(&mut self, key: &str) {
+        self.codes.remove(key);
+    }
+
+    /// Uses up the code under `key` if `given` is its proof for `binding`: what it was for. A wrong proof uses one of
+    /// the code's tries (the last one voids it); `None` for it, as for no code or one run out.
+    pub fn prove(&mut self, key: &str, given: &str, binding: &str) -> Option<Purpose> {
+        let mailed = self.codes.get_mut(key)?;
+        if mailed.until <= Instant::now() {
+            self.codes.remove(key);
+            return None;
+        }
+        if same(&proof(&mailed.code, binding), given) {
+            return self.codes.remove(key).map(|mailed| mailed.purpose);
+        }
+        mailed.tries = mailed.tries.saturating_sub(1);
+        if mailed.tries == 0 {
+            self.codes.remove(key);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mailed_code_is_six_digits_once_and_five_tries() {
+        for _ in 0..50 {
+            let code = digits();
+            assert_eq!(code.len(), 6);
+            assert!(code.bytes().all(|b| b.is_ascii_digit()));
+        }
+        let mut codes = MailedCodes::default();
+        let code = codes.issue("a@example.test", Purpose::SignIn);
+        let right = proof(&code, "https://hub.example.test");
+        // Bound to the hub's address: a proof made for another is wrong.
+        assert_eq!(
+            codes.prove(
+                "a@example.test",
+                &proof(&code, "https://evil.example.test"),
+                "https://hub.example.test"
+            ),
+            None
+        );
+        assert_eq!(
+            codes.prove("a@example.test", &right, "https://hub.example.test"),
+            Some(Purpose::SignIn)
+        );
+        assert_eq!(codes.prove("a@example.test", &right, "https://hub.example.test"), None);
+
+        let code = codes.issue("a@example.test", Purpose::SignIn);
+        for _ in 0..DIGITS_TRIES {
+            assert_eq!(codes.prove("a@example.test", "wrong", "x"), None);
+        }
+        assert_eq!(codes.prove("a@example.test", &proof(&code, "x"), "x"), None);
+
+        // A new code replaces the one before.
+        let first = codes.issue("b@example.test", Purpose::SignIn);
+        let second = codes.issue("b@example.test", Purpose::SignIn);
+        if first != second {
+            assert_eq!(codes.prove("b@example.test", &proof(&first, "x"), "x"), None);
+        }
+        assert_eq!(
+            codes.prove("b@example.test", &proof(&second, "x"), "x"),
+            Some(Purpose::SignIn)
+        );
+    }
+}

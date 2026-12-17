@@ -36,21 +36,31 @@ pub fn install(hub: &Hub, plain: bool) -> Result<(), &'static str> {
     if let Some(port) = setting("PORT") {
         config = config.port(port.parse::<u16>().ok().filter(|p| *p > 0).ok_or("invalid SMTP_PORT")?);
     }
-    match (setting("USERNAME"), setting("PASSWORD_FILE")) {
-        (Some(username), Some(path)) => {
+    // The password from a file (systemd credentials, Docker secrets) or, where secrets come only as environment
+    // variables, from `SMTP_PASSWORD`: one of the two.
+    let password = match (setting("PASSWORD_FILE"), setting("PASSWORD")) {
+        (Some(_), Some(_)) => return Err("SMTP_PASSWORD_FILE and SMTP_PASSWORD: set only one"),
+        (Some(path), None) => {
             let password = std::fs::read_to_string(path).map_err(|_| "could not read SMTP_PASSWORD_FILE")?;
-            let password = password.trim_end_matches(['\r', '\n']);
+            let password = password.trim_end_matches(['\r', '\n']).to_string();
             if password.is_empty() {
                 return Err("SMTP_PASSWORD_FILE is empty");
             }
-            config = config.credentials(Credentials::new(username, password.into()));
+            Some(password)
+        }
+        (None, password) => password,
+    };
+    match (setting("USERNAME"), password) {
+        (Some(username), Some(password)) => {
+            config = config.credentials(Credentials::new(username, password));
         }
         (None, None) => (),
-        _ => return Err("SMTP_USERNAME and SMTP_PASSWORD_FILE must be configured together"),
+        _ => return Err("SMTP_USERNAME and its password (SMTP_PASSWORD_FILE or SMTP_PASSWORD) go together"),
     }
     let timeout = Duration::from_secs(15);
     let transport = config.timeout(Some(timeout)).build();
-    let (tx, mut rx) = mpsc::channel::<Message>(32);
+    // A cloud hub mails every sign-in: a longer queue.
+    let (tx, mut rx) = mpsc::channel::<Message>(if hub.is_cloud() { 256 } else { 32 });
     // A message to the queue: whether it was taken.
     let queue = Arc::new(move |to: &str, subject: &str, text: String| {
         let Ok(to) = to.parse() else { return false };
