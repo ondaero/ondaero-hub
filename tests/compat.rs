@@ -280,7 +280,7 @@ fn what_is_written_keeps_the_python_layout() {
     // json.dumps, as the Python hub wrote it.
     assert_eq!(text, r#"{"look": "\u0422\u0451\u043c\u043d\u044b\u0439", "n": 1.5}"#);
     let (device, token) = store
-        .add_device("New", "phone", "member", "Android 16", "0.7.0")
+        .add_device("New", "phone", "member", "Android 16", "0.7.0", None)
         .unwrap();
     assert_eq!(device.id.len(), 12);
     assert_eq!(token.len(), 43);

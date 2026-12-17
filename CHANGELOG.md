@@ -10,6 +10,7 @@
   - devices get `me`, `spaces` and `members`, and `space` and `member` messages;
   - the newly assigned get a note;
   - a reminder rings for the assignees, else for whoever set it;
+  - the owner who lets a device in picks whose it is (someone on the hub, a new person, or their own);
   - `ondaero-hub device person` gives a device to another person.
 - Files on tasks (`/v1/tasks/{id}/attachments`, `/v1/attachments/{id}`): 25 MB a file, 100 MB a task. Those who
   may change a task put and remove them; everyone who sees it reads them.

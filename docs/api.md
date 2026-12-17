@@ -75,8 +75,9 @@ front (Caddy, nginx, a Cloudflare Tunnel), keep `API_BIND=127.0.0.1`, and set `P
   devices (`code: "assigned"`), from whoever assigned them.
 - A reminder rings for the task's assignees. With none, it rings for whoever set it; for a reminder at the due
   time, for whoever made the task.
-- So far every device belongs to the hub's first person. To give one to someone else, run
-  `ondaero-hub device person DEVICE PERSON` on the hub's computer and restart the hub. Joining does not ask yet.
+- A device is a person's. The owner who lets it in picks whose it is: someone on the hub, a new person, or by
+  default their own (`docs/protocol.md`, Joining). Devices from before have the first person. To move one, run
+  `ondaero-hub device person DEVICE PERSON` on the hub's computer and restart the hub.
 
 ## Access
 

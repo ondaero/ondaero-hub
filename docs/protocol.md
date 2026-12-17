@@ -44,9 +44,17 @@ same certificate.
    there; it cannot make a valid proof without the code. Wrong proofs: 403; ten from one address in ten minutes:
    429. Answer: `{"join", "check": "123456", "status", "expires_in": 300}`.
 3. **The yes.** The new device shows the six-digit `check`. The inviting device (and every other owner online)
-   gets `{"t": "join_request", "join_id", "name", "kind", "platform", "check", "expires_in"}` and shows the same
-   number with Allow and Deny; it answers `POST /v1/joins/<join_id>` `{"allow": true|false}`. Every owner then
-   gets `{"t": "join_done", "join_id", "allowed"}`.
+   gets `{"t": "join_request", "join_id", "name", "kind", "platform", "check", "expires_in", "people"}` and shows
+   the same number with Allow and Deny. `people` (`[{id, name}]`) lists everyone on the hub.
+
+   It answers `POST /v1/joins/<join_id>` `{"allow": true|false}`, and with a yes it says whose device it will be:
+   - `"person_id"`: someone in `people`;
+   - `"new_person": "Anna"`: a new person, with a space and a list of their own;
+   - neither: the answering owner's own person.
+
+   An unknown `person_id` is 400, and the request stays pending. Every owner then gets
+   `{"t": "join_done", "join_id", "allowed", "person_id"}`. The device sees only its person's spaces, lists and
+   tasks. Owner and member are device roles, apart from the roles in a space.
 4. **The token.** The new device asks `GET /v1/joins/<join>?wait=25` (waits up to 25 s for the answer) →
    `{"status": "pending"}`, `{"status": "denied"}`, or once:
    `{"status": "approved", "token", "device", "server": {"name", "fingerprint", "port"}}`.
@@ -195,8 +203,8 @@ A task, as the hub sends it, has protocol 2's seven fields and then those of the
 - `attachments` (`[{id, name, size, mime, created_ms, by}]`): kept by the hub; a put's `attachments` is ignored.
 - A note may be 60,000 characters long.
 
-A device sees, and is told about, only the tasks of the spaces its person is in (a device belongs to the hub's first person
-unless `ondaero-hub device person` gave it to someone else). Programs use the REST API and MCP on the hub's API port ([api.md](api.md)), not this
+A device sees, and is told about, only the tasks of the spaces its person is in (the person picked when the device was let in;
+devices from before belong to the first person). Programs use the REST API and MCP on the hub's API port ([api.md](api.md)), not this
 socket.
 
 ## Moving from protocol 1

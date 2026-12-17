@@ -140,6 +140,7 @@ impl Store {
         role: &str,
         platform: &str,
         app_version: &str,
+        person: Option<&str>,
     ) -> Result<(Device, String)> {
         let name = py::clean(name, 40);
         let device = Device {
@@ -152,8 +153,11 @@ impl Store {
             battery: None,
             charging: false,
             last_seen_ms: 0,
-            // Every device joins the hub's first person: devices of other people are not there yet.
-            user_id: self.first_user()?,
+            // The person the owner who let it in chose; with none (the first device, the old setup token): the first.
+            user_id: match person {
+                Some(person) => person.to_string(),
+                None => self.first_user()?,
+            },
             accepts: None,
         };
         let token = crate::random::token_urlsafe(32);

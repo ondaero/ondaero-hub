@@ -98,7 +98,7 @@ async fn connected(hub: Arc<Hub>, device_id: String, socket: WebSocket) {
             let now = Instant::now();
             for pending in st.joins.values() {
                 if pending.status == Status::Pending && pending.until > now {
-                    let _ = peer.send(Outgoing::Text(py::dumps(&pending.request(), true)));
+                    let _ = peer.send(Outgoing::Text(py::dumps(&hub.join_request(&st, pending), true)));
                 }
             }
         }

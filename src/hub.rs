@@ -952,7 +952,8 @@ impl Hub {
     // Joining
 
     /// The device asking to join comes in: a device of its own, and its token kept for it to fetch once.
-    pub fn admit(&self, st: &mut State, join_id: &str) -> rusqlite::Result<()> {
+    /// Lets the asking device in, as `person`'s (none: the hub's first person).
+    pub fn admit(&self, st: &mut State, join_id: &str, person: Option<&str>) -> rusqlite::Result<()> {
         let Some(pending) = st.joins.get(join_id) else {
             return Ok(());
         };
@@ -962,6 +963,7 @@ impl Hub {
             &pending.role,
             &pending.platform,
             &pending.app_version,
+            person,
         )?;
         st.devices.insert(device.id.clone(), device.clone());
         if let Some(pending) = st.joins.get_mut(join_id) {
@@ -972,6 +974,13 @@ impl Hub {
         }
         self.first_invite(st);
         Ok(())
+    }
+
+    /// A request to join, as owners get it: with the people on the hub, one of whom the device will be.
+    pub fn join_request(&self, st: &State, pending: &crate::joining::Join) -> Value {
+        let mut request = pending.request();
+        request["people"] = json!(logged(tasks::people(st.store.connection()).map_err(db_error)));
+        request
     }
 
     /// Open sockets closed and first-hub listeners ended, so a restart takes a moment.

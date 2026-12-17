@@ -424,3 +424,71 @@ async fn the_hub_answers_over_udp() {
     assert_eq!(announced["fingerprint"], hub.fingerprint);
     assert_eq!(announced["setup"], true);
 }
+
+/// Let in with the owner's answer `answer` (beside `allow: true`): the new device's welcome.
+async fn let_in_as(client: &Client, hub: &TestHub, owner: &str, name: &str, answer: Value) -> (Value, Value) {
+    let (mut ws, _) = client.connect_ws(owner).await;
+    let invite = client
+        .post("/v1/invites", Some(owner), json!({"role": "member"}))
+        .await
+        .json();
+    let joined = join(client, hub, invite["code"].as_str().unwrap(), name, "phone").await;
+    let asked = ws.next_of("join_request").await;
+    let join_id = joined["join"].as_str().unwrap();
+    let mut answer = answer;
+    answer["allow"] = json!(true);
+    let reply = client.post(&format!("/v1/joins/{join_id}"), Some(owner), answer).await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let done = ws.next_of("join_done").await;
+    ws.close().await;
+    let status = client.get(&format!("/v1/joins/{join_id}"), None).await.json();
+    let (_, welcome) = client.connect_ws(status["token"].as_str().unwrap()).await;
+    assert_eq!(done["person_id"], welcome["me"]["person_id"]);
+    (asked, welcome)
+}
+
+#[tokio::test]
+async fn the_owner_who_lets_a_device_in_says_whose_it_is() {
+    let hub = TestHub::start(None).await;
+    let client = hub.tls();
+    let owner = first(&client, &hub).await;
+    let (_, owners) = client.connect_ws(&owner).await;
+    let me = owners["me"]["person_id"].as_str().unwrap().to_string();
+    // By default: the owner's own person. The request lists the people to choose from.
+    let (asked, welcome) = let_in_as(&client, &hub, &owner, "Tablet", json!({})).await;
+    assert_eq!(asked["people"], json!([{"id": me, "name": "Owner"}]));
+    assert_eq!(welcome["me"]["person_id"], me.as_str());
+    // A new person, with a space and a list of their own, and none of the owner's tasks.
+    let (asked, welcome) = let_in_as(&client, &hub, &owner, "Anna's phone", json!({"new_person": "Anna"})).await;
+    assert_eq!(asked["people"].as_array().unwrap().len(), 1);
+    assert_eq!(welcome["me"]["name"], "Anna");
+    let anna = welcome["me"]["person_id"].as_str().unwrap().to_string();
+    assert_ne!(anna, me);
+    assert_eq!(welcome["spaces"].as_array().unwrap().len(), 1);
+    assert_eq!(welcome["lists"][0]["name"], "Tasks");
+    // Someone already on the hub.
+    let (asked, welcome) = let_in_as(&client, &hub, &owner, "Anna's PC", json!({"person_id": anna})).await;
+    assert_eq!(asked["people"].as_array().unwrap().len(), 2);
+    assert_eq!(welcome["me"]["person_id"], anna.as_str());
+    // Nobody by that id.
+    let (mut ws, _) = client.connect_ws(&owner).await;
+    let invite = client
+        .post("/v1/invites", Some(&owner), json!({"role": "member"}))
+        .await
+        .json();
+    let joined = join(&client, &hub, invite["code"].as_str().unwrap(), "Odd", "phone").await;
+    ws.next_of("join_request").await;
+    let join_id = joined["join"].as_str().unwrap();
+    let reply = client
+        .post(
+            &format!("/v1/joins/{join_id}"),
+            Some(&owner),
+            json!({"allow": true, "person_id": "nobody"}),
+        )
+        .await;
+    assert_eq!(reply.status, 400);
+    assert_eq!(
+        client.get(&format!("/v1/joins/{join_id}"), None).await.json()["status"],
+        "pending"
+    );
+}

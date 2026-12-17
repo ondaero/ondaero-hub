@@ -8,7 +8,7 @@ use axum::body::Bytes;
 use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::routing::{get, patch, post};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::{Answer, AppState, Failure, Peer, authorized, body, json, query};
@@ -16,6 +16,7 @@ use crate::hub::JOIN_WAIT;
 use crate::joining::{self, Invite, Join, Status};
 use crate::py;
 use crate::store::ROLES;
+use crate::tasks;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -53,6 +54,7 @@ async fn register(State(hub): State<AppState>, headers: HeaderMap, bytes: Bytes)
         "owner",
         "",
         "",
+        None,
     )?;
     st.devices.insert(device.id.clone(), device.clone());
     hub.first_invite(&mut st);
@@ -153,12 +155,12 @@ async fn join(State(hub): State<AppState>, peer: Option<Extension<Peer>>, bytes:
         pending.id.clone(),
         pending.check.clone(),
         pending.kind.clone(),
-        pending.request(),
+        hub.join_request(&st, &pending),
     );
     st.joins.insert(join_id.clone(), pending);
     match &invite.by {
         None => {
-            hub.admit(&mut st, &join_id)?;
+            hub.admit(&mut st, &join_id, None)?;
             tracing::info!("the first device joined ({kind})");
         }
         Some(by) => {
@@ -238,8 +240,28 @@ async fn join_answer(
             return Err(missing());
         }
     }
-    let allow = py::truthy_of(&body(&bytes)?, "allow");
+    let answer = body(&bytes)?;
+    let allow = py::truthy_of(&answer, "allow");
     let mut st = hub.lock();
+    // Whose device it will be: a person on the hub, a new one, or (by default) the approving owner's.
+    let person = if !allow {
+        None
+    } else if let Some(name) = answer.get("new_person").and_then(Value::as_str) {
+        let made = tasks::add_user(st.store.connection(), name).map_err(|error| match error {
+            tasks::Error::Invalid { message, .. } => Failure::new(StatusCode::BAD_REQUEST, message),
+            _ => Failure::status(StatusCode::INTERNAL_SERVER_ERROR),
+        })?;
+        Some(made.0)
+    } else if let Some(person) = answer.get("person_id").and_then(Value::as_str) {
+        let known = tasks::user_name(st.store.connection(), person)
+            .map_err(|_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR))?;
+        if known.is_none() {
+            return Err(Failure::new(StatusCode::BAD_REQUEST, "no such person"));
+        }
+        Some(person.to_string())
+    } else {
+        Some(owner.user_id.clone())
+    };
     match st.joins.get_mut(&join_id) {
         Some(pending) if pending.status == Status::Pending => {
             if !allow {
@@ -250,12 +272,12 @@ async fn join_answer(
         _ => return Err(missing()),
     }
     if allow {
-        hub.admit(&mut st, &join_id)?;
+        hub.admit(&mut st, &join_id, person.as_deref())?;
     }
     tracing::info!("a join was {}", if allow { "allowed" } else { "refused" });
     hub.to_owners(
         &mut st,
-        &json!({"t": "join_done", "join_id": join_id, "allowed": allow}),
+        &json!({"t": "join_done", "join_id": join_id, "allowed": allow, "person_id": person}),
     );
     let status = st
         .joins
