@@ -290,6 +290,12 @@ fn tools() -> Vec<Value> {
             "annotations": write(false),
         }),
         json!({
+            "name": "delete_list",
+            "description": "Deletes a list and every task in it (with their comments and files) for everyone in its space. Needs edit permission there; a person's default list cannot be deleted. Deleting a list that is already gone succeeds. Confirm with the user first.",
+            "inputSchema": {"type": "object", "properties": {"list_id": string("List id, from list_lists.")}, "required": ["list_id"], "additionalProperties": false},
+            "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false},
+        }),
+        json!({
             "name": "list_lists",
             "title": "List lists",
             "description": "The lists the person can see, with their ids, spaces, the person's role and the open task count; and today's date and weekday in the hub's time zone.",
@@ -495,6 +501,10 @@ fn call(api: &Api, actor: &Actor, params: &Object) -> Result<Value, Failure> {
         "list_spaces" => ops::only(&args, &[]).and_then(|()| ops::spaces(api, actor)),
         "create_space" => ops::create_space(api, actor, &args),
         "create_list" => ops::create_list(api, actor, &args),
+        "delete_list" => ops::only(&args, &["list_id"])
+            .and_then(|()| ops::required(&args, "list_id"))
+            .and_then(|id| ops::delete_list(api, actor, &id))
+            .map(|()| json!({})),
 
         "list_lists" => ops::only(&args, &[]).and_then(|()| ops::lists(api, actor)),
         "list_people" => ops::only(&args, &[]).and_then(|()| ops::spaces(api, actor)),

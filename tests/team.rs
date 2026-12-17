@@ -178,7 +178,10 @@ async fn people_share_a_space_assign_and_leave() {
     let put = call(&api, "PUT", &path, &owner, Some(json!({"role": "editor"}))).await;
     assert_eq!(put.status, 200, "{}", put.text());
     assert_eq!(bob_phone.next_of("space").await["space"]["role"], "editor");
-    assert_eq!(bob_phone.next_of("list").await["list"]["id"], list.as_str());
+    next_where(&mut bob_phone, "list", |m| {
+        m["op"] == "put" && m["list"]["id"] == list.as_str()
+    })
+    .await;
     let heard = loop {
         let member = owner_pc.next_of("member").await["member"].clone();
         if member["person_id"] == bob.as_str() {
@@ -679,7 +682,7 @@ async fn hosted_assistant_socket_is_disabled_by_default_and_rejects_an_actor_ove
     assert!(denied.get("messages").is_none());
 }
 
-/// What clients gate features on: exactly these four, `assistant_chat` only for the person the hosted assistant
+/// What clients gate features on: exactly these, `assistant_chat` only for the person the hosted assistant
 /// is set up for (none is in tests).
 #[tokio::test]
 async fn the_welcome_tells_what_the_hub_offers_this_device() {
@@ -689,7 +692,203 @@ async fn the_welcome_tells_what_the_hub_offers_this_device() {
         let (_ws, welcome, _) = device_of(&hub, "Device", who).await;
         assert_eq!(
             welcome["team_capabilities"],
-            json!({"team": true, "personal_plan": true, "invite_email": false, "assistant_chat": false})
+            json!({"team": true, "personal_plan": true, "list_delete": true, "invite_email": false, "assistant_chat": false})
         );
+    }
+}
+
+/// Deleting a list: only by those who may change lists in its space, never a person's default list, with its tasks
+/// (their comments, files and plan entries) in one go, tombstones told to the space, and again with no harm.
+#[tokio::test]
+async fn a_list_is_deleted_with_its_tasks() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let api = hub.api();
+    let owner = token(&hub, None);
+    let bob = teammate(&hub, "Bob");
+    let carol = teammate(&hub, "Carol");
+    let (mut pc, pc_welcome, _) = device_of(&hub, "PC", None).await;
+    let (mut bob_phone, _, _) = device_of(&hub, "Bob's phone", Some(&bob)).await;
+    let (mut carol_phone, _, _) = device_of(&hub, "Carol's phone", Some(&carol)).await;
+    let space = call(&api, "POST", "/api/v1/spaces", &owner, Some(json!({"name": "Team"})))
+        .await
+        .json();
+    let space_id = space["id"].as_str().unwrap().to_string();
+    for (who, role) in [(&bob, "editor"), (&carol, "viewer")] {
+        let path = format!("/api/v1/spaces/{space_id}/members/{who}");
+        let put = call(&api, "PUT", &path, &owner, Some(json!({"role": role}))).await;
+        assert_eq!(put.status, 200, "{}", put.text());
+    }
+    let made = call(
+        &api,
+        "POST",
+        "/api/v1/lists",
+        &owner,
+        Some(json!({"name": "Sprint", "space_id": space_id})),
+    )
+    .await;
+    assert_eq!(made.status, 201, "{}", made.text());
+    let list = made.json()["id"].as_str().unwrap().to_string();
+    let task = call(
+        &api,
+        "POST",
+        "/api/v1/tasks",
+        &owner,
+        Some(json!({"title": "Ship it", "list_id": list})),
+    )
+    .await
+    .json()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let comment = call(
+        &api,
+        "POST",
+        &format!("/api/v1/tasks/{task}/comments"),
+        &owner,
+        Some(json!({"text": "Soon"})),
+    )
+    .await;
+    assert_eq!(comment.status, 201, "{}", comment.text());
+    let planned = call(
+        &api,
+        "PUT",
+        &format!("/api/v1/personal-plan/{task}"),
+        &token(&hub, Some(&bob)),
+        Some(json!({"day": "2026-12-30"})),
+    )
+    .await;
+    assert_eq!(planned.status, 200, "{}", planned.text());
+    // A file on the task, as an upload leaves it.
+    let file = hub.dir.path().join("attachments").join("file-1");
+    {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"bytes").unwrap();
+        let st = hub.hub.lock();
+        st.store
+            .connection()
+            .execute(
+                "INSERT INTO attachments (id, task_id, name, size, mime, created_ms, created_by) \
+                 VALUES ('file-1', ?, 'a.txt', 5, 'text/plain', 0, ?)",
+                [&task, &st.store.first_user().unwrap()],
+            )
+            .unwrap();
+    }
+
+    // A viewer is refused (403 over REST; on the socket `forbidden`, and the list and its task come back).
+    let carol_token = token(&hub, Some(&carol));
+    let refused = call(&api, "DELETE", &format!("/api/v1/lists/{list}"), &carol_token, None).await;
+    assert_eq!(refused.status, 403, "{}", refused.text());
+    carol_phone
+        .send(json!({"t": "list", "op": "delete", "id": list, "updated_ms": now_ms(), "request_id": "c"}))
+        .await;
+    next_where(&mut carol_phone, "list", |m| {
+        m["op"] == "put" && m["list"]["id"] == list.as_str()
+    })
+    .await;
+    next_where(&mut carol_phone, "task", |m| {
+        m["op"] == "put" && m["task"]["id"] == task.as_str()
+    })
+    .await;
+    let result = carol_phone.next_of("list_result").await;
+    assert_eq!(
+        (
+            result["ok"].clone(),
+            result["error"].clone(),
+            result["request_id"].clone()
+        ),
+        (json!(false), json!("forbidden"), json!("c"))
+    );
+
+    // A person's default list stays.
+    let default = pc_welcome["lists"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|list| list["default"] == true)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let kept = call(&api, "DELETE", &format!("/api/v1/lists/{default}"), &owner, None).await;
+    assert_eq!(kept.status, 422, "{}", kept.text());
+    assert_eq!(kept.json()["error"]["code"], "default_list");
+    pc.send(json!({"t": "list", "op": "delete", "id": default, "updated_ms": now_ms()}))
+        .await;
+    assert_eq!(pc.next_of("list_result").await["error"], "default_list");
+
+    // A delete older than the list's last change is ignored: the list comes back to that device.
+    bob_phone
+        .send(json!({"t": "list", "op": "delete", "id": list, "updated_ms": 1}))
+        .await;
+    next_where(&mut bob_phone, "list", |m| {
+        m["op"] == "put" && m["list"]["id"] == list.as_str()
+    })
+    .await;
+    assert_eq!(bob_phone.next_of("list_result").await["ok"], true);
+
+    // An editor deletes it from a device: the space hears of the task and then of the list.
+    let at = now_ms();
+    bob_phone
+        .send(json!({"t": "list", "op": "delete", "id": list, "updated_ms": at}))
+        .await;
+    assert_eq!(bob_phone.next_of("list_result").await["ok"], true);
+    let gone = next_where(&mut pc, "task", |m| m["op"] == "delete").await;
+    assert_eq!(
+        (gone["op"].as_str(), gone["id"].as_str()),
+        (Some("delete"), Some(task.as_str()))
+    );
+    let gone = next_where(&mut pc, "list", |m| m["op"] == "delete").await;
+    assert_eq!(
+        (gone["op"].as_str(), gone["id"].as_str(), gone["updated_ms"].as_i64()),
+        (Some("delete"), Some(list.as_str()), Some(at))
+    );
+    {
+        let st = hub.hub.lock();
+        let db = st.store.connection();
+        let count = |sql: &str| -> i64 { db.query_row(sql, [&task], |row| row.get(0)).unwrap() };
+        assert_eq!(count("SELECT deleted FROM tasks WHERE id = ?"), 1);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM comments WHERE task_id = ? AND deleted = 0"),
+            0
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM attachments WHERE task_id = ?"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM member_task_plan WHERE task_id = ?"), 0);
+    }
+    let lists = call(&api, "GET", "/api/v1/lists", &owner, None).await.json();
+    assert!(
+        lists["lists"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|kept| kept["id"] != list.as_str())
+    );
+    let hidden = call(&api, "GET", &format!("/api/v1/tasks/{task}"), &owner, None).await;
+    assert_eq!(hidden.status, 404);
+    for _ in 0..50 {
+        if !file.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!file.exists());
+
+    // Again, or a list that never was: nothing to do, and fine.
+    for id in [list.as_str(), "no-such-list"] {
+        let again = call(&api, "DELETE", &format!("/api/v1/lists/{id}"), &owner, None).await;
+        assert_eq!(again.status, 204, "{}", again.text());
+    }
+    bob_phone
+        .send(json!({"t": "list", "op": "delete", "id": list, "updated_ms": now_ms()}))
+        .await;
+    assert_eq!(bob_phone.next_of("list_result").await["ok"], true);
+}
+
+/// The next `kind` message that `check` accepts, passing over the others.
+async fn next_where(ws: &mut Ws, kind: &str, check: impl Fn(&Value) -> bool) -> Value {
+    loop {
+        let message = ws.next_of(kind).await;
+        if check(&message) {
+            return message;
+        }
     }
 }

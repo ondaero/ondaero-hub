@@ -14,6 +14,11 @@
   not found.
 - A viewer adding a comment over REST or MCP gets 403.
 - A list made on a phone with `"space_id": null` goes to the person's default space again.
+- Lists can be deleted, with all their tasks (and the tasks' comments, files and plan entries): from a device
+  (`list` `op: "delete"`, answered with `list_result`; `team_capabilities.list_delete`), REST
+  `DELETE /api/v1/lists/{id}` and MCP `delete_list`. Owners and editors only; never a person's default list.
+- `PUT /api/v1/spaces/{space}/members/{person}` puts in only people who already share a space with the owner;
+  anyone else is not found.
 
 ## 0.10.0
 

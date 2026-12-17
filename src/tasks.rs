@@ -231,6 +231,8 @@ pub enum Error {
     Conflict(Box<Task>),
     /// The idempotency key came back with another request.
     KeyReused,
+    /// A person's default list (`Tasks`, in their own space) is never deleted.
+    DefaultList,
     Db(rusqlite::Error),
 }
 
@@ -2152,6 +2154,101 @@ pub fn device_list_put(db: &Connection, user: &str, put: &Object) -> Result<Opti
         params![list.id, list.space_id, list.name, list.position, now, list.updated_ms],
     )?;
     Ok(Some(list))
+}
+
+/// A list deleted, with what went with it: for the devices of its space, and the attachments' files to remove.
+#[derive(Clone, Debug)]
+pub struct DeletedList {
+    pub id: String,
+    pub space_id: String,
+    pub updated_ms: i64,
+    /// Its tasks that were not deleted yet, with their tombstones' `updated_ms`.
+    pub tasks: Vec<(String, i64)>,
+    pub attachments: Vec<String>,
+}
+
+/// Deletes a list and its tasks (their comments, attachments and personal plan entries too), in one transaction,
+/// leaving tombstones as a task delete does. `None`, and nothing done, if there is no such list for the caller
+/// (deleted already, never there, or in a space they are not in: told apart from none of these) or the delete is
+/// not newer than the list's last change. Viewers are forbidden; a person's default list is `Error::DefaultList`.
+pub fn delete_list(db: &Connection, actor: &Actor, id: &str, updated: i64) -> Result<Option<DeletedList>> {
+    let updated = updated.min(now_ms() + CLOCK_AHEAD_MS);
+    let kept: Option<(String, bool, i64)> = db
+        .query_row(
+            "SELECT space_id, is_default, updated_ms FROM lists WHERE id = ? AND deleted = 0",
+            [id],
+            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((space, is_default, list_updated)) = kept else {
+        return Ok(None);
+    };
+    let Some(role) = role(db, &actor.user_id, &space)? else {
+        return Ok(None);
+    };
+    if !actor.write {
+        return Err(Error::Scope);
+    }
+    if !role.writes() {
+        return Err(Error::Forbidden("you only view this list's space".into()));
+    }
+    if is_default {
+        return Err(Error::DefaultList);
+    }
+    if updated <= list_updated {
+        return Ok(None);
+    }
+    let tx = db.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE lists SET deleted = 1, updated_ms = ? WHERE id = ?",
+        params![updated, id],
+    )?;
+    let live: Vec<String> = {
+        let mut query = tx.prepare("SELECT id FROM tasks WHERE list_id = ? AND deleted = 0")?;
+        query
+            .query_map([id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    // A tombstone newer than any copy a device may still send, as for a task deleted on its own.
+    tx.execute(
+        "UPDATE tasks SET deleted = 1, updated_ms = MAX(updated_ms + 1, ?1), version = version + 1
+          WHERE list_id = ?2 AND deleted = 0",
+        params![updated, id],
+    )?;
+    let mut tasks = Vec::with_capacity(live.len());
+    for task in live {
+        let at: i64 = tx.query_row("SELECT updated_ms FROM tasks WHERE id = ?", [&task], |row| row.get(0))?;
+        tasks.push((task, at));
+    }
+    let attachments = {
+        let mut query =
+            tx.prepare("SELECT id FROM attachments WHERE task_id IN (SELECT id FROM tasks WHERE list_id = ?)")?;
+        query
+            .query_map([id], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?
+    };
+    tx.execute(
+        "DELETE FROM attachments WHERE task_id IN (SELECT id FROM tasks WHERE list_id = ?)",
+        [id],
+    )?;
+    tx.execute("UPDATE tasks SET attachments = '[]' WHERE list_id = ?", [id])?;
+    tx.execute(
+        "UPDATE comments SET deleted = 1, updated_ms = ? WHERE deleted = 0
+            AND task_id IN (SELECT id FROM tasks WHERE list_id = ?)",
+        params![updated, id],
+    )?;
+    tx.execute(
+        "DELETE FROM member_task_plan WHERE task_id IN (SELECT id FROM tasks WHERE list_id = ?)",
+        [id],
+    )?;
+    tx.commit()?;
+    Ok(Some(DeletedList {
+        id: id.to_string(),
+        space_id: space,
+        updated_ms: updated,
+        tasks,
+        attachments,
+    }))
 }
 
 // Attachments: files on a task, kept by the hub (the bytes in its data folder, under the attachment's id)

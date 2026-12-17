@@ -161,6 +161,13 @@
         "responses": {"201": {"description": "{id, name, space_id}"}, "403": {"$ref": "#/components/responses/Problem"}, "422": {"$ref": "#/components/responses/Problem"}}
       }
     },
+    "/lists/{id}": {
+      "parameters": [{"$ref": "#/components/parameters/id"}],
+      "delete": {
+        "summary": "Deletes the list and every task in it, with their comments, files and personal plan entries (owners and editors of its space; tasks:write). A list already gone, or not visible to the caller, answers 204 too. A person's default list is never deleted: 422 with error.code default_list",
+        "responses": {"204": {"description": "Deleted, or nothing to delete"}, "403": {"$ref": "#/components/responses/Problem"}, "422": {"$ref": "#/components/responses/Problem"}}
+      }
+    },
     "/tasks": {
       "get": {
         "summary": "Find tasks, a page at a time",

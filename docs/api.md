@@ -34,6 +34,10 @@ front (Caddy, nginx, a Cloudflare Tunnel), keep `API_BIND=127.0.0.1`, and set `P
   tasks under its first person, `Owner`.
 - A **space** holds lists. Its members are owners, editors or viewers. Owners and editors change what is in the
   space; viewers only read. Each person gets a space of their own, `Personal`, with a list in it, `Tasks`.
+- Deleting a list (`DELETE /lists/{id}`, MCP `delete_list(list_id)`) deletes every task in it, with their
+  comments, files and personal plan entries, for everyone in the space. Owners and editors may; a viewer gets
+  `403`. A person's default list, `Tasks`, is never deleted (`422`, code `default_list`). A list that is already
+  gone, or one the caller does not see, answers `204` as well.
 - A **task** is in one list. It has a title, a note, a status (`open`/`done`), and three things kept apart:
   - **`due`**: a date (`YYYY-MM-DD`), with a time (`HH:MM`) or without one. A date is a calendar date: it never
     moves with a time zone.
@@ -128,6 +132,7 @@ H=http://127.0.0.1:47803/api/v1; T="Authorization: Bearer $TOKEN"; J="Content-Ty
 
 curl -s -H "$T" $H/lists                                  # lists, and today's date and weekday here
 curl -s -H "$T" -H "$J" $H/lists -d '{"name": "Work projects"}'
+curl -s -X DELETE -H "$T" $H/lists/<list>                # the list and all its tasks (204)
 
 # A task; the same Idempotency-Key and body again within a day gives back the same task (200, not 201).
 curl -s -H "$T" -H "$J" -H "Idempotency-Key: 6f1c…" $H/tasks \
@@ -165,6 +170,7 @@ Tools:
 | Tool | Arguments |
 |---|---|
 | `list_lists` | none |
+| `delete_list` | `list_id`: the list and all its tasks go (never a person's default list) |
 | `list_people` | none: the caller, their spaces and the people in them |
 | `list_tasks` | `list_id`, `status`, `due_from`, `due_to`, `my_day`, `query`, `tag`, `pinned`, `assignee`, `sort`, `limit`, `cursor` |
 | `get_task` | `task_id` |

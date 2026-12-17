@@ -121,7 +121,8 @@ After each, the task's devices get it again with its `attachments`.
 | `media` | `device`, `data` or `null` | something plays, changed, or stopped |
 | `timer` | `state`, sometimes `finished`/`next` | the timer changed |
 | `task` | `op: "put"`, `task` / `op: "delete"`, `id`, `updated_ms` | a task changed |
-| `list` | `op: "put"`, `list: {id, space_id, name, position, default, updated_ms}` | a list was made or changed |
+| `list` | `op: "put"`, `list: {id, space_id, name, position, default, updated_ms}` / `op: "delete"`, `id`, `updated_ms` | a list was made or changed / deleted (its tasks were deleted with it: a `task` `op: "delete"` for each comes first) |
+| `list_result` | `op: "delete"`, `id`, `ok`, `error`?, `request_id`? | the answer to a device's `list` delete, to that device only. `error`: `forbidden` (a viewer), `default_list` (a person's default list), `internal`. A delete that did not take while the list is still there also sends that device the list and its tasks again |
 | `space` | `op: "put"`, `space: {id, name, role}` | this device's person was put in a space (its people, lists and tasks follow) |
 | `member` | `op: "put"`, `member: {space_id, person_id, name, role}` / `op: "delete"`, `space_id`, `person_id` | someone was put in a space, given another role, or left (if it is this device's person, the space's lists and tasks are gone for it) |
 | `comment` | `op: "put"`, `comment: {id, task_id, text, by, by_name, created_ms, updated_ms}` / `op: "delete"`, `id`, `task_id` | a comment on a task of the space |
@@ -145,7 +146,7 @@ After each, the task's devices get it again with its `attachments`.
 | `media` | `data` or `null` | to the others |
 | `timer` | `action`: `start`, `pause`, `stop`, `skip`, `phase`, `config`, `set` | applies, sends `timer` to all |
 | `task` | `op: "put"`, `task: {id,title,done,done_at_ms,created_ms,updated_ms,due_ms}` (and, from a device of the Tasks screen, `list_id`, `note`, `due_date`, `due_time`, `plan_day`, `remind_at_ms`, `remind_repeat`) / `op: "delete"`, `id`, `updated_ms` | keeps the newer if the person may change the task; fields not sent stay as they are; a time more than a minute ahead of the hub's clock is taken as now |
-| `list` | `op: "put"`, `list: {id, name, position?, updated_ms, space_id?}` | makes or renames a list (the device makes its id, as for tasks); keeps the newer if the person may change lists there; a new one with no `space_id`, or `null`, goes to their default list's space, one with a `space_id` they may change lists in goes there, and any other is dropped; a rename with `null` keeps the list where it is; sends `list` to the space's devices |
+| `list` | `op: "put"`, `list: {id, name, position?, updated_ms, space_id?}` | makes or renames a list (the device makes its id, as for tasks); keeps the newer if the person may change lists there; a new one with no `space_id`, or `null`, goes to their default list's space, one with a `space_id` they may change lists in goes there, and any other is dropped; a rename with `null` keeps the list where it is; sends `list` to the space's devices. `op: "delete"`, `id`, `updated_ms`, `request_id`? (with `list_delete` in `team_capabilities`): deletes the list and its tasks (their comments, files and plan entries) if the person may change lists there and it is not their default list; a delete not newer than the list's last change is ignored, and one of a list that is gone (or not theirs to see) is fine; answers with `list_result` |
 | `comment` | `op: "put"`, `comment: {id, task_id, text, created_ms?, updated_ms}` / `op: "delete"`, `id` | makes a comment (the device makes its id; up to 10,000 characters) or edits or deletes one of its person's own; only on a task the person may change; the space hears of it |
 | `comments` | `task_id` | answers with `comments` |
 | `team` | `op`, `request_id` (up to 128 characters), and the op's fields | a team operation as this device's person (see Team and assistant below); answers with `team_result` |
@@ -219,11 +220,12 @@ socket.
 this, so a device keeps these features off:
 
 ```json
-{"team": true, "personal_plan": true, "invite_email": false, "assistant_chat": false}
+{"team": true, "personal_plan": true, "list_delete": true, "invite_email": false, "assistant_chat": false}
 ```
 
 - `team`: the `team` message below, and `team_result` / `team_invites_changed`.
 - `personal_plan`: `plan_list` and `plan_set`, and `team_plan_changed` ([personal-plan.md](personal-plan.md)).
+- `list_delete`: a device may delete lists (`list` `op: "delete"`); show "Delete list" only when it is there.
 - `invite_email`: the hub can send invitations by email (`invite_email`; [workspace-email.md](workspace-email.md)).
 - `assistant_chat`: the hosted assistant is set up for this device's person ([hosted-assistant-chat.md](hosted-assistant-chat.md)).
   For anyone else `assistant_chat` answers `not_configured`.

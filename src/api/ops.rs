@@ -91,6 +91,15 @@ pub fn create_list(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
     Ok(json!({"id": list.id, "name": list.name, "space_id": list.space_id}))
 }
 
+/// Deletes a list and its tasks; nothing to do (already gone, or not the caller's to see) is fine too.
+pub fn delete_list(api: &Api, actor: &Actor, id: &str) -> Result<()> {
+    let mut st = api.hub.lock();
+    if let Some(gone) = tasks::delete_list(st.store.connection(), actor, id, crate::store::now_ms())? {
+        api.hub.list_deleted(&mut st, &gone);
+    }
+    Ok(())
+}
+
 /// Everyone on this hub, to put in a space.
 pub fn people(api: &Api, _actor: &Actor) -> Result<Value> {
     reading(api, |db, _| Ok(json!({"people": tasks::people(db)?})))

@@ -181,6 +181,11 @@ impl Problem {
                 problem.body["error"]["current"] = current.api(&api.hub.config.clock);
                 problem
             }
+            tasks::Error::DefaultList => Problem::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "default_list",
+                "a person's default list cannot be deleted",
+            ),
             tasks::Error::KeyReused => Problem::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "idempotency_key_reused",

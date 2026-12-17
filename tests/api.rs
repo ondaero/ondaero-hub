@@ -764,6 +764,7 @@ async fn mcp_follows_the_transport_rules() {
             "list_spaces",
             "create_space",
             "create_list",
+            "delete_list",
             "list_lists",
             "list_tasks",
             "list_people",
@@ -1191,6 +1192,9 @@ async fn team_space_and_list_from_mcp_are_visible_to_rest_members_only() {
     assert_eq!(hidden_comments.status, 404, "{}", hidden_comments.text());
     let hidden = call(&api, "GET", &path, &outsider, None, &[]).await;
     assert_eq!(hidden.status, 404, "{}", hidden.text());
+    // Deleting a list that is not there (or not the caller's to see) over MCP: nothing to do, and fine.
+    let (_, error) = tool(&api, &owner, "delete_list", json!({"list_id": "no-such-list"})).await;
+    assert!(!error);
     // A viewer of the space sees the task but may not comment (403); someone who does not see it gets 404.
     {
         let st = hub.hub.lock();

@@ -753,11 +753,15 @@ impl Hub {
                         Some(Value::Object(list)) => list.clone(),
                         _ => Object::new(),
                     };
-                    if message.get("op").and_then(Value::as_str) == Some("put") {
-                        let kept = tasks::device_list_put(st.store.connection(), &device.user_id, &put);
-                        if let Some(list) = logged(kept.map_err(db_error)) {
-                            self.list_changed(&st, &list);
+                    match message.get("op").and_then(Value::as_str) {
+                        Some("put") => {
+                            let kept = tasks::device_list_put(st.store.connection(), &device.user_id, &put);
+                            if let Some(list) = logged(kept.map_err(db_error)) {
+                                self.list_changed(&st, &list);
+                            }
                         }
+                        Some("delete") => self.device_list_delete(&mut st, &device, &message),
+                        _ => {}
                     }
                     None
                 }
@@ -1097,6 +1101,87 @@ impl Hub {
             self.send_space(st, space, &json!({"t": "task", "op": "put", "task": task.wire()}));
         }
         self.schedule_reminders(st);
+    }
+
+    /// A list (and its tasks) deleted: the space's devices hear of each task and then the list, the reminders move,
+    /// and the files of its tasks' attachments are removed.
+    pub fn list_deleted(self: &Arc<Self>, st: &mut State, gone: &tasks::DeletedList) {
+        for (task, updated) in &gone.tasks {
+            let told = json!({"t": "task", "op": "delete", "id": task, "updated_ms": updated});
+            self.send_space(st, &gone.space_id, &told);
+        }
+        let told = json!({"t": "list", "op": "delete", "id": gone.id, "updated_ms": gone.updated_ms});
+        self.send_space(st, &gone.space_id, &told);
+        self.schedule_reminders(st);
+        if let (false, Some(data)) = (gone.attachments.is_empty(), self.config.data_dir.clone()) {
+            let ids = gone.attachments.clone();
+            tokio::task::spawn_blocking(move || {
+                for id in ids {
+                    let _ = std::fs::remove_file(data.join("attachments").join(id));
+                }
+            });
+        }
+    }
+
+    /// `{"t":"list","op":"delete"}` from a device. It always hears back with `list_result`. A delete that did not
+    /// take (refused, or older than the list's last change) while the list is still there sends the device the
+    /// list and its tasks again, so a device that deleted them at once gets them back.
+    fn device_list_delete(self: &Arc<Self>, st: &mut State, device: &Device, message: &Object) {
+        let id = py::cut(&py::text_of(message, "id", ""), 64);
+        let updated = py::int_or(message, "updated_ms", now_ms());
+        let result = tasks::delete_list(
+            st.store.connection(),
+            &tasks::device_actor(&device.user_id),
+            &id,
+            updated,
+        );
+        let error = match result {
+            Ok(Some(gone)) => {
+                self.list_deleted(st, &gone);
+                None
+            }
+            Ok(None) => {
+                self.list_restored(st, device, &id);
+                None
+            }
+            Err(error) => {
+                self.list_restored(st, device, &id);
+                Some(match error {
+                    tasks::Error::DefaultList => "default_list",
+                    tasks::Error::Scope | tasks::Error::Forbidden(_) => "forbidden",
+                    tasks::Error::NotFound(_) => "not_found",
+                    tasks::Error::Invalid { .. } => "invalid",
+                    tasks::Error::Db(error) => {
+                        tracing::error!("database: {error}");
+                        "internal"
+                    }
+                    _ => "internal",
+                })
+            }
+        };
+        let mut reply = json!({"t": "list_result", "op": "delete", "id": id, "ok": error.is_none()});
+        if let Some(error) = error {
+            reply["error"] = json!(error);
+        }
+        if let Some(request_id) = message.get("request_id").and_then(Value::as_str) {
+            reply["request_id"] = json!(py::cut(request_id, 128));
+        }
+        self.send_device(st, &device.id, &reply);
+    }
+
+    /// The list `id` and its tasks, to one device, if its person still sees the list.
+    fn list_restored(&self, st: &State, device: &Device, id: &str) {
+        let db = st.store.connection();
+        let lists = logged(tasks::lists_of(db, &device.user_id).map_err(db_error));
+        let Some(list) = lists.iter().find(|list| list.id == id) else {
+            return;
+        };
+        self.send_device(st, &device.id, &json!({"t": "list", "op": "put", "list": list.wire()}));
+        for task in logged(tasks::tasks_of(db, &device.user_id).map_err(db_error)) {
+            if task.list_id == id {
+                self.send_device(st, &device.id, &json!({"t": "task", "op": "put", "task": task.wire()}));
+            }
+        }
     }
 
     pub fn list_changed(&self, st: &State, list: &tasks::List) {

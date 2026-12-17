@@ -76,6 +76,7 @@ async fn connected(hub: Arc<Hub>, device_id: String, socket: WebSocket) {
             "team_capabilities": {
                 "team": true,
                 "personal_plan": true,
+                "list_delete": true,
                 "invite_email": hub.invite_email_available(),
                 "assistant_chat": hub.hosted_assistant_for(&user),
             },
