@@ -23,6 +23,23 @@
   tasks of a deleted column move to the first column left. Migration 8.
 - `PUT /api/v1/spaces/{space}/members/{person}` puts in only people who already share a space with the owner;
   anyone else is not found.
+- Onboarding:
+  - A new hub is set up from an app: the first code is now a setup code, good once for 24 hours and made again
+    when it runs out while the hub has no devices; the log says "Setup code for Ondaero: … In the Ondaero app
+    choose Set up a new hub." `POST /v1/setup` names the hub's first person and the hub (its name in `/v1/info`,
+    the local network and the welcome from then on) and returns the owner device's token. `/v1/join` with the
+    first code still works for older apps.
+  - People have an optional e-mail (unique on the hub) and change their own name and e-mail: the `profile`
+    message (`profile_result`, then `me` to their devices and `member` puts to their spaces), `PATCH
+    /api/v1/me`, `ondaero-hub user rename` and `user email`. `welcome.me` has `email`.
+  - Inviting a new person: the team op `person_invite_create` (an owner device, or the owner of the workspace)
+    gives a 7-day code and an `ondaero://join` link, mailed when mail is set up; the device that uses it comes in
+    at once as the new person, in the workspace if one was named. `person_invites_list`, `person_invite_revoke`.
+  - Signing in with a code by e-mail: `POST /v1/email-code` (always 202) mails a person a code for 15 minutes; the
+    device then joins at once as them. `/v1/info` and the local network answer carry `email_signin`. Owner
+    devices get `device_signed_in`.
+  - `welcome.team_capabilities` gains `profile` and `person_invites`.
+  - Migration 9: `users.email` and `person_invites`.
 
 ## 0.10.0
 

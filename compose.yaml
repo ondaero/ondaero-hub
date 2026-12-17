@@ -1,5 +1,5 @@
-# Ondaero Hub on your own computer or server: `docker compose up -d`, then `docker compose logs` for the code of
-# your first device. Host networking lets devices find the server on the local network by themselves.
+# Ondaero Hub on your own computer or server: `docker compose up -d`, then `docker compose logs hub` for the setup
+# code; in the Ondaero app choose Set up a new hub. Host networking lets devices find the server on the local network by themselves.
 services:
   hub:
     build: .

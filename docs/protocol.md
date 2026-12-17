@@ -13,10 +13,13 @@ Every device of a person talks to one Ondaero Hub. Each device has its own token
 
   ```json
   {"ondaero": 1, "protocol": 2, "version": "0.6.0", "name": "Ondaero Hub", "port": 47801,
-   "fingerprint": "…", "setup": false}
+   "fingerprint": "…", "setup": false, "email_signin": false}
   ```
 
-  `setup: true` means the hub has no devices yet: the first one joins with the code from the hub's console.
+  `setup: true` means the hub has no devices yet: it is set up from an app with the setup code from the hub's log
+  (see Setting up a new hub). `email_signin: true` means the hub has mail set up, so a person's new device may sign
+  in with a code by e-mail (see Signing in with a code by e-mail). `name` is the name given at setup, if any, else
+  the configured one. Devices ignore fields they do not know.
 
 A fingerprint learnt from the network is only a candidate: joining (below) proves the device and the hub saw the
 same certificate.
@@ -31,8 +34,8 @@ same certificate.
    ondaero://join?v=2&c=ABCDEFGHJKLM&fp=<fingerprint>&a=<host>,<host>&p=47801&n=<hub name>
    ```
 
-   `a` lists the addresses the inviting device reaches the hub at (local first). An empty hub's first code is
-   written to its log and to `<data>/first-code.txt`; it lasts until it is used.
+   `a` lists the addresses the inviting device reaches the hub at (local first). An empty hub's first code (its
+   setup code, see Setting up a new hub) is written to its log and to `<data>/first-code.txt`.
 2. **The proof.** The new device connects with TLS, takes the fingerprint of the certificate it sees, and sends
    `POST /v1/join` `{"proof", "name", "kind", "platform", "app_version"}` where
 
@@ -58,7 +61,76 @@ same certificate.
 4. **The token.** The new device asks `GET /v1/joins/<join>?wait=25` (waits up to 25 s for the answer) →
    `{"status": "pending"}`, `{"status": "denied"}`, or once:
    `{"status": "approved", "token", "device", "server": {"name", "fingerprint", "port"}}`.
-   The first code of an empty hub is approved at once.
+   These are approved at once, with no yes: the setup code of an empty hub (an owner device of the first person),
+   an e-mailed sign-in code (see Signing in with a code by e-mail) and a person invite (see Inviting a new
+   person).
+
+## Setting up a new hub
+
+While a hub has no devices it is in setup (`setup: true`). Its first code is then a **setup code**: good once, for
+24 hours from when it was made; a new one is made when it runs out while the hub still has no devices (and kept
+across restarts while it is good). The hub writes it to `<data>/first-code.txt` and to its log:
+
+```
+Setup code for Ondaero: ABCD-EFGH-JKLM (valid 24 h). In the Ondaero app choose Set up a new hub.
+```
+
+`POST /v1/setup`
+
+```json
+{"proof", "hub_name"?, "owner_name", "owner_email"?, "name", "kind", "platform", "app_version"}
+```
+
+- `proof` is made from the setup code as for joining (`"ondaero-join:" + fingerprint`).
+- `owner_name`: trimmed, 1 to 40 characters. `owner_email`: an e-mail address (kept in lower case), or none.
+  `hub_name`: trimmed, cut to 40 characters; none or empty keeps the configured name.
+- Only while the hub has no devices, else 409. A wrong or expired code is 403, with the same limit as joining
+  (ten wrong codes from one address in ten minutes: 429). A field that does not pass is 400, and the code stays
+  good.
+- In one step: the hub's first person (`Owner`) gets `owner_name` and `owner_email`, the hub keeps `hub_name` (from
+  then on its name in `/v1/info`, the local network and `welcome.server.name`), the device comes in as an owner of
+  that person, and the setup code is gone.
+- Answer, with the token this once:
+
+  ```json
+  {"token", "device_id", "person_id", "role": "owner", "name": "<hub name>", "device", "server": {"name",
+   "fingerprint", "port"}}
+  ```
+
+A hub before this answers 404: an app then joins with the first code over `POST /v1/join`, which still works.
+
+## Signing in with a code by e-mail
+
+Only with `email_signin: true`. `POST /v1/email-code` `{"email"}` always answers **202** `{"status": "accepted"}`,
+so nobody learns which addresses are on the hub. If the address is a person's (in any case), the hub mails them a
+code `ABCD-EFGH` (eight letters), good once for 15 minutes. At most three codes an hour go to one address (more
+asks are 202 with nothing sent); one network address may ask ten times an hour, then 429.
+
+The device then joins with `POST /v1/join` and the proof of that code. It comes in at once as that person: an
+owner device if the person owns the hub (the hub's first person, or anyone with an owner device), else a member.
+Every owner device gets `{"t": "device_signed_in", "device", "person_id", "person_name", "via": "email"}`.
+
+## Inviting a new person
+
+A `team` op over the socket (see Team and assistant): `person_invite_create`
+`{"name", "email"?, "space_id"?, "role"?}`, from an owner device, or from the owner of `space_id`. `role` is the
+workspace role, `editor` (the default) or `viewer`. `result`:
+
+```json
+{"id", "code": "ABCD-EFGH-JKLM", "link": "ondaero://join?v=2&c=…&fp=…&a=<host>&p=47801&n=<hub name>",
+ "expires_ms", "emailed": false}
+```
+
+The code is good once, for 7 days; the hub keeps only the SHA-256 of its proof. `a` in the link is the host the
+inviting device reaches the hub at. With an `email` and mail set up, the hub also mails the code and the link
+("<inviter> invited you to Ondaero") and `emailed` is true. An `email` someone on the hub has already is
+`email_taken`.
+
+The new device joins with `POST /v1/join` and the proof of that code. It comes in at once, a `member` device of a
+new person with that name and e-mail (made now, with a space and a list of their own), put in `space_id` with the
+role if the inviter still owns it. Owners get `device_signed_in` with `"via": "invite"`.
+`person_invites_list` (`[{id, name, email, space_id, space_name, role, invited_by, expires_ms}]`, never the code)
+and `person_invite_revoke` `{"invite_id"}`: a hub owner's device sees and revokes all, anyone else their own.
 
 `kind`: `phone`, `windows`, `gnome`, `other`. `platform`: free text such as `Android 16` or `Windows 11 24H2`.
 
@@ -110,7 +182,7 @@ After each, the task's devices get it again with its `attachments`.
 
 | `t` | Fields | When |
 |---|---|---|
-| `welcome` | `protocol`, `server: {name, version}`, `tls: {port, fingerprint}`, `you`, `server_ms`, `devices`, `timer`, `tasks`, `lists`, `media`, `settings`, `focus_log` | right after connecting (`tasks` and `lists`: those of this device's person). Also `me: {person_id, name}`, `spaces: [{id, name, role}]` (its role there) and `members: [{space_id, person_id, name, role}]`, and `team_capabilities` (see Team and assistant below) |
+| `welcome` | `protocol`, `server: {name, version}`, `tls: {port, fingerprint}`, `you`, `server_ms`, `devices`, `timer`, `tasks`, `lists`, `media`, `settings`, `focus_log` | right after connecting (`tasks` and `lists`: those of this device's person). Also `me: {person_id, name, email}` (`email`: a string or `null`; a hub before it has no `email`), `spaces: [{id, name, role}]` (its role there) and `members: [{space_id, person_id, name, role}]`, and `team_capabilities` (see Team and assistant below) |
 | `device` | `device` | a device came, went, or changed |
 | `device_removed` | `id` | a device was removed |
 | `join_request`, `join_done` | see Joining | to owners |
@@ -128,6 +200,9 @@ After each, the task's devices get it again with its `attachments`.
 | `comment` | `op: "put"`, `comment: {id, task_id, text, by, by_name, created_ms, updated_ms}` / `op: "delete"`, `id`, `task_id` | a comment on a task of the space |
 | `comments` | `task_id`, `items`, `error`? | the answer to `comments`: the task's comments, the oldest first (`error: "not_found"`: no such task for this person) |
 | `team_result` | `request_id`, `op`, `ok`, `result` or `error` | the answer to `team`, to the asking device only |
+| `profile_result` | `request_id`?, `ok`, `me` or `error` | the answer to `profile`, to the asking device only. `error`: `invalid`, `email_taken`, `internal` |
+| `me` | `person_id`, `name`, `email` | this device's person changed their name or e-mail (on any of their devices, or over REST); the spaces they are in get a `member` put with the new name |
+| `device_signed_in` | `device`, `person_id`, `person_name`, `via` (`email` or `invite`) | to owners: a device came in at once with an e-mailed code or a person invite |
 | `team_plan_changed` | `task_id`, `day` (`YYYY-MM-DD` or `null`) | this device's person changed their own My day for a task (on any of their devices) |
 | `team_invites_changed` | — | this device's person was invited to a space, or accepted an invite: ask `invites_list` again |
 | `assistant_chat_result` | `request_id`, `ok`, `messages` or `error` | the answer to `assistant_chat`, to the asking device only |
@@ -152,6 +227,7 @@ After each, the task's devices get it again with its `attachments`.
 | `team` | `op`, `request_id` (up to 128 characters), and the op's fields | a team operation as this device's person (see Team and assistant below); answers with `team_result` |
 | `assistant_chat` | `op`, `request_id` (up to 80 characters), `text`? | the hosted assistant (see Team and assistant below); answers with `assistant_chat_result` |
 | `rename` | `name` | renames this device |
+| `profile` | `name`?, `email`?, `request_id`? | changes this device's person: `name` trimmed, 1 to 40 characters; `email` checked and lower-cased, `""` removes it; one someone else has is `email_taken`. Answers with `profile_result`, then sends `me` to every device of the person |
 
 ### Commands
 
@@ -249,8 +325,8 @@ Over REST and MCP: [api.md](api.md) (`PATCH /api/v1/lists/{id}`, `update_list`, 
 this, so a device keeps these features off:
 
 ```json
-{"team": true, "personal_plan": true, "list_delete": true, "board_columns": true, "invite_email": false,
- "assistant_chat": false}
+{"team": true, "personal_plan": true, "list_delete": true, "board_columns": true, "profile": true,
+ "person_invites": true, "invite_email": false, "assistant_chat": false}
 ```
 
 - `team`: the `team` message below, and `team_result` / `team_invites_changed`.
@@ -258,6 +334,8 @@ this, so a device keeps these features off:
 - `list_delete`: a device may delete lists (`list` `op: "delete"`); show "Delete list" only when it is there.
 - `board_columns`: lists have board columns and tasks a `column_id` (see Board columns below). Send `columns` and
   `column_id` only when it is there.
+- `profile`: the `profile` message and `me`. (`welcome.me.email` being there tells the same.)
+- `person_invites`: the `person_invite_*` team ops (see Inviting a new person).
 - `invite_email`: the hub can send invitations by email (`invite_email`; [workspace-email.md](workspace-email.md)).
 - `assistant_chat`: the hosted assistant is set up for this device's person ([hosted-assistant-chat.md](hosted-assistant-chat.md)).
   For anyone else `assistant_chat` answers `not_configured`.
@@ -275,9 +353,12 @@ this, so a device keeps these features off:
 | `invite_revoke` | `invite_id` | `{}` (the space's owners) |
 | `invite_email` | `space_id`, `email`, `role` | `{status: "queued"}` |
 | `invite_email_claim` | `code` | `{space_id, joined}` |
+| `person_invite_create` | `name`, `email`?, `space_id`?, `role`? | `{id, code, link, expires_ms, emailed}` (see Inviting a new person) |
+| `person_invites_list` | — | the pending person invites (all to a hub owner's device, else the person's own) |
+| `person_invite_revoke` | `invite_id` | `{}` |
 
-Errors (`ok: false`): `not_found`, `forbidden`, `invalid`, `internal`, and for email `mail_unavailable`,
-`mail_failed`, `mail_rate_limit`. A `team` without a `request_id` is ignored.
+Errors (`ok: false`): `not_found`, `forbidden`, `invalid`, `email_taken`, `internal`, and for email
+`mail_unavailable`, `mail_failed`, `mail_rate_limit`. A `team` without a `request_id` is ignored.
 
 `assistant_chat` ops are `capabilities`, `history` and `send` (with `text`); only `t`, `op`, `request_id` and
 `text` are allowed (anything else is `invalid`). The answer may take up to 15 s and comes when it is ready, while

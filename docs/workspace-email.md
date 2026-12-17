@@ -1,5 +1,7 @@
 # Self-hosted workspace invite email
 
+The same SMTP settings also turn on the hub's own mail: sign-in codes by e-mail (`email_signin` in `/v1/info`) and invitations of new people (`person_invite_create`); see [protocol.md](protocol.md). Neither stores a code: an e-mailed sign-in code lives in the hub's memory for 15 minutes, and a person invite is kept only as the hash of its proof.
+
 Email invites are disabled by default. No mail credentials are shared with Windows, Android, or MCP. Configure the Hub service on the host as its administrator and restart it yourself when ready. This feature expects the invitee already to have an enrolled Ondaero device on this Hub; email proves access to a mailbox but does not enroll a device. On that device, enter the one-time code in Team. Do not forward a claim code.
 
 Example service environment (placeholders only):

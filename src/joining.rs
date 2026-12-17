@@ -6,7 +6,9 @@
 //!    certificate it sees. A hub in the middle would show another certificate, so the proof would not match, and it
 //!    cannot make a proof of its own without the code.
 //! 3. The new device shows a check number. The device that invited it shows the same number and asks to allow it.
-//!    The first device of an empty hub needs no yes: its code comes from the hub's own console.
+//!    The first device of an empty hub needs no yes: its code (the setup code, good for 24 hours) comes from the
+//!    hub's own log, and `POST /v1/setup` also names the hub and its first person. Nor does a device with a code
+//!    that names its person: one e-mailed to them (`POST /v1/email-code`), or an invitation of a new person.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
