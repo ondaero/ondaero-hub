@@ -35,7 +35,7 @@ pub async fn serve(config: config::Config) -> Result<(), String> {
     if let Some(parent) = config.db.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(failed("the database's folder"))?;
     }
-    let store = store::Store::open(&config.db).map_err(|error| format!("the database: {error}"))?;
+    let store = store::Store::open_in(&config.db, config.mode).map_err(|error| format!("the database: {error}"))?;
     store.claim_mode(config.mode, config.force_mode)?;
     let identity = identity::identity(&config.data_dir.join("tls")).map_err(failed("the certificate"))?;
     let hub = hub::Hub::new(

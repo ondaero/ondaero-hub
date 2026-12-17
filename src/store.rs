@@ -101,6 +101,12 @@ pub type Result<T> = rusqlite::Result<T>;
 
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
+        Store::open_in(path, crate::config::Mode::SelfHost)
+    }
+
+    /// Opens the file for a hub in `mode`. A cloud hub never gives rows without a person to the first person
+    /// (`adopt`): there is nothing of an older hub to take over, and its first person is nobody's.
+    pub fn open_in(path: &Path, mode: crate::config::Mode) -> Result<Store> {
         let db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.execute_batch(SCHEMA)?;
@@ -121,7 +127,9 @@ impl Store {
         }
         db.execute_batch("PRAGMA foreign_keys = ON")?;
         migrate(&db)?;
-        adopt(&db)?;
+        if mode == crate::config::Mode::SelfHost {
+            adopt(&db)?;
+        }
         Ok(Store { db })
     }
 
@@ -295,7 +303,7 @@ impl Store {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 9] = [
+const MIGRATIONS: [&str; 10] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -454,6 +462,10 @@ const MIGRATIONS: [&str; 9] = [
     // 9: people's e-mail (unique whatever its case) and invitations of new people. Added by `people_email`, each
     // only if it is not there yet.
     "",
+    // 10: cloud accounts: how a person came (`created_via`), an operator's block (`disabled_ms`), their time zone, the
+    // state of their own devices (`person_state`: settings, timer, focus log) and indexes by person. Added by
+    // `cloud_accounts`, each only if it is not there yet; a self-hosted hub never reads them.
+    "",
 ];
 
 /// How many steps `MIGRATIONS` has: a migrated file's `PRAGMA user_version`.
@@ -469,6 +481,7 @@ fn migrate(db: &Connection) -> Result<()> {
                 0 => first_owner(db),
                 7 => board_columns(db),
                 8 => people_email(db),
+                9 => cloud_accounts(db),
                 _ => Ok(()),
             })
             .and_then(|()| db.execute_batch(&format!("PRAGMA user_version = {}", number + 1)));
@@ -546,6 +559,30 @@ fn people_email(db: &Connection) -> Result<()> {
             created_ms INTEGER NOT NULL,
             expires_ms INTEGER NOT NULL
         );
+        ",
+    )
+}
+
+/// Migration 10: what cloud accounts need, each added only if it is missing.
+fn cloud_accounts(db: &Connection) -> Result<()> {
+    let have = columns(db, "users")?;
+    for column in ["created_via TEXT", "disabled_ms INTEGER", "time_zone TEXT"] {
+        let name = column.split(' ').next().unwrap_or_default();
+        if !have.iter().any(|kept| kept == name) {
+            db.execute(&format!("ALTER TABLE users ADD COLUMN {column}"), [])?;
+        }
+    }
+    db.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS person_state (
+            person_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            key TEXT NOT NULL,
+            value TEXT NOT NULL,
+            PRIMARY KEY (person_id, key)
+        );
+        CREATE INDEX IF NOT EXISTS devices_user ON devices (user_id);
+        CREATE INDEX IF NOT EXISTS space_members_user ON space_members (user_id);
+        CREATE INDEX IF NOT EXISTS attachments_by ON attachments (created_by);
         ",
     )
 }
