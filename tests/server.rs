@@ -286,3 +286,30 @@ async fn a_running_focus_ends_by_itself() {
     assert_eq!(next["next"], "short_break");
     assert_eq!(hub.hub.lock().focus_log.len(), 1);
 }
+
+#[tokio::test]
+async fn undo_after_a_delete_brings_the_task_back() {
+    // The Android app's Undo: a `put` newer than the deletion revives the tombstone, as the Python hub did.
+    let hub = TestHub::start(Some(SETUP)).await;
+    let client = hub.plain();
+    let (mut a, _) = client.connect_ws(&client.register("Телефон", "phone").await).await;
+    let (mut b, _) = client.connect_ws(&client.register("ПК", "windows").await).await;
+    a.send(json!({"t": "task", "op": "put", "task": {"id": "t1", "title": "Хлеб", "created_ms": 5, "updated_ms": 10}}))
+        .await;
+    b.next_of("task").await;
+    a.send(json!({"t": "task", "op": "delete", "id": "t1", "updated_ms": 20}))
+        .await;
+    assert_eq!(b.next_of("task").await["op"], "delete");
+    // Older than the deletion: stays deleted.
+    a.send(json!({"t": "task", "op": "put", "task": {"id": "t1", "title": "Хлеб", "updated_ms": 15}}))
+        .await;
+    a.send(json!({"t": "task", "op": "put", "task": {"id": "t1", "title": "Хлеб", "created_ms": 5, "updated_ms": 30}}))
+        .await;
+    let put = b.next_of("task").await;
+    assert_eq!(put["op"], "put");
+    assert_eq!(put["task"]["updated_ms"], 30);
+    assert_eq!(put["task"]["created_ms"], 5);
+    let (_c, welcome) = client.connect_ws(&client.register("Ноутбук", "gnome").await).await;
+    assert_eq!(welcome["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(welcome["tasks"][0]["title"], "Хлеб");
+}
