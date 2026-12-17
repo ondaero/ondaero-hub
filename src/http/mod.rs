@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The hub's HTTP side: `/v1` for devices (`v1`, `ws`, `files`) and the first hub's requests (`legacy`).
+//!
+//! Each part is a `Router` of its own, merged in `router`; a dashboard and its API would be one more.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::DefaultBodyLimit;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use indexmap::IndexMap;
+use serde_json::Value;
+
+use crate::hub::Hub;
+use crate::py::{self, Object};
+
+mod files;
+mod legacy;
+mod v1;
+mod ws;
+
+pub use files::{clean_every_hour, clean_files};
+
+/// A request body read as JSON is at most this big (as aiohttp's default).
+pub const BODY_MAX: usize = 1024 * 1024;
+
+pub type AppState = Arc<Hub>;
+
+pub fn router(hub: Arc<Hub>) -> Router {
+    Router::new()
+        .merge(v1::routes())
+        .merge(ws::routes())
+        .merge(files::routes())
+        .merge(legacy::routes())
+        .fallback(|| async { Failure::status(StatusCode::NOT_FOUND) })
+        .layer(DefaultBodyLimit::max(BODY_MAX))
+        .with_state(hub)
+}
+
+/// Where a request came from (set by `net` for each connection).
+#[derive(Clone, Copy, Debug)]
+pub struct Peer(pub SocketAddr);
+
+/// An error answer: its status and text, as aiohttp worded it (`"403: Forbidden"` when nothing more is said).
+#[derive(Debug)]
+pub struct Failure {
+    pub status: StatusCode,
+    pub text: Option<String>,
+}
+
+impl Failure {
+    pub fn status(status: StatusCode) -> Failure {
+        Failure { status, text: None }
+    }
+
+    pub fn new(status: StatusCode, text: impl Into<String>) -> Failure {
+        Failure {
+            status,
+            text: Some(text.into()),
+        }
+    }
+}
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        let text = self.text.unwrap_or_else(|| {
+            format!(
+                "{}: {}",
+                self.status.as_u16(),
+                self.status.canonical_reason().unwrap_or_default()
+            )
+        });
+        (self.status, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
+    }
+}
+
+impl From<rusqlite::Error> for Failure {
+    fn from(error: rusqlite::Error) -> Failure {
+        tracing::error!("database: {error}");
+        Failure::status(StatusCode::INTERNAL_SERVER_ERROR)
+    }
+}
+
+pub type Answer = Result<Response, Failure>;
+
+/// A JSON answer, as aiohttp's `json_response` wrote it.
+pub fn json(value: &Value) -> Response {
+    let mut response = py::dumps(value, true).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    response
+}
+
+/// The body as a JSON object.
+pub fn body(bytes: &[u8]) -> Result<Object, Failure> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Failure::new(StatusCode::BAD_REQUEST, "JSON expected"))?;
+    match serde_json::from_str(text) {
+        Ok(Value::Object(object)) => Ok(object),
+        Ok(_) => Err(Failure::new(StatusCode::BAD_REQUEST, "JSON object expected")),
+        Err(_) => Err(Failure::new(StatusCode::BAD_REQUEST, "JSON expected")),
+    }
+}
+
+/// The token in `Authorization: Bearer …` (never in an address: addresses get logged).
+pub fn bearer(headers: &HeaderMap) -> String {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(|token| token.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// The query's values, the first of each name kept (as aiohttp's `dict(request.query)`).
+pub fn query(uri: &Uri) -> IndexMap<String, String> {
+    let mut values = IndexMap::new();
+    for (key, value) in form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
+        values.entry(key.into_owned()).or_insert_with(|| value.into_owned());
+    }
+    values
+}
+
+/// The device whose token the request carries.
+pub fn device(hub: &Hub, headers: &HeaderMap) -> Option<crate::store::Device> {
+    let token = bearer(headers);
+    hub.device_of(&hub.lock(), &token)
+}
+
+pub fn authorized(hub: &Hub, headers: &HeaderMap) -> Result<crate::store::Device, Failure> {
+    device(hub, headers).ok_or(Failure::status(StatusCode::UNAUTHORIZED))
+}

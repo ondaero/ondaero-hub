@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-FROM python:3.13-slim
-RUN pip install --no-cache-dir "aiohttp>=3.9,<4" "cryptography>=41" \
-    && useradd --system --home /data --uid 10001 ondaero \
-    && mkdir /data && chown ondaero /data
-WORKDIR /app
-COPY ondaero_hub ./ondaero_hub
-USER ondaero
-ENV ONDAERO_HUB_DB=/data/sync.db PYTHONUNBUFFERED=1
+# Ondaero Hub as one static binary (musl), in an image with nothing else in it.
+FROM rust:1-alpine AS build
+RUN apk add --no-cache musl-dev
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN cargo build --release --locked && mkdir /data
+
+FROM scratch
+COPY --from=build /src/target/release/ondaero-hub /ondaero-hub
+COPY --from=build --chown=10001:10001 /data /data
+USER 10001:10001
+ENV ONDAERO_HUB_DB=/data/sync.db
 VOLUME /data
 # 47801: devices (TLS). 47802/udp: found on the local network.
 EXPOSE 47801 47802/udp
-CMD ["python", "-m", "ondaero_hub"]
+ENTRYPOINT ["/ondaero-hub"]

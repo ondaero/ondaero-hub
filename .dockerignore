@@ -1,5 +1,6 @@
-.venv
 .git
+.venv
+target
 tests
-**/__pycache__
+compat
 data

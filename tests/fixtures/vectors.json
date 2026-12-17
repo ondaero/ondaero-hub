@@ -1,0 +1,1201 @@
+{
+ "proofs": [
+  {
+   "code": "abcd-efgh-jklm",
+   "fingerprint": "abababababababababababababababababababababababababababababababab",
+   "proof": "d9fc8857db169aa15617f5f3d8b49882a982dc9dd30898f538037598a975efb7"
+  },
+  {
+   "code": "abcd-efgh-jklm",
+   "fingerprint": "eb7abb12f0a46f662080bbe2764dc7170e6930f7bb8001372e28bc3838e93dfc",
+   "proof": "9b12a4f732fd932bf8c30764cd5dbc9ec57ac924728b3a77abaea33a84ffa295"
+  },
+  {
+   "code": "abcd-efgh-jklm",
+   "fingerprint": "",
+   "proof": "13cb824dffa730d8ee07aa8ac58833d3abf91f680edaab5768f6466a901c3ff8"
+  },
+  {
+   "code": "ABCD-EFGH-JKLM",
+   "fingerprint": "abababababababababababababababababababababababababababababababab",
+   "proof": "d9fc8857db169aa15617f5f3d8b49882a982dc9dd30898f538037598a975efb7"
+  },
+  {
+   "code": "ABCD-EFGH-JKLM",
+   "fingerprint": "eb7abb12f0a46f662080bbe2764dc7170e6930f7bb8001372e28bc3838e93dfc",
+   "proof": "9b12a4f732fd932bf8c30764cd5dbc9ec57ac924728b3a77abaea33a84ffa295"
+  },
+  {
+   "code": "ABCD-EFGH-JKLM",
+   "fingerprint": "",
+   "proof": "13cb824dffa730d8ee07aa8ac58833d3abf91f680edaab5768f6466a901c3ff8"
+  },
+  {
+   "code": "abcdefghjklm",
+   "fingerprint": "abababababababababababababababababababababababababababababababab",
+   "proof": "d9fc8857db169aa15617f5f3d8b49882a982dc9dd30898f538037598a975efb7"
+  },
+  {
+   "code": "abcdefghjklm",
+   "fingerprint": "eb7abb12f0a46f662080bbe2764dc7170e6930f7bb8001372e28bc3838e93dfc",
+   "proof": "9b12a4f732fd932bf8c30764cd5dbc9ec57ac924728b3a77abaea33a84ffa295"
+  },
+  {
+   "code": "abcdefghjklm",
+   "fingerprint": "",
+   "proof": "13cb824dffa730d8ee07aa8ac58833d3abf91f680edaab5768f6466a901c3ff8"
+  },
+  {
+   "code": " a b-c_d.e!f ghjk lm ",
+   "fingerprint": "abababababababababababababababababababababababababababababababab",
+   "proof": "d9fc8857db169aa15617f5f3d8b49882a982dc9dd30898f538037598a975efb7"
+  },
+  {
+   "code": " a b-c_d.e!f ghjk lm ",
+   "fingerprint": "eb7abb12f0a46f662080bbe2764dc7170e6930f7bb8001372e28bc3838e93dfc",
+   "proof": "9b12a4f732fd932bf8c30764cd5dbc9ec57ac924728b3a77abaea33a84ffa295"
+  },
+  {
+   "code": " a b-c_d.e!f ghjk lm ",
+   "fingerprint": "",
+   "proof": "13cb824dffa730d8ee07aa8ac58833d3abf91f680edaab5768f6466a901c3ff8"
+  },
+  {
+   "code": "ÄBCD-ЖЖЖЖ-1234",
+   "fingerprint": "abababababababababababababababababababababababababababababababab",
+   "proof": "0bcb0abe5899e12ce41e4aeed25560bd44e31d6850c1f91fbf9385937424d99d"
+  },
+  {
+   "code": "ÄBCD-ЖЖЖЖ-1234",
+   "fingerprint": "eb7abb12f0a46f662080bbe2764dc7170e6930f7bb8001372e28bc3838e93dfc",
+   "proof": "60327081becd6f7fa605f381a9da9ccafc03b30d3969551c93dc5b62b9377ead"
+  },
+  {
+   "code": "ÄBCD-ЖЖЖЖ-1234",
+   "fingerprint": "",
+   "proof": "f87e0042cd75bd6655edcb5d6bd6301f9dd25383e5b9294bf6352670e2df217d"
+  }
+ ],
+ "normal": {
+  "abcd-efgh-jklm": "ABCDEFGHJKLM",
+  "ABCD-EFGH-JKLM": "ABCDEFGHJKLM",
+  "abcdefghjklm": "ABCDEFGHJKLM",
+  " a b-c_d.e!f ghjk lm ": "ABCDEFGHJKLM",
+  "ÄBCD-ЖЖЖЖ-1234": "ÄBCDЖЖЖЖ1234"
+ },
+ "shown": {
+  "ABCDEFGHJKLM": "ABCD-EFGH-JKLM",
+  "ABCDE": "ABCD-E",
+  "": ""
+ },
+ "fingerprint": "eb7abb12f0a46f662080bbe2764dc7170e6930f7bb8001372e28bc3838e93dfc",
+ "discovery": {
+  "answers": [
+   "{\"ondaero\": 1, \"protocol\": 2, \"version\": \"0.6.0\", \"name\": \"\\u0425\\u0430\\u0431 \\\"\\u0434\\u043e\\u043c\\u0430\\\"\", \"port\": 47801, \"fingerprint\": \"eb7abb12f0a46f662080bbe2764dc7170e6930f7bb8001372e28bc3838e93dfc\", \"setup\": false}",
+   "{\"ondaero\": 1, \"protocol\": 2, \"version\": \"0.6.0\", \"name\": \"\\u0425\\u0430\\u0431 \\\"\\u0434\\u043e\\u043c\\u0430\\\"\", \"port\": 47801, \"fingerprint\": \"eb7abb12f0a46f662080bbe2764dc7170e6930f7bb8001372e28bc3838e93dfc\", \"setup\": false}"
+  ],
+  "asked": 4
+ },
+ "urlencode": [
+  {
+   "values": {
+    "app": "WhatsApp",
+    "title": "Hi there",
+    "text": "a&b=c/d?e"
+   },
+   "line": "app=WhatsApp&title=Hi+there&text=a%26b%3Dc%2Fd%3Fe"
+  },
+  {
+   "values": {
+    "app": "Телеграм",
+    "title": "~*'()!_.-",
+    "text": "100% + 1"
+   },
+   "line": "app=%D0%A2%D0%B5%D0%BB%D0%B5%D0%B3%D1%80%D0%B0%D0%BC&title=~%2A%27%28%29%21_.-&text=100%25+%2B+1"
+  },
+  {
+   "values": {
+    "id": "pc",
+    "name": "Мой ПК",
+    "level": "64",
+    "charging": "1"
+   },
+   "line": "id=pc&name=%D0%9C%D0%BE%D0%B9+%D0%9F%D0%9A&level=64&charging=1"
+  }
+ ],
+ "call_state": {
+  "RINGING": "ring",
+  "Входящий": "ring",
+  "missed": "missed",
+  "Пропущенный": "missed",
+  "offhook": "end",
+  "": "end"
+ },
+ "pomodoro": [
+  {
+   "steps": [
+    {
+     "action": "config",
+     "args": {
+      "focus_minutes": 1,
+      "sessions_before_long_break": 2
+     },
+     "now": 0,
+     "result": null,
+     "state": {
+      "phase": "idle",
+      "running": false,
+      "ends_at_ms": null,
+      "started_at_ms": null,
+      "remaining_ms": 60000,
+      "duration_ms": 60000,
+      "completed_sessions": 0,
+      "config": {
+       "focus_minutes": 1,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 2,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      }
+     },
+     "dump": {
+      "config": {
+       "focus_minutes": 1,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 2,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      },
+      "phase": "idle",
+      "ends_at_ms": null,
+      "started_at_ms": null,
+      "remaining_ms": 0,
+      "duration_ms": 0,
+      "completed_sessions": 0
+     }
+    },
+    {
+     "action": "start",
+     "args": {},
+     "now": 0,
+     "result": null,
+     "state": {
+      "phase": "focus",
+      "running": true,
+      "ends_at_ms": 60000,
+      "started_at_ms": 0,
+      "remaining_ms": 60000,
+      "duration_ms": 60000,
+      "completed_sessions": 0,
+      "config": {
+       "focus_minutes": 1,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 2,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      }
+     },
+     "dump": {
+      "config": {
+       "focus_minutes": 1,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 2,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      },
+      "phase": "focus",
+      "ends_at_ms": 60000,
+      "started_at_ms": 0,
+      "remaining_ms": 60000,
+      "duration_ms": 60000,
+      "completed_sessions": 0
+     }
+    },
+    {
+     "action": "tick",
+     "args": {},
+     "now": 60000,
+     "result": [
+      "focus",
+      "short_break"
+     ],
+     "state": {
+      "phase": "short_break",
+      "running": true,
+      "ends_at_ms": 360000,
+      "started_at_ms": 60000,
+      "remaining_ms": 300000,
+      "duration_ms": 300000,
+      "completed_sessions": 1,
+      "config": {
+       "focus_minutes": 1,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 2,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      }
+     },
+     "dump": {
+      "config": {
+       "focus_minutes": 1,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 2,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      },
+      "phase": "short_break",
+      "ends_at_ms": 360000,
+      "started_at_ms": 60000,
+      "remaining_ms": 300000,
+      "duration_ms": 300000,
+      "completed_sessions": 1
+     }
+    },
+    {
+     "action": "phase",
+     "args": {
+      "phase": "focus"
+     },
+     "now": 120000,
+     "result": null,
+     "state": {
+      "phase": "focus",
+      "running": true,
+      "ends_at_ms": 180000,
+      "started_at_ms": 120000,
+      "remaining_ms": 60000,
+      "duration_ms": 60000,
+      "completed_sessions": 1,
+      "config": {
+       "focus_minutes": 1,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 2,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      }
+     },
+     "dump": {
+      "config": {
+       "focus_minutes": 1,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 2,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      },
+      "phase": "focus",
+      "ends_at_ms": 180000,
+      "started_at_ms": 120000,
+      "remaining_ms": 60000,
+      "duration_ms": 60000,
+      "completed_sessions": 1
+     }
+    },
+    {
+     "action": "tick",
+     "args": {},
+     "now": 180000,
+     "result": [
+      "focus",
+      "long_break"
+     ],
+     "state": {
+      "phase": "long_break",
+      "running": true,
+      "ends_at_ms": 1080000,
+      "started_at_ms": 180000,
+      "remaining_ms": 900000,
+      "duration_ms": 900000,
+      "completed_sessions": 2,
+      "config": {
+       "focus_minutes": 1,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 2,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      }
+     },
+     "dump": {
+      "config": {
+       "focus_minutes": 1,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 2,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      },
+      "phase": "long_break",
+      "ends_at_ms": 1080000,
+      "started_at_ms": 180000,
+      "remaining_ms": 900000,
+      "duration_ms": 900000,
+      "completed_sessions": 2
+     }
+    },
+    {
+     "action": "tick",
+     "args": {},
+     "now": 1080000,
+     "result": [
+      "long_break",
+      "focus"
+     ],
+     "state": {
+      "phase": "focus",
+      "running": false,
+      "ends_at_ms": null,
+      "started_at_ms": null,
+      "remaining_ms": 60000,
+      "duration_ms": 60000,
+      "completed_sessions": 0,
+      "config": {
+       "focus_minutes": 1,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 2,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      }
+     },
+     "dump": {
+      "config": {
+       "focus_minutes": 1,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 2,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      },
+      "phase": "focus",
+      "ends_at_ms": null,
+      "started_at_ms": null,
+      "remaining_ms": 60000,
+      "duration_ms": 60000,
+      "completed_sessions": 0
+     }
+    }
+   ]
+  },
+  {
+   "steps": [
+    {
+     "action": "start",
+     "args": {},
+     "now": 1000,
+     "result": null,
+     "state": {
+      "phase": "focus",
+      "running": true,
+      "ends_at_ms": 1501000,
+      "started_at_ms": 1000,
+      "remaining_ms": 1500000,
+      "duration_ms": 1500000,
+      "completed_sessions": 0,
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      }
+     },
+     "dump": {
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      },
+      "phase": "focus",
+      "ends_at_ms": 1501000,
+      "started_at_ms": 1000,
+      "remaining_ms": 1500000,
+      "duration_ms": 1500000,
+      "completed_sessions": 0
+     }
+    },
+    {
+     "action": "pause",
+     "args": {},
+     "now": 61000,
+     "result": null,
+     "state": {
+      "phase": "focus",
+      "running": false,
+      "ends_at_ms": null,
+      "started_at_ms": 1000,
+      "remaining_ms": 1440000,
+      "duration_ms": 1500000,
+      "completed_sessions": 0,
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      }
+     },
+     "dump": {
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      },
+      "phase": "focus",
+      "ends_at_ms": null,
+      "started_at_ms": 1000,
+      "remaining_ms": 1440000,
+      "duration_ms": 1500000,
+      "completed_sessions": 0
+     }
+    },
+    {
+     "action": "start",
+     "args": {},
+     "now": 100000,
+     "result": null,
+     "state": {
+      "phase": "focus",
+      "running": true,
+      "ends_at_ms": 1540000,
+      "started_at_ms": 1000,
+      "remaining_ms": 1440000,
+      "duration_ms": 1500000,
+      "completed_sessions": 0,
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      }
+     },
+     "dump": {
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      },
+      "phase": "focus",
+      "ends_at_ms": 1540000,
+      "started_at_ms": 1000,
+      "remaining_ms": 1440000,
+      "duration_ms": 1500000,
+      "completed_sessions": 0
+     }
+    },
+    {
+     "action": "skip",
+     "args": {},
+     "now": 200000,
+     "result": [
+      "focus",
+      "short_break"
+     ],
+     "state": {
+      "phase": "short_break",
+      "running": true,
+      "ends_at_ms": 500000,
+      "started_at_ms": 200000,
+      "remaining_ms": 300000,
+      "duration_ms": 300000,
+      "completed_sessions": 0,
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      }
+     },
+     "dump": {
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      },
+      "phase": "short_break",
+      "ends_at_ms": 500000,
+      "started_at_ms": 200000,
+      "remaining_ms": 300000,
+      "duration_ms": 300000,
+      "completed_sessions": 0
+     }
+    },
+    {
+     "action": "start",
+     "args": {},
+     "now": 210000,
+     "result": null,
+     "state": {
+      "phase": "short_break",
+      "running": true,
+      "ends_at_ms": 500000,
+      "started_at_ms": 200000,
+      "remaining_ms": 290000,
+      "duration_ms": 300000,
+      "completed_sessions": 0,
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      }
+     },
+     "dump": {
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      },
+      "phase": "short_break",
+      "ends_at_ms": 500000,
+      "started_at_ms": 200000,
+      "remaining_ms": 300000,
+      "duration_ms": 300000,
+      "completed_sessions": 0
+     }
+    },
+    {
+     "action": "skip",
+     "args": {},
+     "now": 220000,
+     "result": [
+      "short_break",
+      "focus"
+     ],
+     "state": {
+      "phase": "focus",
+      "running": false,
+      "ends_at_ms": null,
+      "started_at_ms": null,
+      "remaining_ms": 1500000,
+      "duration_ms": 1500000,
+      "completed_sessions": 0,
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      }
+     },
+     "dump": {
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      },
+      "phase": "focus",
+      "ends_at_ms": null,
+      "started_at_ms": null,
+      "remaining_ms": 1500000,
+      "duration_ms": 1500000,
+      "completed_sessions": 0
+     }
+    },
+    {
+     "action": "stop",
+     "args": {},
+     "now": 230000,
+     "result": null,
+     "state": {
+      "phase": "idle",
+      "running": false,
+      "ends_at_ms": null,
+      "started_at_ms": null,
+      "remaining_ms": 1500000,
+      "duration_ms": 1500000,
+      "completed_sessions": 0,
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      }
+     },
+     "dump": {
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": false
+      },
+      "phase": "idle",
+      "ends_at_ms": null,
+      "started_at_ms": null,
+      "remaining_ms": 0,
+      "duration_ms": 0,
+      "completed_sessions": 0
+     }
+    }
+   ]
+  },
+  {
+   "steps": [
+    {
+     "action": "config",
+     "args": {
+      "focus_minutes": 0,
+      "short_break_minutes": 241,
+      "auto_start_focus": true,
+      "x": 1
+     },
+     "now": 0,
+     "result": null,
+     "state": {
+      "phase": "idle",
+      "running": false,
+      "ends_at_ms": null,
+      "started_at_ms": null,
+      "remaining_ms": 1500000,
+      "duration_ms": 1500000,
+      "completed_sessions": 0,
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": true
+      }
+     },
+     "dump": {
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": true
+      },
+      "phase": "idle",
+      "ends_at_ms": null,
+      "started_at_ms": null,
+      "remaining_ms": 0,
+      "duration_ms": 0,
+      "completed_sessions": 0
+     }
+    },
+    {
+     "action": "phase",
+     "args": {
+      "phase": "long_break"
+     },
+     "now": 5,
+     "result": null,
+     "state": {
+      "phase": "long_break",
+      "running": true,
+      "ends_at_ms": 900005,
+      "started_at_ms": 5,
+      "remaining_ms": 900000,
+      "duration_ms": 900000,
+      "completed_sessions": 0,
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": true
+      }
+     },
+     "dump": {
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": true
+      },
+      "phase": "long_break",
+      "ends_at_ms": 900005,
+      "started_at_ms": 5,
+      "remaining_ms": 900000,
+      "duration_ms": 900000,
+      "completed_sessions": 0
+     }
+    },
+    {
+     "action": "tick",
+     "args": {},
+     "now": 900005,
+     "result": [
+      "long_break",
+      "focus"
+     ],
+     "state": {
+      "phase": "focus",
+      "running": true,
+      "ends_at_ms": 2400005,
+      "started_at_ms": 900005,
+      "remaining_ms": 1500000,
+      "duration_ms": 1500000,
+      "completed_sessions": 0,
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": true
+      }
+     },
+     "dump": {
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": true
+      },
+      "phase": "focus",
+      "ends_at_ms": 2400005,
+      "started_at_ms": 900005,
+      "remaining_ms": 1500000,
+      "duration_ms": 1500000,
+      "completed_sessions": 0
+     }
+    },
+    {
+     "action": "phase",
+     "args": {
+      "phase": "idle"
+     },
+     "now": 1000000,
+     "result": null,
+     "state": {
+      "phase": "idle",
+      "running": false,
+      "ends_at_ms": null,
+      "started_at_ms": null,
+      "remaining_ms": 1500000,
+      "duration_ms": 1500000,
+      "completed_sessions": 0,
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": true
+      }
+     },
+     "dump": {
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": true
+      },
+      "phase": "idle",
+      "ends_at_ms": null,
+      "started_at_ms": null,
+      "remaining_ms": 0,
+      "duration_ms": 0,
+      "completed_sessions": 0
+     }
+    },
+    {
+     "action": "phase",
+     "args": {
+      "phase": "nope"
+     },
+     "now": 1000001,
+     "result": null,
+     "state": {
+      "phase": "idle",
+      "running": false,
+      "ends_at_ms": null,
+      "started_at_ms": null,
+      "remaining_ms": 1500000,
+      "duration_ms": 1500000,
+      "completed_sessions": 0,
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": true
+      }
+     },
+     "dump": {
+      "config": {
+       "focus_minutes": 25,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": true,
+       "auto_start_focus": true
+      },
+      "phase": "idle",
+      "ends_at_ms": null,
+      "started_at_ms": null,
+      "remaining_ms": 0,
+      "duration_ms": 0,
+      "completed_sessions": 0
+     }
+    }
+   ]
+  },
+  {
+   "steps": [
+    {
+     "action": "set",
+     "args": {
+      "config": {
+       "focus_minutes": 50,
+       "auto_start_breaks": false
+      },
+      "phase": "focus",
+      "ends_at_ms": 3001000,
+      "started_at_ms": 1000,
+      "remaining_ms": 3000000,
+      "duration_ms": 3000000,
+      "completed_sessions": 3,
+      "running": true
+     },
+     "now": 2000,
+     "result": null,
+     "state": {
+      "phase": "focus",
+      "running": true,
+      "ends_at_ms": 3001000,
+      "started_at_ms": 1000,
+      "remaining_ms": 2999000,
+      "duration_ms": 3000000,
+      "completed_sessions": 3,
+      "config": {
+       "focus_minutes": 50,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": false,
+       "auto_start_focus": false
+      }
+     },
+     "dump": {
+      "config": {
+       "focus_minutes": 50,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": false,
+       "auto_start_focus": false
+      },
+      "phase": "focus",
+      "ends_at_ms": 3001000,
+      "started_at_ms": 1000,
+      "remaining_ms": 3000000,
+      "duration_ms": 3000000,
+      "completed_sessions": 3
+     }
+    },
+    {
+     "action": "tick",
+     "args": {},
+     "now": 3001000,
+     "result": [
+      "focus",
+      "long_break"
+     ],
+     "state": {
+      "phase": "long_break",
+      "running": false,
+      "ends_at_ms": null,
+      "started_at_ms": null,
+      "remaining_ms": 900000,
+      "duration_ms": 900000,
+      "completed_sessions": 4,
+      "config": {
+       "focus_minutes": 50,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": false,
+       "auto_start_focus": false
+      }
+     },
+     "dump": {
+      "config": {
+       "focus_minutes": 50,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": false,
+       "auto_start_focus": false
+      },
+      "phase": "long_break",
+      "ends_at_ms": null,
+      "started_at_ms": null,
+      "remaining_ms": 900000,
+      "duration_ms": 900000,
+      "completed_sessions": 4
+     }
+    },
+    {
+     "action": "start",
+     "args": {},
+     "now": 3002000,
+     "result": null,
+     "state": {
+      "phase": "long_break",
+      "running": true,
+      "ends_at_ms": 3902000,
+      "started_at_ms": 3002000,
+      "remaining_ms": 900000,
+      "duration_ms": 900000,
+      "completed_sessions": 4,
+      "config": {
+       "focus_minutes": 50,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": false,
+       "auto_start_focus": false
+      }
+     },
+     "dump": {
+      "config": {
+       "focus_minutes": 50,
+       "short_break_minutes": 5,
+       "long_break_minutes": 15,
+       "sessions_before_long_break": 4,
+       "auto_start_breaks": false,
+       "auto_start_focus": false
+      },
+      "phase": "long_break",
+      "ends_at_ms": 3902000,
+      "started_at_ms": 3002000,
+      "remaining_ms": 900000,
+      "duration_ms": 900000,
+      "completed_sessions": 4
+     }
+    }
+   ]
+  }
+ ],
+ "store": {
+  "tokens": {
+   "owner": "XbjNXuDL8a9Xq_3PbiZo1DwBmquUWlyACtMdZPNDjJY",
+   "phone": "PL3_DrPAmjC9Z9HvPuBz8vFTBrjlqkujR-t8AJns3L8",
+   "odd": "JpQ3rh7kfDa72lFomfvnnGuSStbdQGrH-Gk5Zj0eKFg"
+  },
+  "devices": [
+   {
+    "id": "5233bcb072be",
+    "name": "Рабочий ПК",
+    "kind": "windows",
+    "battery": null,
+    "charging": false,
+    "online": false,
+    "last_seen_ms": 1797476412068,
+    "role": "owner",
+    "platform": "Windows 11 24H2",
+    "app_version": "0.6.0",
+    "accepts": null
+   },
+   {
+    "id": "9a7e13b410df",
+    "name": "Pixel",
+    "kind": "phone",
+    "battery": 57,
+    "charging": true,
+    "online": false,
+    "last_seen_ms": 0,
+    "role": "member",
+    "platform": "Android 16",
+    "app_version": "0.6.1",
+    "accepts": null
+   },
+   {
+    "id": "cb3b8f46c2a3",
+    "name": "Чайник 🫖",
+    "kind": "other",
+    "battery": null,
+    "charging": false,
+    "online": false,
+    "last_seen_ms": 0,
+    "role": "member",
+    "platform": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "app_version": "yyyyyyyyyyyyyyyyyyyy",
+    "accepts": null
+   }
+  ],
+  "tasks": [
+   {
+    "id": "a1",
+    "title": "Купить хлеб",
+    "done": false,
+    "done_at_ms": null,
+    "created_ms": 5,
+    "updated_ms": 10,
+    "due_ms": null
+   },
+   {
+    "id": "b2",
+    "title": "Call",
+    "done": true,
+    "done_at_ms": 30,
+    "created_ms": 30,
+    "updated_ms": 30,
+    "due_ms": 99
+   },
+   {
+    "id": "d4",
+    "title": "Later",
+    "done": false,
+    "done_at_ms": null,
+    "created_ms": 60,
+    "updated_ms": 60,
+    "due_ms": 4000000000000
+   }
+  ],
+  "due_tasks": [
+   {
+    "id": "d4",
+    "title": "Later",
+    "done": false,
+    "done_at_ms": null,
+    "created_ms": 60,
+    "updated_ms": 60,
+    "due_ms": 4000000000000
+   }
+  ],
+  "kv": {
+   "settings": {
+    "focus_quiet": false,
+    "battery_low": 15,
+    "look": {
+     "accent": "#ff8800",
+     "scale": 1.25
+    }
+   },
+   "focus_log": [
+    {
+     "end_ms": 1700000000000,
+     "minutes": 25
+    }
+   ],
+   "first_code": null,
+   "reminded_ms": 1700000000000,
+   "timer": {
+    "config": {
+     "focus_minutes": 30,
+     "short_break_minutes": 5,
+     "long_break_minutes": 15,
+     "sessions_before_long_break": 4,
+     "auto_start_breaks": true,
+     "auto_start_focus": false
+    },
+    "phase": "focus",
+    "ends_at_ms": 1700001800000,
+    "started_at_ms": 1700000000000,
+    "remaining_ms": 1800000,
+    "duration_ms": 1800000,
+    "completed_sessions": 0
+   },
+   "none": null
+  },
+  "timer_state": {
+   "phase": "focus",
+   "running": true,
+   "ends_at_ms": 1700001800000,
+   "started_at_ms": 1700000000000,
+   "remaining_ms": 1700000,
+   "duration_ms": 1800000,
+   "completed_sessions": 0,
+   "config": {
+    "focus_minutes": 30,
+    "short_break_minutes": 5,
+    "long_break_minutes": 15,
+    "sessions_before_long_break": 4,
+    "auto_start_breaks": true,
+    "auto_start_focus": false
+   }
+  }
+ },
+ "old_store": {
+  "devices": [
+   {
+    "id": "0123456789ab",
+    "name": "Old PC",
+    "kind": "windows",
+    "battery": 80,
+    "charging": true,
+    "online": false,
+    "last_seen_ms": 2,
+    "role": "owner",
+    "platform": "",
+    "app_version": "",
+    "accepts": null
+   }
+  ],
+  "tasks": [
+   {
+    "id": "t",
+    "title": "Old task",
+    "done": false,
+    "done_at_ms": null,
+    "created_ms": 1,
+    "updated_ms": 2,
+    "due_ms": null
+   }
+  ],
+  "by_token_test": {
+   "id": "0123456789ab",
+   "name": "Old PC",
+   "kind": "windows",
+   "battery": 80,
+   "charging": true,
+   "online": false,
+   "last_seen_ms": 2,
+   "role": "owner",
+   "platform": "",
+   "app_version": "",
+   "accepts": null
+  }
+ }
+}

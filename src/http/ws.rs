@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `GET /v1/ws`: a device's connection. The hub pings every 25 s; messages are JSON objects with `t`.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::extract::State;
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use super::{AppState, Failure, bearer};
+use crate::hub::{Hub, KEEPALIVE, Outgoing};
+use crate::joining::Status;
+use crate::py;
+use crate::store::now_ms;
+use crate::{PROTOCOL, VERSION};
+
+/// The biggest message a device may send.
+pub const MESSAGE_MAX: usize = 256 * 1024;
+
+pub fn routes() -> Router<AppState> {
+    Router::new().route("/v1/ws", get(socket))
+}
+
+async fn socket(
+    State(hub): State<AppState>,
+    headers: HeaderMap,
+    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    let device = {
+        let st = hub.lock();
+        hub.device_of(&st, &bearer(&headers))
+    };
+    let Some(device) = device else {
+        return Failure::new(StatusCode::UNAUTHORIZED, "device token expected").into_response();
+    };
+    match upgrade {
+        Ok(upgrade) => upgrade
+            .max_message_size(MESSAGE_MAX)
+            .on_upgrade(move |socket| connected(hub, device.id, socket))
+            .into_response(),
+        Err(rejection) => rejection.into_response(),
+    }
+}
+
+async fn connected(hub: Arc<Hub>, device_id: String, socket: WebSocket) {
+    let (peer, mut outgoing) = mpsc::unbounded_channel();
+    let connection = hub.next_id();
+    let kind = {
+        let mut st = hub.lock();
+        let first = !st.sockets.contains_key(&device_id);
+        let crate::hub::State { store, devices, .. } = &mut *st;
+        let Some(device) = devices.get_mut(&device_id) else {
+            return;
+        };
+        crate::hub::logged(store.seen(device));
+        let you = device.public(true);
+        let (kind, owner) = (device.kind.clone(), device.is_owner());
+        st.sockets
+            .entry(device_id.clone())
+            .or_default()
+            .insert(connection, peer.clone());
+        let welcome = json!({
+            "t": "welcome",
+            "protocol": PROTOCOL,
+            "server": {"name": hub.config.name, "version": VERSION},
+            // A device that came over the plain line moves to TLS, pinning this (it is already trusted here).
+            "tls": if hub.config.fingerprint.is_empty() { Value::Null }
+                   else { json!({"port": hub.config.tls_port, "fingerprint": hub.config.fingerprint}) },
+            "you": you,
+            "server_ms": now_ms(),
+            "devices": hub.device_list(&st),
+            "timer": st.timer.state(now_ms()),
+            "tasks": crate::hub::logged(st.store.tasks()),
+            "media": Value::Object(st.media.iter().map(|(key, value)| (key.clone(), value.clone())).collect()),
+            "settings": Value::Object(st.settings.clone()),
+            "focus_log": Value::Array(st.focus_log.clone()),
+        });
+        let _ = peer.send(Outgoing::Text(py::dumps(&welcome, true)));
+        // Asks to join made while this owner was away.
+        if owner {
+            let now = Instant::now();
+            for pending in st.joins.values() {
+                if pending.status == Status::Pending && pending.until > now {
+                    let _ = peer.send(Outgoing::Text(py::dumps(&pending.request(), true)));
+                }
+            }
+        }
+        if first {
+            hub.device_changed(&st, &device_id);
+        }
+        kind
+    };
+    drop(peer);
+    tracing::info!("a device connected ({kind})");
+
+    let (mut sink, mut stream) = socket.split();
+    // Anything heard from the device since the last ping (a pong or a message) shows it is still there.
+    let heard = Arc::new(AtomicBool::new(true));
+    let heard_by_writer = Arc::clone(&heard);
+    let mut writer = tokio::spawn(async move {
+        let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + KEEPALIVE, KEEPALIVE);
+        let mut deadline: Option<tokio::time::Instant> = None;
+        loop {
+            tokio::select! {
+                message = outgoing.recv() => match message {
+                    Some(Outgoing::Text(text)) => {
+                        if sink.send(Message::Text(text.into())).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some(Outgoing::Close(code, reason)) => {
+                        let _ = sink.send(Message::Close(Some(CloseFrame { code, reason: reason.into() }))).await;
+                        return;
+                    }
+                    None => return,
+                },
+                _ = ping.tick() => {
+                    heard_by_writer.store(false, Ordering::Relaxed);
+                    if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        return;
+                    }
+                    deadline = Some(tokio::time::Instant::now() + KEEPALIVE / 2);
+                }
+                _ = async { tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)).await },
+                    if deadline.is_some() => {
+                    deadline = None;
+                    if !heard_by_writer.load(Ordering::Relaxed) {
+                        // No answer to the ping: the line is gone.
+                        return;
+                    }
+                }
+            }
+        }
+    });
+
+    loop {
+        tokio::select! {
+            message = stream.next() => {
+                let Some(Ok(message)) = message else { break };
+                heard.store(true, Ordering::Relaxed);
+                match message {
+                    Message::Text(text) => {
+                        if let Ok(Value::Object(data)) = serde_json::from_str::<Value>(text.as_str()) {
+                            hub.received(&device_id, data).await;
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            _ = &mut writer => {
+                // The hub closed the line (or could not write to it): a moment for the device's goodbye.
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    while let Some(Ok(message)) = stream.next().await {
+                        if matches!(message, Message::Close(_)) {
+                            break;
+                        }
+                    }
+                })
+                .await;
+                break;
+            }
+        }
+    }
+    writer.abort();
+
+    let mut st = hub.lock();
+    if let Some(peers) = st.sockets.get_mut(&device_id) {
+        peers.shift_remove(&connection);
+        if peers.is_empty() {
+            st.sockets.shift_remove(&device_id);
+        }
+    }
+    if !st.sockets.contains_key(&device_id) {
+        let crate::hub::State { store, devices, .. } = &mut *st;
+        if let Some(device) = devices.get_mut(&device_id) {
+            crate::hub::logged(store.seen(device));
+        }
+        if st.media.shift_remove(&device_id).is_some() {
+            hub.send(
+                &st,
+                &json!({"t": "media", "device": device_id, "data": null}),
+                "all",
+                None,
+                None,
+            );
+        }
+        hub.device_changed(&st, &device_id);
+    }
+    tracing::info!("a device left ({kind})");
+}

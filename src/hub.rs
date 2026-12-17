@@ -1,0 +1,878 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The hub itself: the devices, their connections, and what they share (docs/protocol.md).
+//!
+//! Everything a request or a socket changes goes through one lock, held only for plain work (memory and the
+//! database), never across waiting: messages to a socket are queued to that socket's own writer. What waits (the
+//! timer, reminders, asking the first hub's phone) runs in its own task. The HTTP side (`http`) only reads requests
+//! and calls in here, so a dashboard can call the same methods.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use indexmap::IndexMap;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
+
+use crate::joining::{Invite, Join, Status, Tries};
+use crate::pomodoro::{Phase, Pomodoro, Transition};
+use crate::py::{self, Object};
+use crate::store::{Device, Store, now_ms};
+use crate::{PROTOCOL, VERSION, joining};
+
+pub const KEEPALIVE: Duration = Duration::from_secs(25);
+pub const RING_FRESH: Duration = Duration::from_secs(60);
+pub const COMPUTERS: [&str; 3] = ["windows", "gnome", "other"];
+pub const LEGACY_PHONE: &str = "legacy-phone";
+/// What a device may tell the others (the battery is the hub's own business).
+pub const FORWARDED: [&str; 3] = ["note", "call", "mixer"];
+pub const SETTINGS_MAX: usize = 32 * 1024;
+/// Finished focus sessions kept for the statistics.
+pub const FOCUS_DAYS: i64 = 60;
+/// How long a device waits for a yes in one request (`GET /v1/joins/<id>?wait=`).
+pub const JOIN_WAIT: f64 = 25.0;
+/// A first-hub listener's queue: what does not fit is dropped.
+pub const LEGACY_QUEUE: usize = 200;
+
+/// The settings every device shares, as they start.
+fn default_settings() -> Object {
+    let Value::Object(settings) = json!({"focus_quiet": true, "battery_low": 20, "battery_full": 80}) else {
+        unreachable!()
+    };
+    settings
+}
+
+/// What does not change while the hub runs.
+#[derive(Clone, Debug)]
+pub struct HubConfig {
+    pub name: String,
+    pub tls_port: u16,
+    /// Of the hub's own certificate; empty only in tests without TLS.
+    pub fingerprint: String,
+    /// Where files and the Android app's builds are kept.
+    pub data_dir: Option<PathBuf>,
+    /// The old shared token of protocol 1, while devices still move over.
+    pub setup_token: Option<String>,
+    /// The first hub's phone (MacroDroid), asked to reject a call when no phone app listens.
+    pub phone_url: Option<String>,
+}
+
+/// What a socket's writer is told to do.
+#[derive(Debug)]
+pub enum Outgoing {
+    Text(String),
+    Close(u16, &'static str),
+}
+
+pub type Peer = mpsc::UnboundedSender<Outgoing>;
+
+pub struct LegacyListener {
+    pub id: u64,
+    pub name: String,
+    pub queue: mpsc::Sender<Option<String>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LegacyDevice {
+    pub name: String,
+    pub kind: String,
+    pub battery: Option<i64>,
+    pub charging: bool,
+}
+
+pub struct State {
+    pub store: Store,
+    pub settings: Object,
+    pub focus_log: Vec<Value>,
+    /// Each device's open sockets, by connection.
+    pub sockets: IndexMap<String, IndexMap<u64, Peer>>,
+    pub devices: IndexMap<String, Device>,
+    pub media: IndexMap<String, Value>,
+    pub invites: IndexMap<String, Invite>,
+    pub joins: HashMap<String, Join>,
+    pub tries: Tries,
+    pub timer: Pomodoro,
+    timer_task: Option<AbortHandle>,
+    remind_task: Option<AbortHandle>,
+    // The first hub's listeners, its devices, and what is replayed to a listener as it comes.
+    pub legacy: Vec<LegacyListener>,
+    pub legacy_phones: Vec<LegacyListener>,
+    pub legacy_devices: IndexMap<String, LegacyDevice>,
+    pub legacy_lines: IndexMap<String, String>,
+    pub ringing: Option<(String, Instant)>,
+    pub sent: u64,
+}
+
+pub struct Hub {
+    pub config: HubConfig,
+    state: Mutex<State>,
+    ids: AtomicU64,
+}
+
+/// A database error is logged and the work goes on, as far as it can.
+pub fn logged<T: Default>(result: rusqlite::Result<T>) -> T {
+    result.unwrap_or_else(|error| {
+        tracing::error!("database: {error}");
+        T::default()
+    })
+}
+
+fn object(value: Value) -> Object {
+    match value {
+        Value::Object(object) => object,
+        _ => Object::new(),
+    }
+}
+
+impl Hub {
+    pub fn new(store: Store, config: HubConfig) -> rusqlite::Result<Arc<Hub>> {
+        let mut settings = default_settings();
+        settings.extend(object(store.get("settings")?));
+        let focus_log = match store.get("focus_log")? {
+            Value::Array(entries) => entries,
+            _ => Vec::new(),
+        };
+        let devices = store
+            .devices()?
+            .into_iter()
+            .map(|device| (device.id.clone(), device))
+            .collect();
+        let timer = Pomodoro::load(&object(store.get("timer")?));
+        let state = State {
+            store,
+            settings,
+            focus_log,
+            sockets: IndexMap::new(),
+            devices,
+            media: IndexMap::new(),
+            invites: IndexMap::new(),
+            joins: HashMap::new(),
+            tries: Tries::default(),
+            timer,
+            timer_task: None,
+            remind_task: None,
+            legacy: Vec::new(),
+            legacy_phones: Vec::new(),
+            legacy_devices: IndexMap::new(),
+            legacy_lines: IndexMap::new(),
+            ringing: None,
+            sent: 0,
+        };
+        let hub = Arc::new(Hub {
+            config,
+            state: Mutex::new(state),
+            ids: AtomicU64::new(1),
+        });
+        hub.first_invite(&mut hub.lock());
+        Ok(hub)
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn next_id(&self) -> u64 {
+        self.ids.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The timer's wake-up and the reminders, as the hub starts.
+    pub fn start(self: &Arc<Self>) {
+        let mut st = self.lock();
+        self.schedule_timer(&mut st);
+        self.schedule_reminders(&mut st);
+    }
+
+    // Who
+
+    /// The device a token belongs to.
+    pub fn device_of(&self, st: &State, token: &str) -> Option<Device> {
+        if token.is_empty() {
+            return None;
+        }
+        let device = logged(st.store.device_by_token(token))?;
+        Some(st.devices.get(&device.id).cloned().unwrap_or(device))
+    }
+
+    pub fn is_setup(&self, token: &str) -> bool {
+        match &self.config.setup_token {
+            Some(setup) if !setup.is_empty() && !token.is_empty() => joining::same(token, setup),
+            _ => false,
+        }
+    }
+
+    /// Who this hub is, to anyone asking (`GET /v1/info`, the local network): nothing private.
+    pub fn announcement(&self, st: &State) -> Value {
+        json!({
+            "ondaero": 1,
+            "protocol": PROTOCOL,
+            "version": VERSION,
+            "name": self.config.name,
+            "port": self.config.tls_port,
+            "fingerprint": self.config.fingerprint,
+            "setup": st.devices.is_empty(),
+        })
+    }
+
+    /// The code of an empty hub's first device, kept across restarts until it is used; `None` once one is in.
+    pub fn first_invite(&self, st: &mut State) -> Option<String> {
+        if !st.devices.is_empty() {
+            logged(st.store.put("first_code", &Value::Null));
+            st.invites.retain(|_, invite| invite.by.is_some());
+            return None;
+        }
+        let code = match logged(st.store.get("first_code")) {
+            Value::String(code) if !code.is_empty() => code,
+            _ => {
+                let code = joining::new_code();
+                logged(st.store.put("first_code", &json!(code)));
+                code
+            }
+        };
+        st.invites.insert(
+            code.clone(),
+            Invite {
+                code: code.clone(),
+                by: None,
+                role: "owner".into(),
+                until: None,
+            },
+        );
+        Some(code)
+    }
+
+    pub fn live_invites(&self, st: &mut State) -> Vec<Invite> {
+        let now = Instant::now();
+        st.invites.retain(|_, invite| invite.live(now));
+        st.invites.values().cloned().collect()
+    }
+
+    pub fn owners(&self, st: &State) -> Vec<String> {
+        st.devices
+            .values()
+            .filter(|device| device.is_owner())
+            .map(|device| device.id.clone())
+            .collect()
+    }
+
+    pub fn to_owners(&self, st: &mut State, message: &Value) -> usize {
+        self.owners(st)
+            .iter()
+            .map(|owner| self.send(st, message, owner, None, None))
+            .sum()
+    }
+
+    pub fn device_list(&self, st: &State) -> Vec<Value> {
+        let mut listed: Vec<Value> = st
+            .devices
+            .values()
+            .map(|device| device.public(st.sockets.contains_key(&device.id)))
+            .collect();
+        for (key, legacy) in &st.legacy_devices {
+            listed.push(json!({
+                "id": key,
+                "name": legacy.name,
+                "kind": legacy.kind,
+                "battery": legacy.battery,
+                "charging": legacy.charging,
+                "online": true,
+                "last_seen_ms": 0,
+                "legacy": true,
+            }));
+        }
+        listed
+    }
+
+    // Sending
+
+    /// `message` to the devices `to` names (a device's id, "all", "others", "computers", "phones"): how many
+    /// sockets it went to. A `command` goes only to devices that run it (those that said which commands they run).
+    pub fn send(&self, st: &State, message: &Value, to: &str, sender: Option<&str>, command: Option<&str>) -> usize {
+        let data = py::dumps(message, false);
+        let mut count = 0;
+        for (device_id, peers) in &st.sockets {
+            let Some(device) = st.devices.get(device_id) else {
+                continue;
+            };
+            if !addressed(device, to, sender) {
+                continue;
+            }
+            if let (Some(command), Some(accepts)) = (command, &device.accepts)
+                && !accepts.iter().any(|name| name == command)
+            {
+                continue;
+            }
+            for peer in peers.values() {
+                if peer.send(Outgoing::Text(data.clone())).is_ok() {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    pub fn legacy_send(&self, st: &mut State, line: &str, replay_key: Option<&str>) {
+        if let Some(key) = replay_key {
+            st.legacy_lines.insert(key.to_string(), line.to_string());
+        }
+        for listener in &st.legacy {
+            let _ = listener.queue.try_send(Some(line.to_string()));
+        }
+        st.sent += 1;
+    }
+
+    pub fn device_changed(&self, st: &State, device_id: &str) {
+        if let Some(listed) = self.device_list(st).into_iter().find(|item| item["id"] == device_id) {
+            self.send(st, &json!({"t": "device", "device": listed}), "all", None, None);
+        }
+    }
+
+    // The timer
+
+    pub fn timer_changed(self: &Arc<Self>, st: &mut State, transition: Option<Transition>) {
+        logged(st.store.put("timer", &st.timer.dump()));
+        let mut message = json!({"t": "timer", "state": st.timer.state(now_ms())});
+        if let Some((finished, next)) = transition {
+            message["finished"] = json!(finished.as_str());
+            message["next"] = json!(next.as_str());
+        }
+        self.send(st, &message, "all", None, None);
+        self.schedule_timer(st);
+    }
+
+    fn schedule_timer(self: &Arc<Self>, st: &mut State) {
+        if let Some(task) = st.timer_task.take() {
+            task.abort();
+        }
+        if let Some(at) = st.timer.ends_at_ms {
+            let hub = Arc::clone(self);
+            st.timer_task = Some(tokio::spawn(async move { hub.timer_wake(at).await }).abort_handle());
+        }
+    }
+
+    async fn timer_wake(self: Arc<Self>, at: i64) {
+        sleep_until_ms(at).await;
+        let mut st = self.lock();
+        let lasted = st.timer.duration_ms;
+        if let Some(transition) = st.timer.tick(now_ms()) {
+            st.timer_task = None;
+            if transition.0 == Phase::Focus {
+                self.focus_done(&mut st, lasted);
+            }
+            self.timer_changed(&mut st, Some(transition));
+        }
+    }
+
+    /// A focus session ran to its end: kept for the statistics, and told.
+    pub fn focus_done(&self, st: &mut State, lasted_ms: i64) {
+        let now = now_ms();
+        let entry = json!({"end_ms": now, "minutes": py::round(lasted_ms as f64 / 60_000.0).max(1)});
+        let since = now - FOCUS_DAYS * 24 * 3600 * 1000;
+        st.focus_log.retain(|kept| {
+            kept.get("end_ms")
+                .and_then(Value::as_i64)
+                .is_some_and(|end| end >= since)
+        });
+        st.focus_log.push(entry.clone());
+        logged(st.store.put("focus_log", &Value::Array(st.focus_log.clone())));
+        self.send(st, &json!({"t": "focus_log", "entry": entry}), "all", None, None);
+    }
+
+    // Shared settings: each key's last word wins.
+
+    pub fn settings_changed(&self, st: &mut State, data: &Object) {
+        let mut merged = st.settings.clone();
+        merged.extend(data.clone());
+        let merged = Value::Object(merged);
+        if py::dumps(&merged, true).len() > SETTINGS_MAX {
+            return;
+        }
+        logged(st.store.put("settings", &merged));
+        self.send(st, &json!({"t": "settings", "data": merged}), "all", None, None);
+        st.settings = object(merged);
+    }
+
+    // What the hub itself tells: a low battery, a task's reminder.
+
+    /// A note from Ondaero to every device but the one it is about (over both the sockets and the first hub).
+    /// `title` and `text` are English; `code` and `args` let each device word it in its own language.
+    pub fn alert(&self, st: &State, title: &str, text: &str, about: Option<&Device>, code: &str, args: Value) {
+        let mut data = json!({"app": "Ondaero", "title": title, "text": text});
+        if !code.is_empty() {
+            data["code"] = json!(code);
+            data["args"] = args;
+        }
+        let about_id = about.map(|device| device.id.as_str());
+        self.send(
+            st,
+            &json!({"t": "event", "from": "hub", "kind": "note", "data": data}),
+            "others",
+            about_id,
+            None,
+        );
+        let line = format!(
+            "/note?{}",
+            py::urlencode([("app", "Ondaero"), ("title", title), ("text", text)])
+        );
+        for listener in &st.legacy {
+            if about.is_some_and(|device| device.name == listener.name) {
+                continue;
+            }
+            let _ = listener.queue.try_send(Some(line.clone()));
+        }
+    }
+
+    fn battery_news(&self, st: &State, device: &Device, before: Option<i64>, level: i64, charging: bool) {
+        let low = py::int_or(&st.settings, "battery_low", 0);
+        let full = py::int_or(&st.settings, "battery_full", 0);
+        let args = json!({"device": device.name, "level": level});
+        if low != 0 && !charging && level <= low && before.is_none_or(|before| before > low) {
+            let text = format!("{}: {level}% left", device.name);
+            self.alert(st, "Battery low", &text, Some(device), "battery_low", args);
+        } else if full != 0 && charging && before.is_some_and(|before| before < full) && full <= level {
+            let text = format!("{}: {level}%, you can unplug it", device.name);
+            self.alert(st, "Charged", &text, Some(device), "battery_full", args);
+        }
+    }
+
+    pub fn schedule_reminders(self: &Arc<Self>, st: &mut State) {
+        if let Some(task) = st.remind_task.take() {
+            task.abort();
+        }
+        let hub = Arc::clone(self);
+        st.remind_task = Some(tokio::spawn(async move { hub.remind().await }).abort_handle());
+    }
+
+    async fn remind(self: Arc<Self>) {
+        let mut last = {
+            let st = self.lock();
+            match py::int(Some(&logged(st.store.get("reminded_ms")))) {
+                Some(last) => last,
+                None => {
+                    let now = now_ms();
+                    logged(st.store.put("reminded_ms", &json!(now)));
+                    now
+                }
+            }
+        };
+        loop {
+            let first = {
+                let st = self.lock();
+                logged(st.store.due_tasks(last))
+                    .first()
+                    .and_then(|task| task["due_ms"].as_i64())
+            };
+            let Some(due) = first else { return };
+            sleep_until_ms(due).await;
+            let st = self.lock();
+            let now = now_ms();
+            for task in logged(st.store.due_tasks(last)) {
+                if task["due_ms"].as_i64().unwrap_or(0) > now {
+                    break;
+                }
+                let title = task["title"].as_str().unwrap_or_default();
+                self.alert(&st, "Reminder", title, None, "reminder", json!({"title": title}));
+            }
+            last = now;
+            logged(st.store.put("reminded_ms", &json!(last)));
+        }
+    }
+
+    // What a device says over its socket
+
+    pub async fn received(self: &Arc<Self>, device_id: &str, message: Object) {
+        let Some(Value::String(kind)) = message.get("t") else {
+            return;
+        };
+        // Asking the first hub's phone waits on the network: done outside the lock.
+        let ask_phone = {
+            let mut st = self.lock();
+            let Some(device) = st.devices.get(device_id).cloned() else {
+                return;
+            };
+            match kind.as_str() {
+                "event" => {
+                    let data = match message.get("data") {
+                        Some(Value::Object(data)) => data.clone(),
+                        Some(data) if py::truthy(data) => return,
+                        _ => Object::new(),
+                    };
+                    self.event(&mut st, &device, &py::text_of(&message, "kind", ""), &data);
+                    None
+                }
+                "settings" => {
+                    if let Some(Value::Object(data)) = message.get("data") {
+                        self.settings_changed(&mut st, data);
+                    }
+                    None
+                }
+                "hello" => {
+                    // What the device is and which commands it runs (devices show them; others are not sent to it).
+                    let platform = py::text_of(&message, "platform", "");
+                    let app_version = py::text_of(&message, "app_version", "");
+                    let State { store, devices, .. } = &mut *st;
+                    if let Some(kept) = devices.get_mut(device_id) {
+                        logged(store.describe(kept, &platform, &app_version));
+                        if let Some(Value::Array(accepts)) = message.get("accepts") {
+                            kept.accepts = Some(
+                                accepts
+                                    .iter()
+                                    .take(50)
+                                    .map(|name| py::cut(&py::text(name), 20))
+                                    .collect(),
+                            );
+                        }
+                    }
+                    self.device_changed(&st, device_id);
+                    None
+                }
+                "command" => self.command(&mut st, &device, &message),
+                "media" => {
+                    let data = match message.get("data") {
+                        Some(Value::Object(data)) if py::truthy_of(data, "title") => {
+                            let mut data = data.clone();
+                            let at = py::int_or(&data, "at_ms", now_ms());
+                            data.insert("at_ms".into(), json!(at));
+                            let data = Value::Object(data);
+                            st.media.insert(device.id.clone(), data.clone());
+                            data
+                        }
+                        _ => {
+                            st.media.shift_remove(&device.id);
+                            Value::Null
+                        }
+                    };
+                    let told = json!({"t": "media", "device": device.id, "data": data});
+                    self.send(&st, &told, "others", Some(&device.id), None);
+                    None
+                }
+                "timer" => {
+                    let args = match message.get("args") {
+                        Some(Value::Object(args)) => args.clone(),
+                        _ => Object::new(),
+                    };
+                    let action = py::text_of(&message, "action", "");
+                    let transition = st.timer.apply(&action, &args, now_ms());
+                    self.timer_changed(&mut st, transition);
+                    None
+                }
+                "task" => {
+                    self.task(&mut st, &message);
+                    None
+                }
+                "rename" => {
+                    let name = py::clean(&py::text_of(&message, "name", ""), 40);
+                    if !name.is_empty() {
+                        logged(st.store.rename_device(device_id, &name));
+                        if let Some(kept) = st.devices.get_mut(device_id) {
+                            kept.name = name;
+                        }
+                    }
+                    self.device_changed(&st, device_id);
+                    None
+                }
+                _ => None,
+            }
+        };
+        if let Some((name, sent)) = ask_phone {
+            let reached = self.tell_phone().await;
+            let mut st = self.lock();
+            if name == "reject" {
+                self.call_ended(&mut st);
+            }
+            tracing::info!("{} asks {name} ({} sent)", device_id, sent + usize::from(reached));
+        }
+    }
+
+    /// A command from `device` to others; `Some((name, sent))` when the first hub's phone is still to be asked.
+    fn command(self: &Arc<Self>, st: &mut State, device: &Device, message: &Object) -> Option<(String, usize)> {
+        let name = py::text_of(message, "name", "");
+        let args = match message.get("args") {
+            Some(args) if py::truthy(args) => args.clone(),
+            _ => json!({}),
+        };
+        let to = py::text_of(message, "to", "others");
+        // Each command has its own id: a device runs one id once, however often it is delivered.
+        let command = json!({
+            "t": "command",
+            "id": crate::random::token_hex(8),
+            "ms": now_ms(),
+            "from": device.id,
+            "name": name,
+            "args": args,
+        });
+        let mut sent = self.send(st, &command, &to, Some(&device.id), Some(&name));
+        if (name == "reject" || name == "find") && ["phones", "others", "all"].contains(&to.as_str()) {
+            let (count, ask_phone) = self.legacy_phone_ask(st, &name);
+            sent += count;
+            if ask_phone {
+                return Some((name, sent));
+            }
+        }
+        if name == "reject" {
+            self.call_ended(st);
+        }
+        tracing::info!("{} asks {name} of {to} ({sent})", device.name);
+        None
+    }
+
+    /// A note, a call or the battery: to the other devices, and to the first hub's listeners.
+    fn event(&self, st: &mut State, device: &Device, kind: &str, data: &Object) {
+        let values: IndexMap<String, String> = data
+            .iter()
+            .filter(|(_, value)| !value.is_null())
+            .map(|(key, value)| (key.clone(), py::text(value)))
+            .collect();
+        if kind == "battery" {
+            let Some(level) = values.get("level").and_then(|level| py::parse_int(level)) else {
+                return;
+            };
+            let level = level.clamp(0, 100);
+            let charging = values
+                .get("charging")
+                .is_some_and(|value| ["1", "true", "True"].contains(&value.as_str()));
+            let before = device.battery;
+            let State { store, devices, .. } = &mut *st;
+            let Some(kept) = devices.get_mut(&device.id) else {
+                return;
+            };
+            logged(store.set_battery(kept, level, charging));
+            let kept = kept.clone();
+            self.battery_news(st, &kept, before, level, charging);
+            self.device_changed(st, &kept.id);
+            if kept.kind == "phone" {
+                self.legacy_send(
+                    st,
+                    &format!("/battery?{}", py::urlencode([("level", level.to_string())])),
+                    Some("battery"),
+                );
+            } else {
+                let line = format!(
+                    "/device?{}",
+                    py::urlencode([
+                        ("id", kept.id.clone()),
+                        ("name", kept.name.clone()),
+                        ("level", level.to_string()),
+                        ("charging", i64::from(charging).to_string()),
+                    ])
+                );
+                self.legacy_send(st, &line, Some(&format!("device:{}", kept.id)));
+            }
+            return;
+        }
+        if !FORWARDED.contains(&kind) {
+            return;
+        }
+        let told = json!({"t": "event", "from": device.id, "kind": kind, "data": data});
+        self.send(st, &told, "others", Some(&device.id), None);
+        if kind == "mixer" {
+            return;
+        }
+        let line = format!("/{kind}?{}", py::urlencode(&values));
+        if kind == "call" {
+            let ring = call_state(values.get("state").map_or("", String::as_str)) == "ring";
+            st.ringing = ring.then(|| (line.clone(), Instant::now()));
+        }
+        self.legacy_send(st, &line, None);
+    }
+
+    pub fn call_ended(&self, st: &mut State) {
+        st.ringing = None;
+        self.legacy_send(st, "/call?state=end", None);
+        let ended = json!({"t": "event", "from": "hub", "kind": "call", "data": {"state": "end"}});
+        self.send(st, &ended, "all", None, None);
+    }
+
+    fn task(self: &Arc<Self>, st: &mut State, message: &Object) {
+        if message.get("op").and_then(Value::as_str) == Some("delete") {
+            let task_id = py::text_of(message, "id", "");
+            let updated = py::int_or(message, "updated_ms", now_ms());
+            if logged(st.store.delete_task(&task_id, updated)) {
+                let told = json!({"t": "task", "op": "delete", "id": task_id, "updated_ms": updated});
+                self.send(st, &told, "all", None, None);
+                self.schedule_reminders(st);
+            }
+            return;
+        }
+        let task = match message.get("task") {
+            Some(Value::Object(task)) => task.clone(),
+            Some(task) if py::truthy(task) => return,
+            _ => Object::new(),
+        };
+        if let Some(kept) = logged(st.store.put_task(&task)) {
+            self.send(st, &json!({"t": "task", "op": "put", "task": kept}), "all", None, None);
+            self.schedule_reminders(st);
+        }
+    }
+
+    /// `/reject` or `/find` to Isle Phone's first version (`/phone`): how many heard it, and whether the first
+    /// hub's phone (MacroDroid) is still to be asked to reject the call.
+    pub fn legacy_phone_ask(&self, st: &mut State, name: &str) -> (usize, bool) {
+        let count = st
+            .legacy_phones
+            .iter()
+            .filter(|listener| listener.queue.try_send(Some(format!("/{name}"))).is_ok())
+            .count();
+        (count, count == 0 && name == "reject" && self.config.phone_url.is_some())
+    }
+
+    /// Asks the first hub's phone (MacroDroid) to reject a call: whether it answered 2xx.
+    pub async fn tell_phone(&self) -> bool {
+        let Some(url) = &self.config.phone_url else {
+            return false;
+        };
+        let token = self.config.setup_token.as_deref().unwrap_or("None");
+        tell_phone(url, token).await
+    }
+
+    // Joining
+
+    /// The device asking to join comes in: a device of its own, and its token kept for it to fetch once.
+    pub fn admit(&self, st: &mut State, join_id: &str) -> rusqlite::Result<()> {
+        let Some(pending) = st.joins.get(join_id) else {
+            return Ok(());
+        };
+        let (device, token) = st.store.add_device(
+            &pending.name,
+            &pending.kind,
+            &pending.role,
+            &pending.platform,
+            &pending.app_version,
+        )?;
+        st.devices.insert(device.id.clone(), device.clone());
+        if let Some(pending) = st.joins.get_mut(join_id) {
+            pending.device = Some(device);
+            pending.token = Some(token);
+            pending.status = Status::Approved;
+            pending.changed.send_replace(true);
+        }
+        self.first_invite(st);
+        Ok(())
+    }
+
+    /// Open sockets closed and first-hub listeners ended, so a restart takes a moment.
+    pub fn shutdown(&self) {
+        let st = self.lock();
+        for peers in st.sockets.values() {
+            for peer in peers.values() {
+                let _ = peer.send(Outgoing::Close(1001, "restart"));
+            }
+        }
+        for listener in st.legacy.iter().chain(&st.legacy_phones) {
+            let _ = listener.queue.try_send(None);
+        }
+    }
+
+    /// `GET /health`: who is on, as text.
+    pub fn health(&self) -> String {
+        let st = self.lock();
+        let joined = |mut names: Vec<String>, empty: &str| {
+            names.sort();
+            if names.is_empty() {
+                empty.to_string()
+            } else {
+                names.join(", ")
+            }
+        };
+        let online = joined(
+            st.sockets
+                .keys()
+                .filter_map(|id| st.devices.get(id))
+                .map(|device| device.name.clone())
+                .collect(),
+            "nobody",
+        );
+        let first = joined(
+            st.legacy.iter().map(|listener| listener.name.clone()).collect(),
+            "nobody",
+        );
+        let phones = joined(
+            st.legacy_phones.iter().map(|listener| listener.name.clone()).collect(),
+            "none",
+        );
+        format!(
+            "online: {online}\nlistening: {first}\nphone app: {phones}\nsent: {}\n",
+            st.sent
+        )
+    }
+}
+
+fn addressed(device: &Device, to: &str, sender: Option<&str>) -> bool {
+    let other = Some(device.id.as_str()) != sender;
+    match to {
+        "all" => true,
+        "others" => other,
+        "computers" => COMPUTERS.contains(&device.kind.as_str()) && other,
+        "phones" => device.kind == "phone" && other,
+        _ => device.id == to,
+    }
+}
+
+/// What a phone's call state means, in any of the words phones use for it.
+pub fn call_state(state: &str) -> &'static str {
+    let state = state.to_lowercase();
+    if ["пропущ", "missed", "пропущений"]
+        .iter()
+        .any(|word| state.contains(word))
+    {
+        "missed"
+    } else if ["ring", "incoming", "входящ", "вхідн"]
+        .iter()
+        .any(|word| state.contains(word))
+    {
+        "ring"
+    } else {
+        "end"
+    }
+}
+
+async fn sleep_until_ms(at: i64) {
+    loop {
+        let left = at - now_ms();
+        if left <= 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(left as u64)).await;
+    }
+}
+
+/// `GET <url>?…&token=<token>` over plain HTTP: whether the phone answered 2xx.
+async fn tell_phone(url: &str, token: &str) -> bool {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let Ok(target) = url::Url::parse(url) else {
+        tracing::warn!("phone not reached: its address cannot be read");
+        return false;
+    };
+    let host = target.host_str().unwrap_or_default().to_string();
+    let port = target.port().unwrap_or(80);
+    let query: Vec<String> = [
+        target.query().unwrap_or_default().to_string(),
+        py::urlencode([("token", token)]),
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect();
+    let request = format!(
+        "GET {}?{} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n",
+        target.path(),
+        query.join("&")
+    );
+    let wait = Duration::from_secs(6);
+    let status = async {
+        let mut stream = tokio::time::timeout(wait, tokio::net::TcpStream::connect((host.as_str(), port))).await??;
+        stream.write_all(request.as_bytes()).await?;
+        let mut line = String::new();
+        tokio::time::timeout(wait, BufReader::new(stream).read_line(&mut line)).await??;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(line)
+    }
+    .await;
+    match status {
+        Ok(line) => line.split(' ').nth(1).is_some_and(|code| code.starts_with('2')),
+        Err(error) => {
+            tracing::warn!("phone not reached: {error}");
+            false
+        }
+    }
+}

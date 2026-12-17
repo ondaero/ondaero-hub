@@ -1,6 +1,5 @@
 # Ondaero Hub as a systemd service, without Docker:
-#   sudo apt install python3-aiohttp python3-cryptography   (or pip)
-#   sudo cp -r ondaero_hub /opt/ondaero-hub/ && sudo cp ondaero-hub.service /etc/systemd/system/
+#   sudo install -m 755 ondaero-hub /usr/local/bin/ && sudo cp ondaero-hub.service /etc/systemd/system/
 #   sudo systemctl enable --now ondaero-hub && journalctl -u ondaero-hub   (the first device's code)
 [Unit]
 Description=Ondaero Hub: every device of a person, through one server
@@ -9,17 +8,30 @@ Wants=network-online.target
 
 [Service]
 DynamicUser=yes
-WorkingDirectory=/opt/ondaero-hub
-ExecStart=/usr/bin/python3 -m ondaero_hub
+ExecStart=/usr/local/bin/ondaero-hub
 Environment=ONDAERO_HUB_DB=/var/lib/ondaero-hub/sync.db
 StateDirectory=ondaero-hub
 StateDirectoryMode=0700
+# Only while devices move from protocol 1 (docs/protocol.md): the old setup token, and the first hub's phone.
+#LoadCredential=token:/etc/ondaero-hub/token
+#Environment=ONDAERO_HUB_TOKEN_FILE=%d/token
+#LoadCredential=phone-url:/etc/ondaero-hub/phone-url
+#Environment=ONDAERO_HUB_PHONE_FILE=%d/phone-url
 Restart=always
 RestartSec=3
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target

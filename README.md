@@ -3,7 +3,8 @@
 The server of the [Ondaero](https://github.com/ondaero) ecosystem: your computers and your phone talk to each other
 through it. It carries the shared focus timer, tasks, notifications and calls, files, and remote control.
 
-Run it on any computer that stays on at home: a Raspberry Pi, a NAS, a small server. Your data stays on it.
+Run it on any computer that stays on at home: a Raspberry Pi, a NAS, a small server. Your data stays on it. It is
+one static program with nothing to install beside it.
 
 ## Install with Docker
 
@@ -21,15 +22,39 @@ The data (devices, tasks, the hub's certificate) is kept in `./data`. Back that 
 
 ## Install without Docker
 
-On Debian, Ubuntu or Raspberry Pi OS:
+Build the program (below) or take it from a release, then on Debian, Ubuntu or Raspberry Pi OS:
 
 ```sh
-sudo apt install python3-aiohttp python3-cryptography
-sudo mkdir -p /opt/ondaero-hub && sudo cp -r ondaero_hub /opt/ondaero-hub/
+sudo install -m 755 ondaero-hub /usr/local/bin/
 sudo cp ondaero-hub.service /etc/systemd/system/
 sudo systemctl enable --now ondaero-hub
 journalctl -u ondaero-hub   # the code of your first device
 ```
+
+`ondaero-hub devices` lists the devices in the hub's database.
+
+### Build
+
+With [Rust](https://rustup.rs) for the computer you build on:
+
+```sh
+cargo build --release                      # target/release/ondaero-hub
+```
+
+For a Raspberry Pi (64-bit) from any other computer, with [Zig](https://ziglang.org) and
+[cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild):
+
+```sh
+rustup target add aarch64-unknown-linux-musl
+cargo zigbuild --release --target aarch64-unknown-linux-musl
+# target/aarch64-unknown-linux-musl/release/ondaero-hub, static: it runs on any 64-bit Linux on ARM
+```
+
+### Moving from the Python hub (0.6)
+
+The Rust hub uses the same database and certificate: stop the old service, put the program in place, change
+`ExecStart` to `/usr/local/bin/ondaero-hub`, start it. Devices keep their tokens, and their pins stay valid. The old
+program can go back the same way: nothing in the data changes shape.
 
 ## Network
 
@@ -37,6 +62,7 @@ journalctl -u ondaero-hub   # the code of your first device
 |---|---|
 | 47801/tcp | devices (TLS) |
 | 47802/udp | devices find the hub on the local network |
+| 47800/tcp | only while devices move from protocol 1 (plain, see `docs/protocol.md`) |
 
 Away from home, devices reach the hub through a VPN you already use (WireGuard, Tailscale, NetBird…) or through a
 port you forward. Add that address on a device in **Settings → Devices → Hub addresses**.
@@ -48,10 +74,17 @@ All optional, as environment variables:
 | Variable | Default | |
 |---|---|---|
 | `ONDAERO_HUB_NAME` | `Ondaero Hub` | the name devices show |
-| `ONDAERO_HUB_DB` | `/var/lib/ondaero-hub/sync.db` | the database; the data folder is beside it |
+| `ONDAERO_HUB_DB` | `/var/lib/ondaero-hub/sync.db` | the database |
+| `ONDAERO_HUB_DATA` | the database's folder | the certificate (`tls/`), files, the Android app's builds (`app/`) |
 | `ONDAERO_HUB_TLS_PORT` | `47801` | |
 | `ONDAERO_HUB_DISCOVERY_PORT` | `47802` | `0` turns finding on the network off |
-| `ONDAERO_HUB_TOKEN_FILE` | — | only to move devices from protocol 1 (see `docs/protocol.md`) |
+| `ONDAERO_HUB_BIND` | every address | one address to listen on, such as `127.0.0.1` |
+| `ONDAERO_HUB_TOKEN_FILE` | `/etc/ondaero-hub/token` | only to move devices from protocol 1 (see `docs/protocol.md`) |
+| `ONDAERO_HUB_PHONE_FILE` | `/etc/ondaero-hub/phone-url` | protocol 1: the phone asked to reject a call |
+| `ONDAERO_HUB_PORT` | `47800` | protocol 1: the plain port, open while the token file is there |
+| `RUST_LOG` | `info` | how much the log tells |
+
+`ISLE_HUB_*`, the names from before Ondaero, still work.
 
 ## Security
 
@@ -67,11 +100,26 @@ Report security problems as described in [SECURITY.md](SECURITY.md).
 ## Development
 
 ```sh
-uv run --with aiohttp --with cryptography --with pytest --with pytest-aiohttp pytest -q tests
-uv run --with ruff ruff check .
+cargo test
+cargo clippy --all-targets
+cargo fmt --check
 ```
 
-The protocol: [docs/protocol.md](docs/protocol.md).
+The protocol: [docs/protocol.md](docs/protocol.md). The code:
+
+| | |
+|---|---|
+| `src/hub.rs` | the devices, their sockets and what they share; every change goes through it, under one lock |
+| `src/http/` | the HTTP side, one router each: `v1` (joining, devices), `ws` (the socket), `files`, `legacy` (protocol 1) |
+| `src/net.rs`, `src/identity.rs` | listening, TLS with the hub's own certificate |
+| `src/store.rs` | the SQLite file, the same tables as the Python hub's |
+| `src/joining.rs`, `src/pomodoro.rs`, `src/discovery.rs` | invites and proofs, the timer, the local network |
+| `src/py.rs` | the Python hub's JSON text, `str()`, `int()` and `urlencode`, so devices get the same bytes |
+
+A web dashboard would be one more router in `src/http/`, merged in `http::router`, calling the same `Hub` methods.
+
+`tests/compat.rs` checks the Rust hub against vectors from the Python hub (`tests/fixtures`, made by
+`compat/make_vectors.py`): the join proofs, its certificate and database read without loss, the timer step by step.
 
 ## License
 

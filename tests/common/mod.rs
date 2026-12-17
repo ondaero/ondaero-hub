@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! A hub on 127.0.0.1 for the tests, and a small client that talks to it as the devices do: HTTP/1.1 and
+//! WebSocket, over TLS with the hub's fingerprint pinned, or over the plain port of protocol 1.
+#![allow(dead_code)]
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
+use ondaero_hub::hub::{Hub, HubConfig};
+use ondaero_hub::identity::{fingerprint_of, identity};
+use ondaero_hub::store::Store;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+pub const SETUP: &str = "setup-token-0123456789";
+
+pub struct TestHub {
+    pub hub: Arc<Hub>,
+    pub tls_port: u16,
+    pub plain_port: u16,
+    pub fingerprint: String,
+    pub dir: TempDir,
+}
+
+impl TestHub {
+    /// A hub with an empty database (and the old setup token, if given).
+    pub async fn start(setup: Option<&str>) -> TestHub {
+        TestHub::start_in(tempfile::tempdir().expect("a folder"), setup).await
+    }
+
+    /// A hub on the data already in `dir` (`sync.db`, `tls/`).
+    pub async fn start_in(dir: TempDir, setup: Option<&str>) -> TestHub {
+        let made = identity(&dir.path().join("tls")).expect("a certificate");
+        let store = Store::open(&dir.path().join("sync.db")).expect("a database");
+        let hub = Hub::new(
+            store,
+            HubConfig {
+                name: "Ondaero Hub".into(),
+                tls_port: 47801,
+                fingerprint: made.fingerprint.clone(),
+                data_dir: Some(dir.path().to_path_buf()),
+                setup_token: setup.map(str::to_string),
+                phone_url: None,
+            },
+        )
+        .expect("a hub");
+        hub.start();
+        let router = ondaero_hub::http::router(Arc::clone(&hub));
+        let localhost = Some("127.0.0.1".parse().unwrap());
+        let tls = ondaero_hub::net::listen(localhost, 0).unwrap();
+        let plain = ondaero_hub::net::listen(localhost, 0).unwrap();
+        let (tls_port, plain_port) = (tls.local_addr().unwrap().port(), plain.local_addr().unwrap().port());
+        tokio::spawn(ondaero_hub::net::serve(
+            tls,
+            Some(made.server_config().unwrap()),
+            router.clone(),
+        ));
+        tokio::spawn(ondaero_hub::net::serve(plain, None, router));
+        TestHub {
+            hub,
+            tls_port,
+            plain_port,
+            fingerprint: made.fingerprint,
+            dir,
+        }
+    }
+
+    /// A client over TLS, pinning the hub's fingerprint.
+    pub fn tls(&self) -> Client {
+        Client::tls(self.tls_port, &self.fingerprint)
+    }
+
+    /// A client on the plain port.
+    pub fn plain(&self) -> Client {
+        Client {
+            port: self.plain_port,
+            pin: None,
+        }
+    }
+
+    pub fn first_code(&self) -> Option<String> {
+        self.hub
+            .lock()
+            .store
+            .get("first_code")
+            .unwrap()
+            .as_str()
+            .map(str::to_string)
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+/// Accepts only the certificate whose SHA-256 is pinned, as the devices do.
+#[derive(Debug)]
+struct Pin {
+    fingerprint: String,
+    provider: Arc<CryptoProvider>,
+    seen: Arc<Mutex<Option<String>>>,
+}
+
+impl ServerCertVerifier for Pin {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let seen = fingerprint_of(end_entity);
+        *self.seen.lock().unwrap() = Some(seen.clone());
+        if seen == self.fingerprint {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General("another certificate".into()))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+
+#[derive(Clone)]
+pub struct Client {
+    pub port: u16,
+    pin: Option<(String, Arc<Mutex<Option<String>>>)>,
+}
+
+pub struct Reply {
+    pub status: u16,
+    pub headers: hyper::HeaderMap,
+    pub body: Vec<u8>,
+}
+
+impl Reply {
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or_else(|_| panic!("JSON, got {}", self.text()))
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+#[allow(deprecated)]
+fn provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+impl Client {
+    pub fn tls(port: u16, fingerprint: &str) -> Client {
+        Client {
+            port,
+            pin: Some((fingerprint.to_string(), Arc::new(Mutex::new(None)))),
+        }
+    }
+
+    /// The fingerprint of the certificate the hub showed last.
+    pub fn seen(&self) -> Option<String> {
+        self.pin.as_ref().and_then(|(_, seen)| seen.lock().unwrap().clone())
+    }
+
+    pub async fn connect(&self) -> Result<Box<dyn Io>, String> {
+        let stream = TcpStream::connect(("127.0.0.1", self.port))
+            .await
+            .map_err(|error| error.to_string())?;
+        let Some((fingerprint, seen)) = &self.pin else {
+            return Ok(Box::new(stream));
+        };
+        let verifier = Pin {
+            fingerprint: fingerprint.clone(),
+            provider: provider(),
+            seen: Arc::clone(seen),
+        };
+        let config = rustls::ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let name = ServerName::try_from("ondaero-hub").unwrap();
+        let stream = connector
+            .connect(name, stream)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(Box::new(stream))
+    }
+
+    pub async fn request(&self, method: &str, path: &str, token: Option<&str>, body: Option<Vec<u8>>) -> Reply {
+        let stream = self.connect().await.expect("connected");
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let mut request = hyper::Request::builder().method(method).uri(path).header("Host", "hub");
+        if let Some(token) = token {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+        let request = request.body(Full::new(Bytes::from(body.unwrap_or_default()))).unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let body = response.into_body().collect().await.unwrap().to_bytes().to_vec();
+        Reply { status, headers, body }
+    }
+
+    pub async fn get(&self, path: &str, token: Option<&str>) -> Reply {
+        self.request("GET", path, token, None).await
+    }
+
+    pub async fn post(&self, path: &str, token: Option<&str>, data: Value) -> Reply {
+        self.request("POST", path, token, Some(data.to_string().into_bytes()))
+            .await
+    }
+
+    /// The device's socket, or the HTTP status it was refused with.
+    pub async fn ws(&self, token: Option<&str>) -> Result<Ws, u16> {
+        let stream = self.connect().await.expect("connected");
+        let mut request = "ws://hub/v1/ws".into_client_request().unwrap();
+        if let Some(token) = token {
+            request
+                .headers_mut()
+                .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+        }
+        match tokio_tungstenite::client_async(request, stream).await {
+            Ok((socket, _)) => Ok(Ws { socket }),
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => Err(response.status().as_u16()),
+            Err(error) => panic!("websocket: {error}"),
+        }
+    }
+
+    /// Connected, with its welcome.
+    pub async fn connect_ws(&self, token: &str) -> (Ws, Value) {
+        let mut ws = self.ws(Some(token)).await.expect("a socket");
+        let welcome = ws.next_of("welcome").await;
+        (ws, welcome)
+    }
+
+    /// `/v1/register` with the old setup token: the device's token.
+    pub async fn register(&self, name: &str, kind: &str) -> String {
+        let reply = self
+            .post("/v1/register", Some(SETUP), json!({"name": name, "kind": kind}))
+            .await;
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        reply.json()["token"].as_str().unwrap().to_string()
+    }
+}
+
+pub struct Ws {
+    socket: WebSocketStream<Box<dyn Io>>,
+}
+
+pub enum Received {
+    Json(Value),
+    Closed(Option<u16>),
+}
+
+impl Ws {
+    pub async fn send(&mut self, value: Value) {
+        self.socket.send(Message::Text(value.to_string().into())).await.unwrap();
+    }
+
+    pub async fn receive(&mut self) -> Received {
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(3), self.socket.next())
+                .await
+                .expect("in time");
+            match message {
+                Some(Ok(Message::Text(text))) => {
+                    return Received::Json(serde_json::from_str(text.as_str()).unwrap());
+                }
+                Some(Ok(Message::Close(frame))) => {
+                    return Received::Closed(frame.map(|frame: CloseFrame| u16::from(frame.code)));
+                }
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => return Received::Closed(None),
+            }
+        }
+    }
+
+    /// The next message of kind `t`, skipping others.
+    pub async fn next_of(&mut self, kind: &str) -> Value {
+        loop {
+            match self.receive().await {
+                Received::Json(message) if message["t"] == kind => return message,
+                Received::Json(_) => {}
+                Received::Closed(code) => panic!("closed ({code:?}) waiting for {kind}"),
+            }
+        }
+    }
+
+    pub async fn close(mut self) {
+        let _ = self.socket.close(None).await;
+    }
+}

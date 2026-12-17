@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Ondaero Hub: the one server every device of a person talks to (docs/protocol.md).
+//!
+//! - `hub`: the devices, their connections and what they share; everything changes through it.
+//! - `http`: the HTTP side (`/v1`, the socket, files, the first hub's requests), calling into `hub`.
+//! - `net`: listening, TLS with the hub's own certificate (`identity`); `discovery`: the local network.
+//! - `store`: the SQLite file; `joining`, `pomodoro`: what they say.
+
+pub mod config;
+pub mod discovery;
+pub mod http;
+pub mod hub;
+pub mod identity;
+pub mod joining;
+pub mod net;
+pub mod pomodoro;
+pub mod py;
+pub mod random;
+pub mod store;
+
+use std::sync::Arc;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const PROTOCOL: u32 = 2;
+
+/// Runs the hub until it is told to stop (SIGTERM or Ctrl+C).
+pub async fn serve(config: config::Config) -> Result<(), String> {
+    let failed = |what: &str| {
+        let what = what.to_string();
+        move |error: std::io::Error| format!("{what}: {error}")
+    };
+    if let Some(parent) = config.db.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(failed("the database's folder"))?;
+    }
+    let store = store::Store::open(&config.db).map_err(|error| format!("the database: {error}"))?;
+    let identity = identity::identity(&config.data_dir.join("tls")).map_err(failed("the certificate"))?;
+    let hub = hub::Hub::new(
+        store,
+        hub::HubConfig {
+            name: config.name.clone(),
+            tls_port: config.tls_port,
+            fingerprint: identity.fingerprint.clone(),
+            data_dir: Some(config.data_dir.clone()),
+            setup_token: config.setup_token.clone(),
+            phone_url: config.phone_url.clone(),
+        },
+    )
+    .map_err(|error| format!("the database: {error}"))?;
+    let router = http::router(Arc::clone(&hub));
+
+    let tls = net::listen(config.bind, config.tls_port).map_err(failed("the TLS port"))?;
+    let tls_config = identity.server_config().map_err(failed("TLS"))?;
+    tokio::spawn(net::serve(tls, Some(tls_config), router.clone()));
+    tracing::info!(
+        "listening on port {} (TLS, fingerprint {})",
+        config.tls_port,
+        identity.fingerprint
+    );
+    if let Some(port) = config.plain_port {
+        let plain = net::listen(config.bind, port).map_err(failed("the plain port"))?;
+        tokio::spawn(net::serve(plain, None, router));
+        tracing::info!("listening on port {port} (plain, for devices moving over)");
+    }
+    if let Some(port) = config.discovery_port {
+        let host = config
+            .bind
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        let socket = tokio::net::UdpSocket::bind((host, port))
+            .await
+            .map_err(failed("the discovery port"))?;
+        tokio::spawn(discovery::run(socket, Arc::clone(&hub)));
+    }
+    hub.start();
+    tokio::spawn(http::clean_every_hour(Some(config.data_dir.clone())));
+
+    let code = hub.first_invite(&mut hub.lock());
+    if let Some(code) = code {
+        let shown = joining::shown(&code);
+        let path = config.data_dir.join("first-code.txt");
+        if let Err(error) = identity::write_private(&path, format!("{shown}\n").as_bytes()) {
+            tracing::warn!("{}: {error}", path.display());
+        }
+        tracing::warn!(
+            "No devices yet. In Ondaero on your first computer choose Connect, pick {} and enter the code {shown}",
+            config.name
+        );
+    }
+
+    stopped().await;
+    tracing::info!("stopping");
+    hub.shutdown();
+    // A moment for the goodbyes to go out.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    Ok(())
+}
+
+async fn stopped() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).expect("SIGTERM");
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
