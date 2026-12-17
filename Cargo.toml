@@ -20,6 +20,7 @@ hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 indexmap = "2"
 jiff = { version = "1.1.1", features = ["tzdb-bundle-always"] }
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 ring = "0.17"
 rusqlite = { version = "0.44", features = ["bundled"] }

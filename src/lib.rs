@@ -13,6 +13,7 @@ pub mod http;
 pub mod hub;
 pub mod identity;
 pub mod joining;
+mod mail;
 pub mod net;
 pub mod pomodoro;
 pub mod py;
@@ -65,6 +66,9 @@ pub async fn serve(config: config::Config) -> Result<(), String> {
         config.tls_port,
         identity.fingerprint
     );
+    if let Err(reason) = mail::install(&hub, config.plain_port.is_some()) {
+        tracing::warn!("workspace invite mail disabled: {reason}");
+    }
     if let Some(port) = config.plain_port {
         let plain = net::listen(config.bind, port).map_err(failed("the plain port"))?;
         tokio::spawn(net::serve(plain, None, router));

@@ -112,6 +112,7 @@ pub struct Hub {
     pub config: HubConfig,
     state: Mutex<State>,
     ids: AtomicU64,
+    invite_mail: std::sync::OnceLock<Arc<tasks::InviteMailSink>>,
 }
 
 /// A database error is logged and the work goes on, as far as it can.
@@ -177,6 +178,7 @@ impl Hub {
             config,
             state: Mutex::new(state),
             ids: AtomicU64::new(1),
+            invite_mail: std::sync::OnceLock::new(),
         });
         hub.first_invite(&mut hub.lock());
         Ok(hub)
@@ -184,6 +186,15 @@ impl Hub {
 
     pub fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Installs a trusted non-blocking delivery adapter once. Production defaults to disabled.
+    pub fn set_invite_mail_sink(&self, sink: Arc<tasks::InviteMailSink>) -> bool {
+        self.invite_mail.set(sink).is_ok()
+    }
+
+    pub fn invite_email_available(&self) -> bool {
+        self.invite_mail.get().is_some()
     }
 
     pub fn next_id(&self) -> u64 {
@@ -716,6 +727,25 @@ impl Hub {
                 self.member_put(st, &space, &actor.user_id, true);
                 Ok(json!({"space_id": space, "list": list.wire()}))
             }
+            "invite_email" => {
+                tasks::queue_email_invite(
+                    db,
+                    &actor,
+                    field("space_id")?,
+                    field("email")?,
+                    field("role")?,
+                    self.invite_mail.get().map(|queue| queue.as_ref()),
+                )?;
+                Ok(json!({"status":"queued"}))
+            }
+            "invite_email_claim" => {
+                let (space, joined) = tasks::claim_email_invite(db, &actor, field("code")?)?;
+                if joined {
+                    self.member_put(st, &space, &actor.user_id, true);
+                }
+                Ok(json!({"space_id":space,"joined":joined}))
+            }
+
             "invite_create" => {
                 let person = field("person_id")?;
                 let invite = tasks::create_space_invite(db, &actor, field("space_id")?, person, field("role")?)?;
@@ -743,7 +773,12 @@ impl Hub {
                 let code = match error {
                     tasks::Error::NotFound(_) => "not_found",
                     tasks::Error::Scope | tasks::Error::Forbidden(_) => "forbidden",
-                    tasks::Error::Invalid { .. } => "invalid",
+                    tasks::Error::Invalid { field, .. } => match field.as_str() {
+                        "mail_unavailable" => "mail_unavailable",
+                        "mail_failed" => "mail_failed",
+                        "mail_rate_limit" => "mail_rate_limit",
+                        _ => "invalid",
+                    },
                     _ => "internal",
                 };
                 json!({"t":"team_result","request_id":request_id,"op":op,"ok":false,"error":code})

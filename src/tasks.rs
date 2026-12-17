@@ -568,6 +568,113 @@ pub fn revoke_space_invite(db: &Connection, actor: &Actor, id: &str) -> Result<(
     Ok(())
 }
 
+/// Trusted, non-blocking acceptance into a private delivery queue. Do not log or expose the code.
+/// A positive acknowledgement means queued, never delivered.
+pub type InviteMailSink = dyn Fn(&str, &str) -> bool + Send + Sync;
+
+fn invite_mail_address(email: &str) -> Option<String> {
+    let email = email.trim();
+    let (local, domain) = email.split_once('@')?;
+    if email.len() > 254
+        || local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || !local
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".!#$%&'*+-/=?^_`{|}~".contains(&c))
+        || !domain.contains('.')
+        || !domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+    {
+        return None;
+    }
+    Some(format!("{local}@{}", domain.to_ascii_lowercase()))
+}
+
+/// Never resolves input against people; possession of the emailed code proves access to the mailbox.
+/// The database stores only the high-entropy code hash, no email address.
+pub fn queue_email_invite(
+    db: &Connection,
+    actor: &Actor,
+    space: &str,
+    email: &str,
+    role: &str,
+    queue: Option<&InviteMailSink>,
+) -> Result<()> {
+    let queue = queue.ok_or_else(|| invalid("mail_unavailable", "no email provider configured"))?;
+    owns(db, actor, space)?;
+    let email = invite_mail_address(email).ok_or_else(|| invalid("email", "unsupported email address"))?;
+    if !matches!(role, "editor" | "viewer") {
+        return Err(invalid("role", "editor or viewer"));
+    }
+    let now = now_ms();
+    let tx = db.unchecked_transaction()?;
+    tx.execute("DELETE FROM email_space_invites WHERE expires_ms < ?", [now])?;
+    let sent: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM email_space_invites WHERE invited_by=? AND created_ms>?",
+        params![actor.user_id, now - 24 * 3600 * 1000],
+        |r| r.get(0),
+    )?;
+    if sent >= 20 {
+        return Err(invalid("mail_rate_limit", "too many invitations"));
+    }
+    let code = crate::random::token_urlsafe(32);
+    let hash = hex::encode(sha256(&SHA256, code.as_bytes()).as_ref());
+    tx.execute(
+        "INSERT INTO email_space_invites (code_hash,space_id,invited_by,role,created_ms,expires_ms)
+         VALUES (?,?,?,?,?,?)",
+        params![hash, space, actor.user_id, role, now, now + SPACE_INVITE_MS],
+    )?;
+    if !queue(&email, &code) {
+        return Err(invalid("mail_failed", "email could not be queued"));
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn claim_email_invite(db: &Connection, actor: &Actor, code: &str) -> Result<(String, bool)> {
+    if !actor.write {
+        return Err(Error::Scope);
+    }
+    if code.len() != 43
+        || !code
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    {
+        return Err(Error::NotFound("invite"));
+    }
+    let hash = hex::encode(sha256(&SHA256, code.as_bytes()).as_ref());
+    let tx = db.unchecked_transaction()?;
+    let (space, role): (String, String) = tx
+        .query_row(
+            "SELECT i.space_id,i.role FROM email_space_invites i JOIN space_members m
+         ON m.space_id=i.space_id AND m.user_id=i.invited_by AND m.role='owner'
+         WHERE i.code_hash=? AND i.used_ms IS NULL AND i.expires_ms>?",
+            params![hash, now_ms()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or(Error::NotFound("invite"))?;
+    let new = tx.execute(
+        "INSERT INTO space_members (space_id,user_id,role) VALUES (?,?,?)
+         ON CONFLICT(space_id,user_id) DO NOTHING",
+        params![space, actor.user_id, role],
+    )? > 0;
+    tx.execute(
+        "UPDATE email_space_invites SET used_ms=? WHERE code_hash=?",
+        params![now_ms(), hash],
+    )?;
+    tx.commit()?;
+    Ok((space, new))
+}
+
 /// Takes a person out of a space (an owner does it, or they leave): the tasks that had them assigned, as they
 /// are now.
 pub fn remove_member(db: &Connection, actor: &Actor, space: &str, person: &str) -> Result<Vec<Task>> {

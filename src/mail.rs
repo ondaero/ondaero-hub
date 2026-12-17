@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use crate::hub::Hub;
+use lettre::{
+    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor, message::Mailbox,
+    transport::smtp::authentication::Credentials,
+};
+use std::{sync::Arc, time::Duration};
+use tokio::sync::mpsc;
+
+fn setting(name: &str) -> Option<String> {
+    std::env::var(format!("ONDAERO_HUB_SMTP_{name}"))
+        .ok()
+        .filter(|v| !v.is_empty())
+}
+
+pub fn install(hub: &Hub, plain: bool) -> Result<(), &'static str> {
+    let Some(host) = setting("HOST") else {
+        return Ok(());
+    };
+    if plain {
+        return Err("SMTP invitations require disabling the legacy plain port");
+    }
+    let from: Mailbox = setting("FROM")
+        .ok_or("SMTP_FROM is required")?
+        .parse()
+        .map_err(|_| "invalid SMTP_FROM")?;
+    let mut config = match setting("SECURITY").as_deref().unwrap_or("starttls") {
+        "starttls" => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&host),
+        "implicit" => AsyncSmtpTransport::<Tokio1Executor>::relay(&host),
+        _ => return Err("SMTP_SECURITY must be starttls or implicit"),
+    }
+    .map_err(|_| "invalid SMTP_HOST or TLS configuration")?;
+    if let Some(port) = setting("PORT") {
+        config = config.port(port.parse::<u16>().ok().filter(|p| *p > 0).ok_or("invalid SMTP_PORT")?);
+    }
+    match (setting("USERNAME"), setting("PASSWORD_FILE")) {
+        (Some(username), Some(path)) => {
+            let password = std::fs::read_to_string(path).map_err(|_| "could not read SMTP_PASSWORD_FILE")?;
+            let password = password.trim_end_matches(['\r', '\n']);
+            if password.is_empty() {
+                return Err("SMTP_PASSWORD_FILE is empty");
+            }
+            config = config.credentials(Credentials::new(username, password.into()));
+        }
+        (None, None) => (),
+        _ => return Err("SMTP_USERNAME and SMTP_PASSWORD_FILE must be configured together"),
+    }
+    let timeout = Duration::from_secs(15);
+    let transport = config.timeout(Some(timeout)).build();
+    let (tx, mut rx) = mpsc::channel::<Message>(32);
+    if !hub.set_invite_mail_sink(Arc::new(move |address,code| {
+        let Ok(to)=address.parse() else { return false; };
+        let Ok(message)=Message::builder().to(to).from(from.clone()).subject("Ondaero workspace invitation")
+          .body(format!("Open Team in your paired Ondaero app and enter the one-time workspace invitation code:\n\n{code}\n\nIt expires in 7 days. Do not forward it. If unexpected, ignore this email.")) else { return false; };
+        tx.try_send(message).is_ok()
+    })) { return Err("SMTP invite provider already configured"); }
+    tokio::spawn(async move {
+        while let Some(message) = rx.recv().await {
+            match tokio::time::timeout(timeout, transport.send(message)).await {
+                Ok(Ok(_)) => (),
+                Ok(Err(_)) => tracing::warn!("workspace invite email rejected by SMTP transport"),
+                Err(_) => tracing::warn!("workspace invite email transport timed out"),
+            }
+        }
+    });
+    Ok(())
+}
