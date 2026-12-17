@@ -1014,6 +1014,43 @@ pub fn get_task(db: &Connection, actor: &Actor, id: &str) -> Result<Task> {
     }
 }
 
+/// Returns the caller's own planned tasks. Legacy days belong here only for a workspace
+/// with a single member and a personal default list; shared legacy days stay unmodified.
+pub fn personal_plan(db: &Connection, actor: &Actor) -> Result<Vec<(String, String)>> {
+    let mut q = db.prepare(
+        "WITH own AS (
+            SELECT t.id, CASE WHEN p.task_id IS NOT NULL THEN p.day
+                WHEN EXISTS (SELECT 1 FROM lists l WHERE l.space_id=t.space_id AND l.is_default=1)
+                     AND NOT EXISTS (SELECT 1 FROM space_members o
+                         WHERE o.space_id=t.space_id AND o.user_id<>m.user_id)
+                THEN t.plan_day ELSE NULL END AS day
+            FROM tasks t JOIN space_members m ON m.space_id=t.space_id AND m.user_id=?
+            LEFT JOIN member_task_plan p ON p.task_id=t.id AND p.person_id=m.user_id
+            WHERE t.deleted=0
+         ) SELECT id, day FROM own WHERE day IS NOT NULL ORDER BY day,id",
+    )?;
+    let rows = q.query_map([&actor.user_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Planning is personal, even for a viewer of a shared task. A read-only token cannot write.
+/// Keep a NULL row to explicitly override a legacy personal day without changing legacy clients.
+pub fn set_personal_plan(db: &Connection, actor: &Actor, task_id: &str, day: Option<&str>) -> Result<()> {
+    if !actor.write {
+        return Err(Error::Scope);
+    }
+    get_task(db, actor, task_id)?;
+    let day = day
+        .map(|day| valid_date(day).ok_or_else(|| invalid("day", "expected a date YYYY-MM-DD")))
+        .transpose()?;
+    db.execute(
+        "INSERT INTO member_task_plan (person_id,task_id,day) VALUES (?,?,?)
+         ON CONFLICT(person_id,task_id) DO UPDATE SET day=excluded.day",
+        params![actor.user_id, task_id, day],
+    )?;
+    Ok(())
+}
+
 fn task_to_change(db: &Connection, actor: &Actor, id: &str) -> Result<Task> {
     let task = get_task(db, actor, id)?;
     writable(db, actor, &task.space_id, "task")?;

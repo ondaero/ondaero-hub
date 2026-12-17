@@ -1,0 +1,7 @@
+# Per-member My Day (opt-in)
+
+The authenticated device WebSocket takes a team message: type t=team; op=plan_list or plan_set; request_id required. plan_list returns the caller's complete array of {task_id, day}; replace the cached snapshot on reconnect. plan_set requires task_id and a Gregorian YYYY-MM-DD day or explicit JSON null. A successful write returns {task_id, day}, and sends the same fields in a team_plan_changed event only to connected devices of that person. The shared task version and due date do not change. Writes set the latest value received for that person/task; no server-side offline queue or conflict merge.
+
+Workspaces gate visibility at every read and write, but a viewer may plan their own day without editing the shared task. A read-only token must not write. The existing task plan_day field remains a legacy field and is never an opt-in personal value for a team task. In a one-member personal default workspace only, the new view can fall back to an existing personal plan_day; setting null explicitly suppresses that fallback without modifying the old field.
+
+Clients must opt in after a successful plan_list response; when unsupported, do not treat legacy shared task dates as personal. A client must also evict any cached planning entry when its task or workspace is removed, and discard data on logout or account change. These operations are an additive device transport, not a change to the old REST/MCP my_day contract.

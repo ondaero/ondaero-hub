@@ -688,6 +688,29 @@ impl Hub {
                 .ok_or_else(|| tasks::invalid(key, "a non-empty string is needed"))
         };
         let result: tasks::Result<Value> = (|| match op {
+            "plan_list" => {
+                let plan: Vec<Value> = tasks::personal_plan(db, &actor)?
+                    .into_iter()
+                    .map(|(task_id, day)| json!({"task_id":task_id,"day":day}))
+                    .collect();
+                Ok(json!(plan))
+            }
+            "plan_set" => {
+                let task_id = field("task_id")?;
+                let day = match message.get("day") {
+                    Some(Value::Null) => None,
+                    Some(Value::String(day)) => Some(day.as_str()),
+                    _ => return Err(tasks::invalid("day", "provide a date or null")),
+                };
+                tasks::set_personal_plan(db, &actor, task_id, day)?;
+                self.send_users(
+                    st,
+                    &[actor.user_id.clone()],
+                    &json!({"t":"team_plan_changed","task_id":task_id,"day":day}),
+                );
+                Ok(json!({"task_id":task_id,"day":day}))
+            }
+
             "space_create" => {
                 let (space, list) = tasks::create_space(db, &actor, field("name")?)?;
                 self.member_put(st, &space, &actor.user_id, true);

@@ -519,3 +519,84 @@ async fn team_invites_use_the_authenticated_device_user() {
     phone.send(json!({"t":"team","op":"invite_accept","request_id":"a","invite_id":id})).await;
     assert_eq!(phone.next_of("team_result").await["result"]["joined"],true);
 }
+
+#[tokio::test]
+async fn personal_plan_stays_private_on_shared_tasks_and_survives_reconnect() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let bob = person(&hub, "Bob");
+    let outsider = person(&hub, "Outsider");
+    let (mut alice_device, _, alice_token) = device_of(&hub, "Alice", None).await;
+    let (mut bob_device, _, _) = device_of(&hub, "Bob", Some(&bob)).await;
+    let (mut third_device, _, _) = device_of(&hub, "Outsider", Some(&outsider)).await;
+    let (shared, personal) = {
+        let st = hub.hub.lock();
+        let db = st.store.connection();
+        let actor = tasks::Actor {
+            user_id: st.store.first_user().unwrap(),
+            write: true,
+            principal: "alice".into(),
+        };
+        let (team, list) = tasks::create_space(db, &actor, "Team").unwrap();
+        tasks::set_member(db, &actor, &team, &bob, "viewer").unwrap();
+        let mut shared = tasks::NewTask::default();
+        shared.list_id = Some(list.id);
+        shared.title = "Shared task".into();
+        shared.my_day = Some("2026-12-30".into());
+        shared.due_date = Some("2027-01-01".into());
+        let shared = tasks::create_task(db, &actor, &tasks::Clock::utc(), &shared, None)
+            .unwrap()
+            .task;
+        let mut personal = tasks::NewTask::default();
+        personal.title = "Personal task".into();
+        personal.my_day = Some("2026-12-30".into());
+        let personal = tasks::create_task(db, &actor, &tasks::Clock::utc(), &personal, None)
+            .unwrap()
+            .task;
+        (shared, personal)
+    };
+    let plan = |rid| json!({"t":"team","op":"plan_list","request_id":rid});
+    let set =
+        |rid, task: &str, day: Value| json!({"t":"team","op":"plan_set","request_id":rid,"task_id":task,"day":day});
+    alice_device.send(plan("1")).await;
+    let initial = alice_device.next_of("team_result").await;
+    assert_eq!(initial["result"], json!([{"task_id":personal.id,"day":"2026-12-30"}]));
+    third_device.send(set("2", &shared.id, json!("2026-12-25"))).await;
+    assert_eq!(third_device.next_of("team_result").await["error"], "not_found");
+    bob_device.send(set("3", &shared.id, json!("2026-12-27"))).await;
+    assert_eq!(bob_device.next_of("team_result").await["ok"], true);
+    alice_device.send(set("4", &shared.id, json!("2026-12-26"))).await;
+    assert_eq!(alice_device.next_of("team_result").await["ok"], true);
+    alice_device.send(set("5", &personal.id, Value::Null)).await;
+    assert_eq!(alice_device.next_of("team_result").await["ok"], true);
+    bob_device.send(plan("6")).await;
+    assert_eq!(
+        bob_device.next_of("team_result").await["result"],
+        json!([{"task_id":shared.id,"day":"2026-12-27"}])
+    );
+    alice_device.close().await;
+    let (mut reconnected, _) = hub.plain().connect_ws(&alice_token).await;
+    reconnected.send(plan("7")).await;
+    assert_eq!(
+        reconnected.next_of("team_result").await["result"],
+        json!([{"task_id":shared.id,"day":"2026-12-26"}])
+    );
+    let st = hub.hub.lock();
+    let db = st.store.connection();
+    let bob_actor = tasks::Actor {
+        user_id: bob,
+        write: true,
+        principal: "bob".into(),
+    };
+    let kept = tasks::get_task(db, &bob_actor, &shared.id).unwrap();
+    assert_eq!(kept.due_date, shared.due_date);
+    assert_eq!(kept.plan_day, shared.plan_day);
+    assert_eq!(kept.version, shared.version);
+    let owner_actor = tasks::Actor {
+        user_id: st.store.first_user().unwrap(),
+        write: true,
+        principal: "alice".into(),
+    };
+    tasks::remove_member(db, &owner_actor, &shared.space_id, &bob_actor.user_id).unwrap();
+    assert!(tasks::personal_plan(db, &bob_actor).unwrap().is_empty());
+    assert!(tasks::set_personal_plan(db, &bob_actor, &shared.id, None).is_err());
+}
