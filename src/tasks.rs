@@ -632,10 +632,13 @@ pub fn queue_email_invite(
          VALUES (?,?,?,?,?,?)",
         params![hash, space, actor.user_id, role, now, now + SPACE_INVITE_MS],
     )?;
+    // Publish only once the claim is durable. A full/closed provider queue has not
+    // taken ownership of the code, so invalidate that unused hash immediately.
+    tx.commit()?;
     if !queue(&email, &code) {
+        db.execute("DELETE FROM email_space_invites WHERE code_hash=?", [&hash])?;
         return Err(invalid("mail_failed", "email could not be queued"));
     }
-    tx.commit()?;
     Ok(())
 }
 
