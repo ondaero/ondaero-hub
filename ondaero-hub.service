@@ -1,0 +1,25 @@
+# Ondaero Hub as a systemd service, without Docker:
+#   sudo apt install python3-aiohttp python3-cryptography   (or pip)
+#   sudo cp -r ondaero_hub /opt/ondaero-hub/ && sudo cp ondaero-hub.service /etc/systemd/system/
+#   sudo systemctl enable --now ondaero-hub && journalctl -u ondaero-hub   (the first device's code)
+[Unit]
+Description=Ondaero Hub: every device of a person, through one server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+WorkingDirectory=/opt/ondaero-hub
+ExecStart=/usr/bin/python3 -m ondaero_hub
+Environment=ONDAERO_HUB_DB=/var/lib/ondaero-hub/sync.db
+StateDirectory=ondaero-hub
+StateDirectoryMode=0700
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

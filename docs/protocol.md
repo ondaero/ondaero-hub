@@ -1,0 +1,164 @@
+# Ondaero sync protocol, version 2
+
+Every device of a person talks to one Ondaero Hub. Each device has its own token; the hub keeps only its SHA-256.
+
+## Finding and trusting the hub
+
+- **TLS on port 47801.** The hub makes its own certificate on first start (ECDSA P-256, kept in `<data>/tls`).
+  Devices do not check it against a certificate authority: they **pin its SHA-256 fingerprint** (of the DER
+  certificate, lowercase hex) and refuse any other certificate from then on.
+- **Local network.** A device broadcasts the 8 bytes `ONDAERO?` to UDP port 47802; each hub answers with its
+  announcement (below), and the address it answered from is its address.
+- **`GET /v1/info`** (no token) gives the same announcement, for an address typed by hand:
+
+  ```json
+  {"ondaero": 1, "protocol": 2, "version": "0.6.0", "name": "Ondaero Hub", "port": 47801,
+   "fingerprint": "…", "setup": false}
+  ```
+
+  `setup: true` means the hub has no devices yet: the first one joins with the code from the hub's console.
+
+A fingerprint learnt from the network is only a candidate: joining (below) proves the device and the hub saw the
+same certificate.
+
+## Joining
+
+1. **An invite.** An owner device asks `POST /v1/invites` `{"role": "owner"|"member"}` →
+   `{"code": "ABCD-EFGH-JKLM", "expires_in": 600, "fingerprint", "port", "name"}`. The code is good for one device
+   for ten minutes. The device shows it as text and as a QR code:
+
+   ```
+   ondaero://join?v=2&c=ABCDEFGHJKLM&fp=<fingerprint>&a=<host>,<host>&p=47801&n=<hub name>
+   ```
+
+   `a` lists the addresses the inviting device reaches the hub at (local first). An empty hub's first code is
+   written to its log and to `<data>/first-code.txt`; it lasts until it is used.
+2. **The proof.** The new device connects with TLS, takes the fingerprint of the certificate it sees, and sends
+   `POST /v1/join` `{"proof", "name", "kind", "platform", "app_version"}` where
+
+   ```
+   proof = hex(HMAC-SHA256(key = code without dashes, upper case, message = "ondaero-join:" + fingerprint))
+   ```
+
+   The code itself never travels. A hub in the middle shows another certificate, so the proof does not match
+   there; it cannot make a valid proof without the code. Wrong proofs: 403; ten from one address in ten minutes:
+   429. Answer: `{"join", "check": "123456", "status", "expires_in": 300}`.
+3. **The yes.** The new device shows the six-digit `check`. The inviting device (and every other owner online)
+   gets `{"t": "join_request", "join_id", "name", "kind", "platform", "check", "expires_in"}` and shows the same
+   number with Allow and Deny; it answers `POST /v1/joins/<join_id>` `{"allow": true|false}`. Every owner then
+   gets `{"t": "join_done", "join_id", "allowed"}`.
+4. **The token.** The new device asks `GET /v1/joins/<join>?wait=25` (waits up to 25 s for the answer) →
+   `{"status": "pending"}`, `{"status": "denied"}`, or once:
+   `{"status": "approved", "token", "device", "server": {"name", "fingerprint", "port"}}`.
+   The first code of an empty hub is approved at once.
+
+`kind`: `phone`, `windows`, `gnome`, `other`. `platform`: free text such as `Android 16` or `Windows 11 24H2`.
+
+## Devices and roles
+
+An **owner** invites, lets devices in, renames and removes any device. A **member** uses what is shared and may
+rename or remove only itself. The last owner cannot be removed while other devices are in.
+
+| Request | Who | Answer |
+|---|---|---|
+| `GET /v1/devices` | device | `{"devices": [...]}` |
+| `PATCH /v1/devices/<id>` `{"name"}` | owner, or the device itself | `{"device"}` |
+| `DELETE /v1/devices/<id>` | owner, or the device itself | `{"removed"}`; its sockets close with code 4001 at once |
+
+A removed device's token stops working at once; it comes back only with a new invite.
+
+Device: `{"id", "name", "kind", "role", "platform", "app_version", "accepts", "battery", "charging", "online",
+"last_seen_ms"}`.
+
+Tokens go only in `Authorization: Bearer …`, never in an address.
+
+## Files
+
+| Request | Answer |
+|---|---|
+| `POST /v1/files?name=<name>` (body: the file, up to 512 MB; 4 GB for all files at once) | `{"id", "name", "size"}` |
+| `GET /v1/files/<id>` | the file; kept 24 hours |
+
+## The Android app's own updates (outside Google Play)
+
+`GET /v1/app` → `{"version_code", "version_name"}`; `GET /v1/app/apk` → the APK (`<data>/app/ondaero.apk`).
+
+## The connection
+
+`GET /v1/ws` — WebSocket with the token in the header. The hub pings every 25 s. Messages are JSON objects with
+`t`.
+
+### From the hub
+
+| `t` | Fields | When |
+|---|---|---|
+| `welcome` | `protocol`, `server: {name, version}`, `tls: {port, fingerprint}`, `you`, `server_ms`, `devices`, `timer`, `tasks`, `media`, `settings`, `focus_log` | right after connecting |
+| `device` | `device` | a device came, went, or changed |
+| `device_removed` | `id` | a device was removed |
+| `join_request`, `join_done` | see Joining | to owners |
+| `event` | `from`, `kind` (`note`/`call`/`mixer`), `data` | another device's event. `from: "hub"`: the hub's own note, with `code` and `args` so each device words it in its own language (`battery_low`, `battery_full`, `reminder`); `title`/`text` are English |
+| `settings` | `data` | shared settings changed |
+| `focus_log` | `entry: {end_ms, minutes}` | a focus session ran to its end (kept 60 days) |
+| `command` | `id`, `ms`, `from`, `name`, `args` | a request to this device. Run one `id` once |
+| `media` | `device`, `data` or `null` | something plays, changed, or stopped |
+| `timer` | `state`, sometimes `finished`/`next` | the timer changed |
+| `task` | `op: "put"`, `task` / `op: "delete"`, `id`, `updated_ms` | a task changed |
+
+### From a device
+
+| `t` | Fields | What the hub does |
+|---|---|---|
+| `hello` | `platform`, `app_version`, `accepts: [command names]` | keeps them; commands outside `accepts` are not sent to this device |
+| `event` | `kind: "note"`, `data: {app,title,text,key,reply}` | to the others |
+| `event` | `kind: "call"`, `data: {state,app,name,number}` | to the others; `state`: `ringing`, `missed`, `end` |
+| `event` | `kind: "battery"`, `data: {level,charging}` | keeps it; tells the others when a threshold is crossed |
+| `event` | `kind: "mixer"`, `data: {apps: [...]}` | to the others |
+| `settings` | `data: {key: value}` | merges, sends `settings` to all |
+| `command` | `to`, `name`, `args` | to `to`: a device id, `others`, `computers`, `phones`, `all` |
+| `media` | `data` or `null` | to the others |
+| `timer` | `action`: `start`, `pause`, `stop`, `skip`, `phase`, `config`, `set` | applies, sends `timer` to all |
+| `task` | `op: "put"`, `task: {id,title,done,done_at_ms,created_ms,updated_ms,due_ms}` / `op: "delete"`, `id`, `updated_ms` | keeps the newer; a time more than a minute ahead of the hub's clock is taken as now |
+| `rename` | `name` | renames this device |
+
+### Commands
+
+Each device decides what it runs: dangerous ones (`power`, `open`, `file`, `key`, `clip`) need the person's
+yes on that device unless they allowed that sender for it.
+
+| `name` | `args` | Runs on |
+|---|---|---|
+| `reject`, `answer`, `silence` | — | phone: a call |
+| `find` | — | phone: rings loudly |
+| `reply` | `key`, `text` | phone: answers a notification |
+| `media` | `action`: `play_pause`, `next`, `previous` | where it plays |
+| `volume` | `level` 0–100 or `step` ±N, `mute` | computer |
+| `mixer` | `action`: `list`, `set`, `mute` | computer; answers with a `mixer` event |
+| `dnd` | `on` | computer |
+| `lock` | — | computer |
+| `open` | `url` (http/https) | any |
+| `clip` | `text` | any |
+| `file` | `id`, `name`, `size` | any: downloads `/v1/files/<id>` |
+| `key` | `key`: `next`, `previous` | computer: slides |
+| `power` | `action`: `sleep`, `shutdown` | computer |
+
+### Shared settings
+
+| Key | Default | Meaning |
+|---|---|---|
+| `focus_quiet` | `true` | during focus: Do Not Disturb on phones, no pop-ups on computers |
+| `battery_low` | `20` | tell the others at this level (0: never) |
+| `battery_full` | `80` | tell the others when charged to this (0: never) |
+| `look` | — | the Android app's look, the same on every phone |
+
+### Timer and tasks
+
+`state`: `{"phase":"idle|focus|short_break|long_break","running","ends_at_ms","started_at_ms","remaining_ms",
+"duration_ms","completed_sessions","config":{...}}` — times in ms UTC; a device corrects for its clock with
+`server_ms`. Task ids are UUIDs; the larger `updated_ms` wins; deletions are kept 30 days.
+
+## Moving from protocol 1
+
+A hub that still has the old setup token (`ONDAERO_HUB_TOKEN_FILE`) also listens on the plain port 47800 and keeps
+`POST /v1/register` and the first hub's GET lines. A device that connects there gets `welcome.tls` and moves to
+TLS, pinning that fingerprint (the line it learnt it on was already authenticated by its own token). When every
+device moved, remove the token file: the plain port and the old requests close.
