@@ -822,7 +822,7 @@ impl Hub {
                 tasks::set_personal_plan(db, &actor, task_id, day)?;
                 self.send_users(
                     st,
-                    &[actor.user_id.clone()],
+                    std::slice::from_ref(&actor.user_id),
                     &json!({"t":"team_plan_changed","task_id":task_id,"day":day}),
                 );
                 Ok(json!({"task_id":task_id,"day":day}))
@@ -864,7 +864,11 @@ impl Hub {
                 if joined {
                     self.member_put(st, &space, &actor.user_id, true);
                 }
-                self.send_users(st, &[actor.user_id.clone()], &json!({"t":"team_invites_changed"}));
+                self.send_users(
+                    st,
+                    std::slice::from_ref(&actor.user_id),
+                    &json!({"t":"team_invites_changed"}),
+                );
                 Ok(json!({"space_id": space, "joined": joined}))
             }
             "invite_revoke" => {

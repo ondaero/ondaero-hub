@@ -573,17 +573,21 @@ async fn personal_plan_stays_private_on_shared_tasks_and_survives_reconnect() {
         };
         let (team, list) = tasks::create_space(db, &actor, "Team").unwrap();
         tasks::set_member(db, &actor, &team, &bob, "viewer").unwrap();
-        let mut shared = tasks::NewTask::default();
-        shared.list_id = Some(list.id);
-        shared.title = "Shared task".into();
-        shared.my_day = Some("2026-12-30".into());
-        shared.due_date = Some("2027-01-01".into());
+        let shared = tasks::NewTask {
+            list_id: Some(list.id),
+            title: "Shared task".into(),
+            my_day: Some("2026-12-30".into()),
+            due_date: Some("2027-01-01".into()),
+            ..Default::default()
+        };
         let shared = tasks::create_task(db, &actor, &tasks::Clock::utc(), &shared, None)
             .unwrap()
             .task;
-        let mut personal = tasks::NewTask::default();
-        personal.title = "Personal task".into();
-        personal.my_day = Some("2026-12-30".into());
+        let personal = tasks::NewTask {
+            title: "Personal task".into(),
+            my_day: Some("2026-12-30".into()),
+            ..Default::default()
+        };
         let personal = tasks::create_task(db, &actor, &tasks::Clock::utc(), &personal, None)
             .unwrap()
             .task;
