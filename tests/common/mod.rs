@@ -63,6 +63,7 @@ impl TestHub {
         let store = Store::open_in(&dir.path().join("sync.db"), ondaero_hub::config::Mode::Cloud).expect("a database");
         store.claim_mode(ondaero_hub::config::Mode::Cloud, false).unwrap();
         let public_url = cloud.public_url.clone();
+        let proxies = Arc::new(cloud.trusted_proxies.clone());
         let hub = Hub::new(
             store,
             HubConfig {
@@ -80,10 +81,11 @@ impl TestHub {
         hub.start();
         let listener = ondaero_hub::net::listen(Some("127.0.0.1".parse().unwrap()), 0).unwrap();
         let port = listener.local_addr().unwrap().port();
-        tokio::spawn(ondaero_hub::net::serve(
+        tokio::spawn(ondaero_hub::net::serve_with(
             listener,
             None,
             ondaero_hub::cloud_router(Arc::clone(&hub), &public_url),
+            Some(proxies),
         ));
         TestHub {
             hub,

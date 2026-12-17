@@ -144,11 +144,9 @@ async fn serve_cloud(config: config::Config, store: store::Store) -> Result<(), 
     .map_err(|error| format!("the database: {error}"))?;
     mail::install(&hub, false).map_err(|reason| format!("mail: {reason}"))?;
     let listener = net::listen(config.bind, config.http_port).map_err(|error| format!("the HTTP port: {error}"))?;
-    tokio::spawn(net::serve(
-        listener,
-        None,
-        cloud_router(Arc::clone(&hub), &cloud.public_url),
-    ));
+    let proxies = Arc::new(cloud.trusted_proxies.clone());
+    let router = cloud_router(Arc::clone(&hub), &cloud.public_url);
+    tokio::spawn(net::serve_with(listener, None, router, Some(proxies)));
     tracing::info!("cloud hub on port {} (as {})", config.http_port, cloud.public_url);
     hub.start();
     tokio::spawn(http::clean_every_hour(Some(config.data_dir.clone())));

@@ -63,6 +63,24 @@ async fn healthz(axum::extract::State(hub): axum::extract::State<AppState>) -> A
     Ok("ok".into_response())
 }
 
+/// The client a request came from, on a cloud hub (`net::serve_with`): behind the platform's proxy, the address
+/// its `X-Forwarded-For` names.
+#[derive(Clone, Copy, Debug)]
+pub struct ClientIp(pub std::net::IpAddr);
+
+impl ClientIp {
+    /// What limits count by: the address, or for IPv6 its /64 (one subscriber's network).
+    pub fn key(&self) -> String {
+        match self.0 {
+            std::net::IpAddr::V4(address) => address.to_string(),
+            std::net::IpAddr::V6(address) => {
+                let parts = address.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/64", parts[0], parts[1], parts[2], parts[3])
+            }
+        }
+    }
+}
+
 /// Where a request came from (set by `net` for each connection).
 #[derive(Clone, Copy, Debug)]
 pub struct Peer(pub SocketAddr);
@@ -156,4 +174,22 @@ pub fn device(hub: &Hub, headers: &HeaderMap) -> Option<crate::store::Device> {
 
 pub fn authorized(hub: &Hub, headers: &HeaderMap) -> Result<crate::store::Device, Failure> {
     device(hub, headers).ok_or(Failure::status(StatusCode::UNAUTHORIZED))
+}
+
+/// The network address a request came from, as limits count it: the client's on a cloud hub (`ClientIp::key`),
+/// else the peer's; `?` if neither is known.
+pub struct Address(pub String);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Address {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut axum::http::request::Parts, _: &S) -> Result<Address, Self::Rejection> {
+        if let Some(client) = parts.extensions.get::<ClientIp>() {
+            return Ok(Address(client.key()));
+        }
+        Ok(Address(parts.extensions.get::<Peer>().map_or_else(
+            || "?".to_string(),
+            |Peer(address)| address.ip().to_canonical().to_string(),
+        )))
+    }
 }

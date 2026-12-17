@@ -443,3 +443,47 @@ async fn a_cloud_hub_serves_devices_and_the_api_on_one_plain_port() {
     assert_eq!(welcome["tls"], Value::Null);
     assert_eq!(welcome["me"]["person_id"], person.as_str());
 }
+
+// 5: the client's address behind the platform's proxy
+
+async fn code_asked(client: &common::Client, forwarded: &str) -> u16 {
+    let headers = [("X-Forwarded-For".to_string(), forwarded.to_string())];
+    let body = json!({"email": "nobody@example.test"}).to_string().into_bytes();
+    client
+        .send_with("POST", "/v1/email-code", &headers, Some(body))
+        .await
+        .status
+}
+
+#[tokio::test]
+async fn limits_count_the_client_behind_a_trusted_proxy() {
+    let mut cloud = ondaero_hub::config::Cloud::new(common::CLOUD_URL);
+    cloud.trusted_proxies = vec![ondaero_hub::net::Cidr::parse("127.0.0.0/8").unwrap()];
+    let hub = TestHub::start_cloud_with(cloud).await;
+    let client = hub.client();
+    for _ in 0..10 {
+        assert_eq!(code_asked(&client, "203.0.113.1").await, 202);
+    }
+    assert_eq!(code_asked(&client, "203.0.113.1").await, 429);
+    // Another client is not blocked by the first; nor is what the client itself put before its address believed.
+    assert_eq!(code_asked(&client, "203.0.113.2").await, 202);
+    assert_eq!(code_asked(&client, "203.0.113.2, 203.0.113.1").await, 429);
+    assert_eq!(code_asked(&client, "203.0.113.1, 203.0.113.3").await, 202);
+    // IPv6: one /64 is one client.
+    for host in 1..=10 {
+        assert_eq!(code_asked(&client, &format!("2001:db8:1:2::{host:x}")).await, 202);
+    }
+    assert_eq!(code_asked(&client, "2001:db8:1:2:ffff::1").await, 429);
+    assert_eq!(code_asked(&client, "2001:db8:1:3::1").await, 202);
+}
+
+#[tokio::test]
+async fn a_forwarded_address_from_an_untrusted_peer_is_ignored() {
+    let hub = TestHub::start_cloud().await;
+    let client = hub.client();
+    for index in 0..10 {
+        assert_eq!(code_asked(&client, &format!("203.0.113.{index}")).await, 202);
+    }
+    // All of them came from the one peer.
+    assert_eq!(code_asked(&client, "198.51.100.1").await, 429);
+}

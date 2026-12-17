@@ -5,13 +5,13 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::routing::{get, patch, post};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use super::{Answer, AppState, Failure, Peer, authorized, body, json, query};
+use super::{Address, Answer, AppState, Failure, authorized, body, json, query};
 use crate::hub::{JOIN_WAIT, Mesh};
 use crate::joining::{self, Grant, Invite, Join, Status};
 use crate::py;
@@ -115,14 +115,6 @@ async fn invite_make(State(hub): State<AppState>, headers: HeaderMap, bytes: Byt
     })))
 }
 
-/// The network address a request came from: wrong codes and e-mailed codes are counted by it.
-fn address_of(peer: Option<Extension<Peer>>) -> String {
-    peer.map_or_else(
-        || "?".to_string(),
-        |Extension(Peer(address))| address.ip().to_canonical().to_string(),
-    )
-}
-
 fn too_many() -> Failure {
     Failure::new(
         StatusCode::TOO_MANY_REQUESTS,
@@ -140,8 +132,7 @@ enum Way {
 
 /// A new device proves it holds a code (`joining::proof`). The setup code, an e-mailed code and a person invite let
 /// it in at once; an owner device's invite asks that device (and every owner) first.
-async fn join(State(hub): State<AppState>, peer: Option<Extension<Peer>>, bytes: Bytes) -> Answer {
-    let address = address_of(peer);
+async fn join(State(hub): State<AppState>, Address(address): Address, bytes: Bytes) -> Answer {
     if hub.lock().tries.blocked(&address) {
         return Err(too_many());
     }
@@ -284,8 +275,7 @@ fn optional_text(data: &crate::py::Object, key: &str) -> Result<Option<String>, 
 /// The first device of a hub with no devices, with the setup code's proof: the hub's first person ("Owner") gets
 /// the name and e-mail given, the hub its name, and the device comes in as theirs, an owner. Its token is given
 /// once, here.
-async fn setup(State(hub): State<AppState>, peer: Option<Extension<Peer>>, bytes: Bytes) -> Answer {
-    let address = address_of(peer);
+async fn setup(State(hub): State<AppState>, Address(address): Address, bytes: Bytes) -> Answer {
     if hub.lock().tries.blocked(&address) {
         return Err(too_many());
     }
@@ -364,8 +354,7 @@ async fn setup(State(hub): State<AppState>, peer: Option<Extension<Peer>>, bytes
 /// Asks for a sign-in code by e-mail. Always 202 (but 429 for one network address asking too often): nobody learns
 /// which addresses are on the hub. When the address is a person's, mail is set up and the address was not asked
 /// for three times in the hour, the hub mails them a code (`XXXX-XXXX`, fifteen minutes, once) for `/v1/join`.
-async fn email_code(State(hub): State<AppState>, peer: Option<Extension<Peer>>, bytes: Bytes) -> Answer {
-    let address = address_of(peer);
+async fn email_code(State(hub): State<AppState>, Address(address): Address, bytes: Bytes) -> Answer {
     let data = body(&bytes)?;
     let accepted = || {
         let mut answer = json(&json!({"status": "accepted"}));
