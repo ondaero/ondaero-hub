@@ -263,7 +263,7 @@ impl Store {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 1] = [
+const MIGRATIONS: [&str; 2] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -338,6 +338,8 @@ const MIGRATIONS: [&str; 1] = [
         expires_ms INTEGER NOT NULL
     );
     ",
+    // 2: a reminder that repeats.
+    "ALTER TABLE tasks ADD COLUMN remind_repeat TEXT;",
 ];
 
 fn migrate(db: &Connection) -> Result<()> {

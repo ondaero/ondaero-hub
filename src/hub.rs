@@ -482,13 +482,21 @@ impl Hub {
             sleep_until_ms(at).await;
             let st = self.lock();
             let now = now_ms();
+            let clock = self.config.clock.clone();
             for (at, task) in logged(tasks::reminders_after(st.store.connection(), last).map_err(db_error)) {
                 if at > now {
                     break;
                 }
                 let count = self.remind_of(&st, &task);
-                if task.remind_at_ms == Some(at) {
-                    logged(tasks::reminded(st.store.connection(), &task.id, now, count).map_err(db_error));
+                let reminded = tasks::reminded(st.store.connection(), &clock, &task, at, now, count);
+                if let Some(moved) = logged(reminded.map_err(db_error)) {
+                    // A repeating reminder moved on: the devices learn its next time (it is after `now`, so this
+                    // loop finds it next round).
+                    self.send_space(
+                        &st,
+                        &moved.space_id,
+                        &json!({"t": "task", "op": "put", "task": moved.wire()}),
+                    );
                 }
             }
             last = now;
@@ -603,6 +611,19 @@ impl Hub {
                 }
                 "task" => {
                     self.task(&mut st, &device, &message);
+                    None
+                }
+                "list" => {
+                    let put = match message.get("list") {
+                        Some(Value::Object(list)) => list.clone(),
+                        _ => Object::new(),
+                    };
+                    if message.get("op").and_then(Value::as_str) == Some("put") {
+                        let kept = tasks::device_list_put(st.store.connection(), &device.user_id, &put);
+                        if let Some(list) = logged(kept.map_err(db_error)) {
+                            self.list_changed(&st, &list);
+                        }
+                    }
                     None
                 }
                 "rename" => {

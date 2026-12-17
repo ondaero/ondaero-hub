@@ -118,7 +118,8 @@ Tokens go only in `Authorization: Bearer …`, never in an address.
 | `command` | `to`, `name`, `args` | to `to`: a device id, `others`, `computers`, `phones`, `all` |
 | `media` | `data` or `null` | to the others |
 | `timer` | `action`: `start`, `pause`, `stop`, `skip`, `phase`, `config`, `set` | applies, sends `timer` to all |
-| `task` | `op: "put"`, `task: {id,title,done,done_at_ms,created_ms,updated_ms,due_ms}` (and, from a device of the Tasks screen, `list_id`, `note`, `due_date`, `due_time`, `plan_day`, `remind_at_ms`) / `op: "delete"`, `id`, `updated_ms` | keeps the newer if the person may change the task; fields not sent stay as they are; a time more than a minute ahead of the hub's clock is taken as now |
+| `task` | `op: "put"`, `task: {id,title,done,done_at_ms,created_ms,updated_ms,due_ms}` (and, from a device of the Tasks screen, `list_id`, `note`, `due_date`, `due_time`, `plan_day`, `remind_at_ms`, `remind_repeat`) / `op: "delete"`, `id`, `updated_ms` | keeps the newer if the person may change the task; fields not sent stay as they are; a time more than a minute ahead of the hub's clock is taken as now |
+| `list` | `op: "put"`, `list: {id, name, position?, updated_ms, space_id?}` | makes or renames a list (the device makes its id, as for tasks); keeps the newer if the person may change lists there; a new one goes to `space_id` if theirs, else to their default list's space; sends `list` to the space's devices |
 | `rename` | `name` | renames this device |
 
 ### Commands
@@ -167,6 +168,8 @@ A task, as the hub sends it, has protocol 2's seven fields and then those of the
 - `remind_at_ms`: its reminder, apart from the due date. At that moment the hub sends a `note` event with code
   `reminder` and `args: {title, task_id}`. With no reminder, a task with a due time is reminded at its due time,
   as before.
+- `remind_repeat`: `null`, `daily`, `weekly`, `monthly` or `yearly`. When a repeating reminder goes off, the hub
+  moves `remind_at_ms` to the next time on its wall clock (the due date stays) and sends the task again.
 
 A device sees, and is told about, only the tasks of the spaces its person is in (every device so far belongs to
 the hub's first person). Programs use the REST API and MCP on the hub's API port ([api.md](api.md)), not this

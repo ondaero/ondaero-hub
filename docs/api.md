@@ -45,6 +45,11 @@ front (Caddy, nginx, a Cloudflare Tunnel), keep `API_BIND=127.0.0.1`, and set `P
     - `missed`: no device was online.
 
     A task with no reminder but a due time is reminded at its due time, as before.
+
+    A reminder may **repeat** (`daily`, `weekly`, `monthly` or `yearly`). When it goes off it moves on to the
+    next time on the hub's wall clock, and the due date stays as it is. From the 31st, a monthly one comes on
+    the last day of a shorter month and goes on from there. While the next time waits, `state` is `saved` and
+    `sent_at`/`devices` tell of the last time.
 - **`version`** grows with every change. An edit names the version it was made on. If the task changed since,
   nothing is written and the answer is a conflict, with the task as it is now.
 
@@ -109,7 +114,7 @@ curl -si -H "$T" $H/tasks/<id>                            # ETag: "3"
 curl -s -X PATCH -H "$T" -H "$J" -H 'If-Match: "3"' $H/tasks/<id> -d '{"title": "Report v2", "note": null}'
 curl -s -X POST -H "$T" $H/tasks/<id>/complete            # …/reopen
 curl -s -X PUT -H "$T" -H "$J" $H/tasks/<id>/my-day -d '{"date": "2026-12-23"}'   # DELETE takes it out
-curl -s -X PUT -H "$T" -H "$J" $H/tasks/<id>/reminder -d '{"at": "2026-12-23T10:00"}'  # DELETE takes it away
+curl -s -X PUT -H "$T" -H "$J" $H/tasks/<id>/reminder -d '{"at": "2026-12-23T10:00", "repeat": "weekly"}'  # DELETE takes it away
 ```
 
 Dates accept `today` and `tomorrow`. Times are `HH:MM` on the 24-hour clock. A reminder is
@@ -131,11 +136,11 @@ Tools:
 | `list_lists` | none |
 | `list_tasks` | `list_id`, `status`, `due_from`, `due_to`, `my_day`, `query`, `sort`, `limit`, `cursor` |
 | `get_task` | `task_id` |
-| `create_task` | `title`, `note`, `list_id` or `list_name`, `due_date`, `due_time`, `my_day`, `reminder_at`, `request_id` |
+| `create_task` | `title`, `note`, `list_id` or `list_name`, `due_date`, `due_time`, `my_day`, `reminder_at`, `reminder_repeat`, `request_id` |
 | `update_task` | `task_id`, `expected_version`, and the fields to change (`null` clears) |
 | `complete_task`, `reopen_task` | `task_id` |
 | `set_my_day` | `task_id`, `date` (`null` takes it out) |
-| `set_reminder` | `task_id`, `at` (`null` takes it away) |
+| `set_reminder` | `task_id`, `at` (`null` takes it away), `repeat` |
 
 Every write gives back the task's id and its new state. Any part of the request that is not right comes back as
 the tool's error (`isError`), with the field and the reason. `create_task` with the same `request_id` gives back
@@ -177,7 +182,9 @@ Checked (`cargo test`, `tests/api.rs`, and a run on a copy of a real hub's datab
 - REST and MCP:
   - access, scopes, other people's ids, versions and conflicts;
   - idempotency, pages, dates in a far time zone;
-  - a reminder going out, the transport rules of 2026-07-28 and of the earlier handshake.
+  - a reminder going out, and a repeating one moving on (also across a change of summer time);
+  - lists made and renamed on devices;
+  - the transport rules of 2026-07-28 and of the earlier handshake.
 - The OAuth flow, against the hub's own endpoints, with a test client:
   - metadata, registration, sign-in with a code, PKCE, `iss`;
   - refresh rotation, the audience check, `insufficient_scope`.

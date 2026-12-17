@@ -528,6 +528,185 @@ async fn a_reminder_goes_out_and_says_so() {
 }
 
 #[tokio::test]
+async fn a_repeating_reminder_steps_on_the_wall_clock() {
+    let kyiv = tasks::Clock::new("Europe/Kyiv").unwrap();
+    let at = |date: &str, time: &str| kyiv.moment(date, Some(time)).unwrap();
+    // Summer time starts on 2026-03-29: the next day's 10:00 is 23 hours later, and still 10:00.
+    let next = kyiv
+        .next(at("2026-03-28", "10:00"), "daily", at("2026-03-28", "10:00"))
+        .unwrap();
+    assert_eq!(next, at("2026-03-29", "10:00"));
+    assert_eq!(next - at("2026-03-28", "10:00"), 23 * 3_600_000);
+    // From the 31st: the last day of February.
+    let next = kyiv
+        .next(at("2026-01-31", "09:00"), "monthly", at("2026-01-31", "09:00"))
+        .unwrap();
+    assert_eq!(next, at("2026-02-28", "09:00"));
+    // A hub that was off for months: the first one after now, once.
+    let next = kyiv
+        .next(at("2026-01-01", "10:00"), "daily", at("2026-06-15", "12:00"))
+        .unwrap();
+    assert_eq!(next, at("2026-06-16", "10:00"));
+    let next = kyiv
+        .next(at("2026-01-05", "10:00"), "weekly", at("2026-01-05", "10:00"))
+        .unwrap();
+    assert_eq!(next, at("2026-01-12", "10:00"));
+    let next = kyiv
+        .next(at("2024-02-29", "08:00"), "yearly", at("2025-01-01", "00:00"))
+        .unwrap();
+    assert_eq!(next, at("2025-02-28", "08:00"));
+    assert!(kyiv.next(at("2026-01-01", "10:00"), "hourly", 0).is_none());
+}
+
+#[tokio::test]
+async fn a_repeating_reminder_goes_out_and_moves_on() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let api = hub.api();
+    let writer = token(&hub, true);
+    let device = hub.plain();
+    let (mut laptop, _) = device.connect_ws(&device.register("Laptop", "gnome").await).await;
+    let (created, _) = tool(
+        &api,
+        &writer,
+        "create_task",
+        json!({"title": "Полить цветы", "due_date": "2026-12-25"}),
+    )
+    .await;
+    let id = created["task_id"].as_str().unwrap().to_string();
+    laptop.next_of("task").await;
+    // A repeat needs a reminder; a repeat it does not know is refused.
+    let (refused, error) = tool(
+        &api,
+        &writer,
+        "update_task",
+        json!({"task_id": id, "expected_version": 1, "reminder_repeat": "daily"}),
+    )
+    .await;
+    assert!(error);
+    assert_eq!(refused["error"]["field"], "reminder_repeat");
+    let soon = ondaero_hub::store::now_ms() + 1500;
+    let at = jiff::Timestamp::from_millisecond(soon).unwrap().to_string();
+    let (bad, error) = tool(
+        &api,
+        &writer,
+        "set_reminder",
+        json!({"task_id": id, "at": at, "repeat": "hourly"}),
+    )
+    .await;
+    assert!(error, "{bad}");
+    let (set, error) = tool(
+        &api,
+        &writer,
+        "set_reminder",
+        json!({"task_id": id, "at": at, "repeat": "daily"}),
+    )
+    .await;
+    assert!(!error, "{set}");
+    assert_eq!(set["task"]["reminder"]["repeat"], "daily");
+    assert_eq!(set["task"]["reminder"]["state"], "saved");
+    let put = laptop.next_of("task").await["task"].clone();
+    assert_eq!(put["remind_repeat"], "daily");
+    // It goes off, and moves on to the same time tomorrow; the due date stays.
+    let note = laptop.next_of("event").await;
+    assert_eq!(note["data"]["args"]["task_id"], id.as_str());
+    let moved = laptop.next_of("task").await["task"].clone();
+    assert_eq!(moved["remind_at_ms"], soon + 86_400_000);
+    assert_eq!(moved["due_date"], "2026-12-25");
+    let read = call(&api, "GET", &format!("/api/v1/tasks/{id}"), &writer, None, &[])
+        .await
+        .json();
+    assert_eq!(read["reminder"]["at_ms"], soon + 86_400_000);
+    assert_eq!(read["reminder"]["state"], "saved");
+    assert_eq!(read["reminder"]["devices"], 1);
+    assert!(read["reminder"]["sent_at"].is_string());
+    // Taking the reminder away takes its repeat too.
+    let cleared = call(
+        &api,
+        "DELETE",
+        &format!("/api/v1/tasks/{id}/reminder"),
+        &writer,
+        None,
+        &[],
+    )
+    .await
+    .json();
+    assert_eq!(cleared["task"]["reminder"], Value::Null);
+    let (again, _) = tool(
+        &api,
+        &writer,
+        "set_reminder",
+        json!({"task_id": id, "at": "2099-01-01T10:00"}),
+    )
+    .await;
+    assert_eq!(again["task"]["reminder"]["repeat"], Value::Null);
+}
+
+#[tokio::test]
+async fn devices_make_and_rename_lists() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let api = hub.api();
+    let writer = token(&hub, true);
+    let device = hub.plain();
+    let (mut pc, _) = device.connect_ws(&device.register("PC", "windows").await).await;
+    let (mut phone, _) = device.connect_ws(&device.register("Phone", "phone").await).await;
+    let now = ondaero_hub::store::now_ms();
+    let id = "6f0c2a8e-1b7d-4c2e-9a51-3d2f0b9e7c11";
+    pc.send(json!({"t": "list", "op": "put", "list": {"id": id, "name": "Покупки", "updated_ms": now}}))
+        .await;
+    let heard = phone.next_of("list").await["list"].clone();
+    assert_eq!(
+        (heard["id"].as_str(), heard["name"].as_str()),
+        (Some(id), Some("Покупки"))
+    );
+    assert_eq!(heard["default"], false);
+    pc.next_of("list").await;
+    let lists = call(&api, "GET", "/api/v1/lists", &writer, None, &[]).await.json();
+    assert!(lists["lists"].as_array().unwrap().iter().any(|list| list["id"] == id));
+    // A rename; then an older one, which loses.
+    phone.send(json!({"t": "list", "op": "put", "list": {"id": id, "name": "Магазин", "position": 5, "updated_ms": now + 10}})).await;
+    let renamed = pc.next_of("list").await["list"].clone();
+    assert_eq!(
+        (renamed["name"].as_str(), renamed["position"].as_i64()),
+        (Some("Магазин"), Some(5))
+    );
+    pc.send(json!({"t": "list", "op": "put", "list": {"id": id, "name": "Старое", "updated_ms": now + 5}}))
+        .await;
+    // A task made on the device goes into it.
+    pc.send(
+        json!({"t": "task", "op": "put", "task": {"id": "t-1", "title": "Хлеб", "list_id": id,
+        "created_ms": now, "updated_ms": now + 20}}),
+    )
+    .await;
+    let task = phone.next_of("task").await["task"].clone();
+    assert_eq!(task["list_id"], id);
+    let lists = call(&api, "GET", "/api/v1/lists", &writer, None, &[]).await.json();
+    let list = lists["lists"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|list| list["id"] == id)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (list["name"].as_str(), list["open_tasks"].as_i64()),
+        (Some("Магазин"), Some(1))
+    );
+    // Another person's device cannot rename it, nor take its id for a list of their own.
+    let st = hub.hub.lock();
+    let db = st.store.connection();
+    let (other, _, _) = tasks::add_user(db, "Stranger").unwrap();
+    let put = json!({"id": id, "name": "Чужое", "updated_ms": now + 100});
+    assert!(
+        tasks::device_list_put(db, &other, put.as_object().unwrap())
+            .unwrap()
+            .is_none()
+    );
+    assert!(tasks::lists_of(db, &other).unwrap().iter().all(|list| list.id != id));
+    let mine = tasks::lists_of(db, &st.store.first_user().unwrap()).unwrap();
+    assert_eq!(mine.iter().find(|list| list.id == id).unwrap().name, "Магазин");
+}
+
+#[tokio::test]
 async fn mcp_follows_the_transport_rules() {
     let hub = TestHub::start(None).await;
     let api = hub.api();

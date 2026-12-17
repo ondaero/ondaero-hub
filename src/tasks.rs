@@ -89,6 +89,44 @@ impl Clock {
         Some(at.timestamp().as_millisecond())
     }
 
+    /// The first time after `after` that a reminder at `at`, repeating so, comes again. It steps on the wall clock
+    /// here: a daily one at 10:00 stays at 10:00 across a change of summer time. A monthly one from the 31st comes
+    /// on the last day of a shorter month, and goes on from there.
+    pub fn next(&self, at: i64, repeat: &str, after: i64) -> Option<i64> {
+        let step_ms: i64 = match repeat {
+            "daily" => 86_400_000,
+            "weekly" => 7 * 86_400_000,
+            "monthly" => 30 * 86_400_000,
+            "yearly" => 365 * 86_400_000,
+            _ => return None,
+        };
+        let origin = Timestamp::from_millisecond(at)
+            .ok()?
+            .to_zoned_datetime(self.zone.clone());
+        let after_steps = |steps: i64| -> Option<i64> {
+            let span = match repeat {
+                "daily" => jiff::Span::new().try_days(steps),
+                "weekly" => jiff::Span::new().try_weeks(steps),
+                "monthly" => jiff::Span::new().try_months(steps),
+                _ => jiff::Span::new().try_years(steps),
+            }
+            .ok()?;
+            Some(origin.checked_add(span).ok()?.timestamp().as_millisecond())
+        };
+        // A hub that was off for long: start near the end, step back if past it, then on to the first one after.
+        let mut steps = ((after - at) / step_ms).max(0);
+        while steps > 0 && after_steps(steps)? > after {
+            steps -= 1;
+        }
+        loop {
+            steps += 1;
+            let ms = after_steps(steps)?;
+            if ms > after {
+                return Some(ms);
+            }
+        }
+    }
+
     /// A moment as RFC 3339 with this zone's offset, as people here read it.
     pub fn show(&self, ms: i64) -> Value {
         match Timestamp::from_millisecond(ms) {
@@ -146,6 +184,12 @@ fn hour_minute(text: &str) -> Option<(i8, i8)> {
 /// `HH:MM` on the 24-hour clock, as it is.
 pub fn valid_time(text: &str) -> Option<String> {
     hour_minute(text).map(|(hour, minute)| format!("{hour:02}:{minute:02}"))
+}
+
+pub const REPEATS: [&str; 4] = ["daily", "weekly", "monthly", "yearly"];
+
+pub fn valid_repeat(text: &str) -> Option<String> {
+    REPEATS.contains(&text).then(|| text.to_string())
 }
 
 fn utc(ms: i64) -> Value {
@@ -468,6 +512,8 @@ pub struct Task {
     /// The day it is planned for: "My day" on that date.
     pub plan_day: Option<String>,
     pub remind_at_ms: Option<i64>,
+    /// `daily`, `weekly`, `monthly` or `yearly`: when it goes off it moves on to the next time.
+    pub remind_repeat: Option<String>,
     pub remind_sent_ms: Option<i64>,
     /// To how many devices the reminder went out.
     pub remind_devices: Option<i64>,
@@ -511,6 +557,7 @@ fn task_of(row: &Row) -> rusqlite::Result<Task> {
         due_ms: int_column(row, "due_ms")?,
         plan_day: text_column(row, "plan_day")?,
         remind_at_ms: int_column(row, "remind_at_ms")?,
+        remind_repeat: text_column(row, "remind_repeat")?,
         remind_sent_ms: int_column(row, "remind_sent_ms")?,
         remind_devices: int_column(row, "remind_devices")?,
         version: int_column(row, "version")?.unwrap_or(1),
@@ -529,13 +576,14 @@ fn task_row(db: &Connection, id: &str) -> Result<Option<(Task, bool)>> {
 fn save(db: &Connection, task: &Task) -> Result<()> {
     db.execute(
         "INSERT INTO tasks (id, title, done, done_at_ms, created_ms, updated_ms, deleted, due_ms, list_id, space_id, \
-         created_by, note, due_date, due_time, plan_day, remind_at_ms, remind_sent_ms, remind_devices, version) \
-         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET \
+         created_by, note, due_date, due_time, plan_day, remind_at_ms, remind_sent_ms, remind_devices, version, \
+         remind_repeat) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET \
          title = excluded.title, done = excluded.done, done_at_ms = excluded.done_at_ms, \
          updated_ms = excluded.updated_ms, deleted = 0, due_ms = excluded.due_ms, list_id = excluded.list_id, \
          space_id = excluded.space_id, note = excluded.note, due_date = excluded.due_date, \
          due_time = excluded.due_time, plan_day = excluded.plan_day, remind_at_ms = excluded.remind_at_ms, \
-         remind_sent_ms = excluded.remind_sent_ms, remind_devices = excluded.remind_devices, version = excluded.version",
+         remind_sent_ms = excluded.remind_sent_ms, remind_devices = excluded.remind_devices, version = excluded.version, \
+         remind_repeat = excluded.remind_repeat",
         params![
             task.id,
             task.title,
@@ -555,6 +603,7 @@ fn save(db: &Connection, task: &Task) -> Result<()> {
             task.remind_sent_ms,
             task.remind_devices,
             task.version,
+            task.remind_repeat,
         ],
     )?;
     Ok(())
@@ -577,6 +626,7 @@ impl Task {
             "due_time": self.due_time,
             "plan_day": self.plan_day,
             "remind_at_ms": self.remind_at_ms,
+            "remind_repeat": self.remind_repeat,
             "version": self.version,
         })
     }
@@ -584,8 +634,10 @@ impl Task {
     /// As the API and MCP give it.
     pub fn api(&self, clock: &Clock) -> Value {
         let reminder = self.remind_at_ms.map(|at| {
+            // A repeating one keeps what happened last time (`sent_at`, `devices`) while its next time waits.
+            let waiting = self.remind_sent_ms.is_none_or(|sent| sent < at);
             let (state, note) = match (self.remind_sent_ms, self.remind_devices) {
-                (None, _) => (
+                _ if waiting => (
                     "saved",
                     "The time is saved. At that time the hub sends a note to the devices online; it does not learn \
                      whether one was shown.",
@@ -595,10 +647,10 @@ impl Task {
                     "The hub sent the note to the devices online at that time; it does not learn whether one was \
                      shown.",
                 ),
-                (Some(_), _) => ("missed", "No device was online when the time came."),
+                _ => ("missed", "No device was online when the time came."),
             };
-            json!({"at": clock.show(at), "at_ms": at, "state": state, "sent_at": self.remind_sent_ms.map(utc),
-                   "devices": self.remind_devices, "note": note})
+            json!({"at": clock.show(at), "at_ms": at, "repeat": self.remind_repeat, "state": state,
+                   "sent_at": self.remind_sent_ms.map(utc), "devices": self.remind_devices, "note": note})
         });
         json!({
             "id": self.id,
@@ -807,6 +859,7 @@ pub struct NewTask {
     pub due_time: Option<String>,
     pub my_day: Option<String>,
     pub reminder_at: Option<String>,
+    pub reminder_repeat: Option<String>,
 }
 
 impl NewTask {
@@ -818,7 +871,8 @@ impl NewTask {
             self.due_date,
             self.due_time,
             self.my_day,
-            self.reminder_at
+            self.reminder_at,
+            self.reminder_repeat
         ])
         .to_string();
         hex::encode(sha256(&SHA256, text.as_bytes()))
@@ -921,6 +975,10 @@ pub fn create_task(db: &Connection, actor: &Actor, clock: &Clock, new: &NewTask,
         .as_deref()
         .map(|text| reminder(clock, text))
         .transpose()?;
+    let remind_repeat = repeat_field(new.reminder_repeat.as_deref())?;
+    if remind_repeat.is_some() && remind_at_ms.is_none() {
+        return Err(invalid("reminder_repeat", "a repeat needs reminder_at"));
+    }
     let mut task = Task {
         id: crate::random::id(),
         title,
@@ -932,6 +990,7 @@ pub fn create_task(db: &Connection, actor: &Actor, clock: &Clock, new: &NewTask,
         created_by: actor.user_id.clone(),
         plan_day,
         remind_at_ms,
+        remind_repeat,
         version: 1,
         ..Task::default()
     };
@@ -959,6 +1018,12 @@ fn date_field(clock: &Clock, field: &str, value: Option<&str>) -> Result<Option<
 fn time_field(value: Option<&str>) -> Result<Option<String>> {
     value
         .map(|text| valid_time(text).ok_or_else(|| invalid("due_time", "a time as HH:MM (24-hour clock)")))
+        .transpose()
+}
+
+fn repeat_field(value: Option<&str>) -> Result<Option<String>> {
+    value
+        .map(|text| valid_repeat(text).ok_or_else(|| invalid("reminder_repeat", "daily, weekly, monthly or yearly")))
         .transpose()
 }
 
@@ -992,6 +1057,7 @@ pub struct Patch {
     pub due_time: Change<String>,
     pub my_day: Change<String>,
     pub reminder_at: Change<String>,
+    pub reminder_repeat: Change<String>,
 }
 
 pub struct Changed {
@@ -1074,11 +1140,20 @@ pub fn update_task(
         Change::Clear => clear_reminder(&mut task),
         Change::Set(text) => set_reminder_at(&mut task, reminder(clock, text)?),
     }
+    match &patch.reminder_repeat {
+        Change::Keep => {}
+        Change::Clear => task.remind_repeat = None,
+        Change::Set(text) => task.remind_repeat = repeat_field(Some(text))?,
+    }
+    if task.remind_repeat.is_some() && task.remind_at_ms.is_none() {
+        return Err(invalid("reminder_repeat", "a repeat needs a reminder"));
+    }
     finish(db, &before, task)
 }
 
 fn clear_reminder(task: &mut Task) {
     task.remind_at_ms = None;
+    task.remind_repeat = None;
     task.remind_sent_ms = None;
     task.remind_devices = None;
 }
@@ -1110,8 +1185,15 @@ pub fn set_my_day(db: &Connection, actor: &Actor, clock: &Clock, id: &str, day: 
     finish(db, &before, task)
 }
 
-/// Sets its reminder to a moment, or takes it away.
-pub fn set_reminder(db: &Connection, actor: &Actor, clock: &Clock, id: &str, at: Option<&str>) -> Result<Changed> {
+/// Sets its reminder to a moment, or takes it away (and its repeat with it). `repeat` left as it is keeps the one it has.
+pub fn set_reminder(
+    db: &Connection,
+    actor: &Actor,
+    clock: &Clock,
+    id: &str,
+    at: Option<&str>,
+    repeat: &Change<String>,
+) -> Result<Changed> {
     let before = task_to_change(db, actor, id)?;
     let mut task = before.clone();
     match at {
@@ -1126,16 +1208,48 @@ pub fn set_reminder(db: &Connection, actor: &Actor, clock: &Clock, id: &str, at:
         ),
         None => clear_reminder(&mut task),
     }
+    if at.is_some() {
+        match repeat {
+            Change::Keep => {}
+            Change::Clear => task.remind_repeat = None,
+            Change::Set(text) => task.remind_repeat = repeat_field(Some(text))?,
+        }
+    }
     finish(db, &before, task)
 }
 
-/// The reminder went out to `devices` devices.
-pub fn reminded(db: &Connection, id: &str, at: i64, devices: usize) -> Result<()> {
-    db.execute(
-        "UPDATE tasks SET remind_sent_ms = ?, remind_devices = ? WHERE id = ? AND remind_at_ms IS NOT NULL",
-        params![at, devices as i64, id],
-    )?;
-    Ok(())
+/// The reminder due at `at` went out, at `now`, to `devices` devices. A repeating one moves on to its next time
+/// after `now` (the due date stays as it is): the task as it is then, for the devices to be told.
+pub fn reminded(
+    db: &Connection,
+    clock: &Clock,
+    task: &Task,
+    at: i64,
+    now: i64,
+    devices: usize,
+) -> Result<Option<Task>> {
+    if task.remind_at_ms != Some(at) {
+        // Reminded at its due time: nothing is kept.
+        return Ok(None);
+    }
+    let next = task
+        .remind_repeat
+        .as_deref()
+        .and_then(|repeat| clock.next(at, repeat, now));
+    let Some(next) = next else {
+        db.execute(
+            "UPDATE tasks SET remind_sent_ms = ?, remind_devices = ? WHERE id = ? AND remind_at_ms = ?",
+            params![now, devices as i64, task.id, at],
+        )?;
+        return Ok(None);
+    };
+    let mut task = task.clone();
+    task.remind_at_ms = Some(next);
+    task.remind_sent_ms = Some(now);
+    task.remind_devices = Some(devices as i64);
+    task.touched();
+    save(db, &task)?;
+    Ok(Some(task))
 }
 
 /// Open tasks to be reminded of after `after`, the soonest first.
@@ -1255,6 +1369,19 @@ pub fn device_put(db: &Connection, user: &str, clock: &Clock, put: &Object) -> R
             None => clear_reminder(&mut task),
         }
     }
+    if put.contains_key("remind_repeat") {
+        match put.get("remind_repeat").and_then(Value::as_str) {
+            Some(text) => {
+                if let Some(repeat) = valid_repeat(text) {
+                    task.remind_repeat = Some(repeat);
+                }
+            }
+            None => task.remind_repeat = None,
+        }
+    }
+    if task.remind_at_ms.is_none() {
+        task.remind_repeat = None;
+    }
     task.version += 1;
     task.updated_ms = updated;
     save(db, &task)?;
@@ -1278,6 +1405,65 @@ pub fn device_delete(db: &Connection, user: &str, id: &str, updated: i64) -> Res
         params![updated, id],
     )?;
     Ok(Some(task.space_id))
+}
+
+/// A list made or renamed on a device of `user` (the device makes its id): kept if it is newer than what is kept
+/// and the person may change lists there. A new one goes to `space_id` if given and theirs to change, else to the
+/// space of their default list.
+pub fn device_list_put(db: &Connection, user: &str, put: &Object) -> Result<Option<List>> {
+    let id = py::cut(&py::text_of(put, "id", ""), 64);
+    let name = py::clean(&py::text_of(put, "name", ""), LIST_NAME_MAX);
+    if id.is_empty() || name.is_empty() {
+        return Ok(None);
+    }
+    let now = now_ms();
+    let updated = py::int_or(put, "updated_ms", now).min(now + CLOCK_AHEAD_MS);
+    let position = py::int(put.get("position"));
+    let writes = |space: &str| -> Result<bool> { Ok(role(db, user, space)?.is_some_and(|role| role.writes())) };
+    let kept = db
+        .query_row("SELECT *, deleted AS gone FROM lists WHERE id = ?", [&id], |row| {
+            Ok((list_of(row)?, row.get::<_, i64>("gone")? != 0))
+        })
+        .optional()?;
+    if let Some((mut list, gone)) = kept {
+        // Someone else's list, one only viewed, a deleted one, or an older change: dropped, and not told why.
+        if gone || !writes(&list.space_id)? || list.updated_ms >= updated {
+            return Ok(None);
+        }
+        list.name = name;
+        list.position = position.unwrap_or(list.position);
+        list.updated_ms = updated;
+        db.execute(
+            "UPDATE lists SET name = ?, position = ?, updated_ms = ? WHERE id = ?",
+            params![list.name, list.position, list.updated_ms, list.id],
+        )?;
+        return Ok(Some(list));
+    }
+    let space = match put.get("space_id").and_then(Value::as_str) {
+        Some(space) if writes(space)? => space.to_string(),
+        _ => default_list(db, user)?.space_id,
+    };
+    let position = match position {
+        Some(position) => position,
+        None => db.query_row(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM lists WHERE space_id = ?",
+            [&space],
+            |row| row.get(0),
+        )?,
+    };
+    let list = List {
+        id,
+        space_id: space,
+        name,
+        position,
+        is_default: false,
+        updated_ms: updated,
+    };
+    db.execute(
+        "INSERT INTO lists (id, space_id, name, position, is_default, created_ms, updated_ms) VALUES (?, ?, ?, ?, 0, ?, ?)",
+        params![list.id, list.space_id, list.name, list.position, now, list.updated_ms],
+    )?;
+    Ok(Some(list))
 }
 
 // API tokens

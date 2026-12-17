@@ -123,7 +123,7 @@ pub fn get_task(api: &Api, actor: &Actor, id: &str) -> Result<(Value, i64)> {
     })
 }
 
-pub const CREATE_FIELDS: [&str; 8] = [
+pub const CREATE_FIELDS: [&str; 9] = [
     "title",
     "note",
     "list_id",
@@ -132,6 +132,7 @@ pub const CREATE_FIELDS: [&str; 8] = [
     "due_time",
     "my_day",
     "reminder_at",
+    "reminder_repeat",
 ];
 
 /// A new task: its answer, and whether it is an earlier one given back (the same request again).
@@ -155,6 +156,7 @@ pub fn create_task(api: &Api, actor: &Actor, args: &Object, key: Option<&str>) -
         due_time: text(args, "due_time")?,
         my_day: text(args, "my_day")?,
         reminder_at: text(args, "reminder_at")?,
+        reminder_repeat: text(args, "reminder_repeat")?,
     };
     let created = tasks::create_task(db, actor, &clock, &new, key)?;
     if !created.replayed {
@@ -168,7 +170,7 @@ fn written(task: &tasks::Task, clock: &Clock, changed: bool) -> Value {
     json!({"task_id": task.id, "changed": changed, "version": task.version, "task": task.api(clock)})
 }
 
-pub const UPDATE_FIELDS: [&str; 7] = [
+pub const UPDATE_FIELDS: [&str; 8] = [
     "title",
     "note",
     "list_id",
@@ -176,6 +178,7 @@ pub const UPDATE_FIELDS: [&str; 7] = [
     "due_time",
     "my_day",
     "reminder_at",
+    "reminder_repeat",
 ];
 
 pub fn patch_of(args: &Object, extra: &[&str]) -> Result<Patch> {
@@ -196,6 +199,7 @@ pub fn patch_of(args: &Object, extra: &[&str]) -> Result<Patch> {
         due_time: Change::of(args, "due_time")?,
         my_day: Change::of(args, "my_day")?,
         reminder_at: Change::of(args, "reminder_at")?,
+        reminder_repeat: Change::of(args, "reminder_repeat")?,
     })
 }
 
@@ -216,8 +220,8 @@ pub fn set_my_day(api: &Api, actor: &Actor, id: &str, date: Option<&str>) -> Res
     Ok(written(&changed.task, &api.hub.config.clock, !changed.same))
 }
 
-pub fn set_reminder(api: &Api, actor: &Actor, id: &str, at: Option<&str>) -> Result<Value> {
-    let changed = changing(api, |db, clock| tasks::set_reminder(db, actor, clock, id, at))?;
+pub fn set_reminder(api: &Api, actor: &Actor, id: &str, at: Option<&str>, repeat: &Change<String>) -> Result<Value> {
+    let changed = changing(api, |db, clock| tasks::set_reminder(db, actor, clock, id, at, repeat))?;
     Ok(written(&changed.task, &api.hub.config.clock, !changed.same))
 }
 

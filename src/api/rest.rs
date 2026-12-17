@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use super::{Api, Door, Problem, actor, ops, reply};
 use crate::py::Object;
+use crate::tasks;
 
 type Answer = Result<Response, Problem>;
 type Shared = State<Arc<Api>>;
@@ -212,15 +213,16 @@ async fn clear_my_day(State(api): Shared, headers: HeaderMap, Path(id): Path<Str
 async fn set_reminder(State(api): Shared, headers: HeaderMap, Path(id): Path<String>, bytes: Bytes) -> Answer {
     let actor = actor(&api, &headers, Door::Rest)?;
     let args = body(&bytes)?;
-    ops::only(&args, &["at"]).map_err(fail(&api))?;
+    ops::only(&args, &["at", "repeat"]).map_err(fail(&api))?;
     let at = ops::required(&args, "at").map_err(fail(&api))?;
-    let value = ops::set_reminder(&api, &actor, &id, Some(&at)).map_err(fail(&api))?;
+    let repeat = tasks::Change::of(&args, "repeat").map_err(fail(&api))?;
+    let value = ops::set_reminder(&api, &actor, &id, Some(&at), &repeat).map_err(fail(&api))?;
     Ok(with_etag(reply(StatusCode::OK, &value), &value))
 }
 
 async fn clear_reminder(State(api): Shared, headers: HeaderMap, Path(id): Path<String>) -> Answer {
     let actor = actor(&api, &headers, Door::Rest)?;
-    let value = ops::set_reminder(&api, &actor, &id, None).map_err(fail(&api))?;
+    let value = ops::set_reminder(&api, &actor, &id, None, &tasks::Change::Keep).map_err(fail(&api))?;
     Ok(with_etag(reply(StatusCode::OK, &value), &value))
 }
 

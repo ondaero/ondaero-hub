@@ -241,6 +241,11 @@ fn nullable(description: &str) -> Value {
     json!({"type": ["string", "null"], "description": description})
 }
 
+fn repeat() -> Value {
+    json!({"type": ["string", "null"], "enum": ["daily", "weekly", "monthly", "yearly", null],
+           "description": "The reminder repeats: when it goes off it moves on to the next day, week, month or year (the due date stays). Null: once."})
+}
+
 const DATE: &str = "A date as YYYY-MM-DD (or 'today', 'tomorrow' in the hub's time zone).";
 
 fn tools() -> Vec<Value> {
@@ -298,6 +303,7 @@ fn tools() -> Vec<Value> {
                     "due_time": string("The due time as HH:MM on the hub's clock; needs due_date."),
                     "my_day": string(&format!("Put it in My day of this date. {DATE}")),
                     "reminder_at": string("A reminder at this moment: 2026-12-23T09:00 (the hub's time zone) or with an offset."),
+                    "reminder_repeat": repeat(),
                     "request_id": string("Your id for this request: the same one again gives back the same task."),
                 },
                 "required": ["title"],
@@ -308,7 +314,7 @@ fn tools() -> Vec<Value> {
         json!({
             "name": "update_task",
             "title": "Edit a task",
-            "description": "Changes the fields given (null clears note, due_date, due_time, my_day, reminder_at). expected_version must be the version you read: if the task changed since, nothing is written and the current task comes back as a conflict.",
+            "description": "Changes the fields given (null clears note, due_date, due_time, my_day, reminder_at, reminder_repeat). expected_version must be the version you read: if the task changed since, nothing is written and the current task comes back as a conflict.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -321,6 +327,7 @@ fn tools() -> Vec<Value> {
                     "due_time": nullable("A due time as HH:MM, or null."),
                     "my_day": nullable(&format!("My day of this date, or null. {DATE}")),
                     "reminder_at": nullable("A reminder moment, or null."),
+                    "reminder_repeat": repeat(),
                 },
                 "required": ["task_id", "expected_version"],
                 "additionalProperties": false,
@@ -359,7 +366,7 @@ fn tools() -> Vec<Value> {
             "description": "Sets the task's reminder (apart from its due date), or takes it away with null. The answer's reminder.state is 'saved' until the time comes; then the hub sends a note to the devices online ('sent') and does not learn whether it was shown.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"task_id": task_id, "at": nullable("2026-12-23T09:00 (the hub's time zone) or with an offset; null takes it away.")},
+                "properties": {"task_id": task_id, "at": nullable("2026-12-23T09:00 (the hub's time zone) or with an offset; null takes it away (with its repeat)."), "repeat": repeat()},
                 "required": ["task_id", "at"],
                 "additionalProperties": false,
             },
@@ -408,12 +415,13 @@ fn call(api: &Api, actor: &Actor, params: &Object) -> Result<Value, Failure> {
             let date = ops::text(&args, "date")?;
             ops::set_my_day(api, actor, &id, date.as_deref())
         }),
-        "set_reminder" => task_id(&args, &["at"]).and_then(|id| {
+        "set_reminder" => task_id(&args, &["at", "repeat"]).and_then(|id| {
             if !args.contains_key("at") {
                 return Err(tasks::invalid("at", "is required (null takes it away)"));
             }
             let at = ops::text(&args, "at")?;
-            ops::set_reminder(api, actor, &id, at.as_deref())
+            let repeat = tasks::Change::of(&args, "repeat")?;
+            ops::set_reminder(api, actor, &id, at.as_deref(), &repeat)
         }),
         _ => return Err(Failure::Rpc(-32602, format!("Unknown tool: {name}"))),
     };

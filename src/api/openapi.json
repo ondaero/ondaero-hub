@@ -19,6 +19,7 @@
       "id": {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
     },
     "schemas": {
+      "Repeat": {"type": ["string", "null"], "enum": ["daily", "weekly", "monthly", "yearly", null], "description": "The reminder repeats: when it goes off it moves on to the next day, week, month or year on the hub's wall clock. It needs a reminder; null: once."},
       "Error": {
         "type": "object",
         "properties": {
@@ -53,6 +54,7 @@
             "type": ["object", "null"],
             "properties": {
               "at": {"type": "string", "format": "date-time", "description": "With the hub's offset."},
+              "repeat": {"type": ["string", "null"], "enum": ["daily", "weekly", "monthly", "yearly", null], "description": "When it goes off it moves on to the next time (the due date stays); sent_at and devices then tell of the last time while state is saved."},
               "at_ms": {"type": "integer"},
               "state": {"type": "string", "enum": ["saved", "sent", "missed"], "description": "saved: only the time is stored so far. sent: the hub sent a note to the devices online then (it does not learn whether one was shown). missed: no device was online."},
               "sent_at": {"type": ["string", "null"], "format": "date-time"},
@@ -86,7 +88,8 @@
           "due_date": {"type": "string", "description": "YYYY-MM-DD, today or tomorrow."},
           "due_time": {"type": "string", "description": "HH:MM; needs due_date."},
           "my_day": {"type": "string", "description": "YYYY-MM-DD, today or tomorrow."},
-          "reminder_at": {"type": "string", "description": "2026-12-23T09:00 (the hub's time zone) or RFC 3339 with an offset; in the future."}
+          "reminder_at": {"type": "string", "description": "2026-12-23T09:00 (the hub's time zone) or RFC 3339 with an offset; in the future."},
+          "reminder_repeat": {"$ref": "#/components/schemas/Repeat"}
         }
       },
       "TaskChange": {
@@ -100,7 +103,8 @@
           "due_date": {"type": ["string", "null"]},
           "due_time": {"type": ["string", "null"]},
           "my_day": {"type": ["string", "null"]},
-          "reminder_at": {"type": ["string", "null"]}
+          "reminder_at": {"type": ["string", "null"]},
+          "reminder_repeat": {"$ref": "#/components/schemas/Repeat"}
         }
       }
     },
@@ -178,7 +182,7 @@
     },
     "/tasks/{id}/reminder": {
       "parameters": [{"$ref": "#/components/parameters/id"}],
-      "put": {"summary": "Set its reminder", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["at"], "properties": {"at": {"type": "string"}}}}}}, "responses": {"200": {"$ref": "#/components/responses/Written"}, "422": {"$ref": "#/components/responses/Problem"}}},
+      "put": {"summary": "Set its reminder", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["at"], "properties": {"at": {"type": "string"}, "repeat": {"$ref": "#/components/schemas/Repeat"}}}}}}, "responses": {"200": {"$ref": "#/components/responses/Written"}, "422": {"$ref": "#/components/responses/Problem"}}},
       "delete": {"summary": "Take its reminder away", "responses": {"200": {"$ref": "#/components/responses/Written"}}}
     },
     "/tokens": {

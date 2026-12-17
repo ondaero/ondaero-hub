@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.0
+
+- Devices make and rename lists over their socket (`{"t":"list","op":"put"}`), with ids of their own, as for
+  tasks. The hub tells every device of the space.
+- A reminder may repeat daily, weekly, monthly or yearly (`remind_repeat` on the socket, `reminder_repeat` and
+  `repeat` in the API and MCP). When it goes off it moves on to the next time on the hub's wall clock, and the due
+  date stays as it is.
+
 ## 0.8.0
 
 - A tasks API: REST under `/api/v1`, with an OpenAPI description and curl examples in `docs/api.md`.
