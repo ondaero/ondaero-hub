@@ -1,0 +1,19 @@
+# Google identity, device pairing and server selection
+
+Status: local foundation only. No Google OAuth client ID, browser flow or mobile/Desktop Google login is enabled. No Facebook support. Local personal planning does not require a Google identity or a Hub; connecting a Hub is a separate action and must not discard local tasks.
+
+## Client flow
+
+1. Offer **Continue on this device**, **Connect your server**, and **Continue with Google** only where configured. A missing provider route is unavailable, not a fake sign-in success. Move settings to an explicit **Active server** section.
+2. Accept a manually entered HTTPS Hub URL or a parsed Ondaero connection link. Show and verify which server will receive the connection; do not open arbitrary schemes or send Google proof/credentials to an unverified Hub. Existing self-signed devices require the expected pin from a separate trusted source, not the fingerprint merely returned by the URL. No downgrade to plain HTTP and no fallback from one Hub to another without explicit selection.
+3. Keep credentials scoped to the Hub's saved identity, not display name. Switching does not upload local data or reuse previous Hub tokens. Open the appropriate profile after the user confirms, with a separate deliberate import if wanted. Don't delete local tasks or clear other profiles on disconnect.
+4. Desktop uses the system browser with OAuth authorization code, PKCE S256, unpredictable state and a registered desktop client/loopback receiver. For Android use the registered package and production signing certificate through Google's supported native sign-in flow, not embeddable WebView or a desktop redirect hack. Use native registration appropriate to the app distribution. Do not add static client secrets to clients.
+5. Hub must verify Google ID-token signature (rotating Google JWKS and accepted algorithm), exact Google issuer, registered audience (and authorized party if applicable), expiry and unique short-lived challenge nonce. Use only verified canonical issuer + stable Google subject (sub) as identity; email is neither unique identity nor automatic account-link evidence, even when verified. Never accept JWT claims from a raw unverified deserialization or trust a Google token from another client/Hub launch.
+6. Successful Google authentication does NOT grant access to a chosen Hub. Initially require a current enrolled person to explicitly link a new verified identity to that existing person and any new device to use existing invitation/owner approval. No implicit owner creation, profile merging or user enumeration. Unknown Google identity is not enrolled by default.
+7. Preserve Hub-issued MCP OAuth flow/scopes; it is not an interactive Google identity flow. Provider API credentials, device tokens and browser ID tokens stay distinct and are never logged or shown.
+
+Hub migration reserves a Google identity mapping against existing people. The mapping has no network routes and confers no scopes, Hub/device session, space membership, enrollment or owner rights. A new linkage should enforce proof freshness, one-time authorization, unlink/rotation and rollback tests before wiring this table to any endpoint.
+
+Required deployment inputs: organization-controlled OAuth project and consent configuration, Windows/Linux Desktop client registration with explicit redirect strategy, Android application ID and production certificate registration with acceptable verification audiences, trusted HTTPS/pinned Hub endpoint and existing-device enrollment flow. Do not add client IDs or keys until the registrations are confirmed.
+
+Official references: [Google desktop installed-app OAuth](https://developers.google.com/identity/protocols/oauth2/native-app), [Google OpenID Connect](https://developers.google.com/identity/openid-connect/openid-connect), [Android Google sign-in using Credential Manager](https://developer.android.com/identity/sign-in/credential-manager-siwg).

@@ -267,7 +267,7 @@ impl Store {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 6] = [
+const MIGRATIONS: [&str; 7] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -408,6 +408,18 @@ const MIGRATIONS: [&str; 6] = [
         used_ms INTEGER
     );
     CREATE INDEX email_space_invites_issuer ON email_space_invites(invited_by, created_ms);
+    ",
+
+    // 7: reserve a unique binding for future verified external sign-in. No login route reads this yet.
+    "
+    CREATE TABLE external_identity_bindings (
+        issuer TEXT NOT NULL CHECK(issuer='https://accounts.google.com'),
+        subject_digest TEXT NOT NULL CHECK(length(subject_digest)=64 AND subject_digest NOT GLOB '*[^0-9a-f]*'),
+        person_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_ms INTEGER NOT NULL,
+        PRIMARY KEY(issuer,subject_digest),
+        UNIQUE(issuer,person_id)
+    );
     ",
 ];
 
