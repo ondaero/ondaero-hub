@@ -65,6 +65,7 @@ async fn connected(hub: Arc<Hub>, device_id: String, socket: WebSocket) {
         let you = device.public(true);
         let (kind, owner) = (device.kind.clone(), device.is_owner());
         let user = device.user_id.clone();
+        let team = crate::hub::logged(tasks::team_of(st.store.connection(), &user).map_err(crate::hub::db_error));
         st.sockets
             .entry(device_id.clone())
             .or_default()
@@ -84,6 +85,9 @@ async fn connected(hub: Arc<Hub>, device_id: String, socket: WebSocket) {
                 .iter().map(tasks::Task::wire).collect::<Vec<_>>(),
             "lists": crate::hub::logged(tasks::lists_of(st.store.connection(), &user).map_err(crate::hub::db_error))
                 .iter().map(tasks::List::wire).collect::<Vec<_>>(),
+            "me": team["me"],
+            "spaces": team["spaces"],
+            "members": team["members"],
             "media": Value::Object(st.media.iter().map(|(key, value)| (key.clone(), value.clone())).collect()),
             "settings": Value::Object(st.settings.clone()),
             "focus_log": Value::Array(st.focus_log.clone()),

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.10.0
+
+- Tasks can be pinned, and have tags, subtasks (steps) and assignees. A note may be 60,000 characters long.
+  On the socket these merge like the other fields, so older builds wipe nothing. In the API and MCP they can be
+  filtered by.
+- Teams:
+  - shared spaces with owners, editors and viewers (`/api/v1/spaces`, `/api/v1/people`);
+  - devices get `me`, `spaces` and `members`, and `space` and `member` messages;
+  - the newly assigned get a note;
+  - a reminder rings for the assignees, else for whoever set it;
+  - `ondaero-hub device person` gives a device to another person.
+- Files on tasks (`/v1/tasks/{id}/attachments`, `/v1/attachments/{id}`): 25 MB a file, 100 MB a task. Those who
+  may change a task put and remove them; everyone who sees it reads them.
+- Comments on tasks over the socket: `comment` and `comments`.
+- MCP: `list_people`, and the new fields in `create_task`, `update_task` and `list_tasks`.
+- Migration 3. Hubs 0.8 and 0.9 still run on the file and leave the new fields as they are.
+
 ## 0.9.0
 
 - Devices make and rename lists over their socket (`{"t":"list","op":"put"}`), with ids of their own, as for

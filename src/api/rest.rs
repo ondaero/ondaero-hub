@@ -24,6 +24,12 @@ pub fn routes() -> Router<Arc<Api>> {
         .route("/api/v1/openapi.json", get(openapi))
         .route("/api/v1/me", get(me))
         .route("/api/v1/lists", get(lists).post(create_list))
+        .route("/api/v1/people", get(people))
+        .route("/api/v1/spaces", get(spaces).post(create_space))
+        .route(
+            "/api/v1/spaces/{space}/members/{person}",
+            put(set_member).delete(remove_member),
+        )
         .route("/api/v1/tasks", get(list_tasks).post(create_task))
         .route("/api/v1/tasks/{id}", get(get_task).patch(update_task))
         .route("/api/v1/tasks/{id}/complete", post(complete))
@@ -89,6 +95,47 @@ async fn me(State(api): Shared, headers: HeaderMap) -> Answer {
 async fn lists(State(api): Shared, headers: HeaderMap) -> Answer {
     let actor = actor(&api, &headers, Door::Rest)?;
     Ok(reply(StatusCode::OK, &ops::lists(&api, &actor).map_err(fail(&api))?))
+}
+
+async fn people(State(api): Shared, headers: HeaderMap) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest)?;
+    Ok(reply(StatusCode::OK, &ops::people(&api, &actor).map_err(fail(&api))?))
+}
+
+async fn spaces(State(api): Shared, headers: HeaderMap) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest)?;
+    Ok(reply(StatusCode::OK, &ops::spaces(&api, &actor).map_err(fail(&api))?))
+}
+
+async fn create_space(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest)?;
+    let args = body(&bytes)?;
+    Ok(reply(
+        StatusCode::CREATED,
+        &ops::create_space(&api, &actor, &args).map_err(fail(&api))?,
+    ))
+}
+
+async fn set_member(
+    State(api): Shared,
+    headers: HeaderMap,
+    Path((space, person)): Path<(String, String)>,
+    bytes: Bytes,
+) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest)?;
+    let args = body(&bytes)?;
+    let value = ops::set_member(&api, &actor, &space, &person, &args).map_err(fail(&api))?;
+    Ok(reply(StatusCode::OK, &value))
+}
+
+async fn remove_member(
+    State(api): Shared,
+    headers: HeaderMap,
+    Path((space, person)): Path<(String, String)>,
+) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest)?;
+    ops::remove_member(&api, &actor, &space, &person).map_err(fail(&api))?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn create_list(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answer {

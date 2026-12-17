@@ -13,6 +13,8 @@ Usage: ondaero-hub                      run the hub (settings: ONDAERO_HUB_* in 
        ondaero-hub devices              list the devices in the hub's database, as JSON
        ondaero-hub users                list the people
        ondaero-hub user add NAME        a new person, with a space and a list of their own
+       ondaero-hub device person DEVICE PERSON
+                                        the device is that person's from now on (restart the hub after it)
        ondaero-hub token add [--user ID] [--name NAME] [--write] [--days N]
                                         an API/MCP token (it only reads unless --write); shown once
        ondaero-hub tokens               list the tokens (never the tokens themselves)
@@ -57,6 +59,20 @@ fn main() -> ExitCode {
         ["user", "add", name] => with_store(&config, |store| {
             let (user, space, list) = tasks::add_user(store.connection(), name)?;
             Ok(json!({"user_id": user, "space_id": space, "list_id": list}))
+        }),
+        ["device", "person", device, person] => with_store(&config, |store| {
+            if tasks::user_name(store.connection(), person)?.is_none() {
+                return Err(tasks::Error::NotFound("person"));
+            }
+            let changed = store
+                .connection()
+                .execute("UPDATE devices SET user_id = ? WHERE id = ?", [person, device])?;
+            if changed == 0 {
+                return Err(tasks::Error::NotFound("device"));
+            }
+            Ok(
+                json!({"device": device, "person_id": person, "restart": "the running hub learns it when it starts again"}),
+            )
         }),
         ["tokens"] => with_store(&config, |store| {
             Ok(json!({"tokens": tasks::tokens(store.connection(), None)?}))

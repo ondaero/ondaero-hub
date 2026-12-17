@@ -24,7 +24,11 @@ use crate::py::{self, Object};
 use crate::store::{CLOCK_AHEAD_MS, TOMBSTONE_MS, now_ms};
 
 pub const TITLE_MAX: usize = 500;
-pub const NOTE_MAX: usize = 10_000;
+pub const NOTE_MAX: usize = 60_000;
+pub const TAGS_MAX: usize = 20;
+pub const TAG_MAX: usize = 32;
+pub const SUBTASKS_MAX: usize = 100;
+pub const ASSIGNEES_MAX: usize = 50;
 pub const LIST_NAME_MAX: usize = 100;
 pub const PAGE_DEFAULT: usize = 50;
 pub const PAGE_MAX: usize = 200;
@@ -367,6 +371,166 @@ pub fn users(db: &Connection) -> Result<Vec<Value>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+// Teams: who is in which space
+
+/// A person of a space as devices get them: `{space_id, person_id, name, role}`.
+pub fn member_wire(db: &Connection, space: &str, person: &str) -> Result<Option<Value>> {
+    Ok(db
+        .query_row(
+            "SELECT u.name, m.role FROM space_members m JOIN users u ON u.id = m.user_id \
+             WHERE m.space_id = ? AND m.user_id = ?",
+            [space, person],
+            |row| {
+                Ok(
+                    json!({"space_id": space, "person_id": person, "name": row.get::<_, String>(0)?,
+                            "role": row.get::<_, String>(1)?}),
+                )
+            },
+        )
+        .optional()?)
+}
+
+/// Who the person is, their spaces (with their role there) and the people of those spaces: the welcome's `me`,
+/// `spaces` and `members`.
+pub fn team_of(db: &Connection, user: &str) -> Result<Value> {
+    let spaces = spaces(db, user)?;
+    let mut members = Vec::new();
+    for (space, _, _) in &spaces {
+        for person in self::members(db, space)? {
+            members.extend(member_wire(db, space, &person)?);
+        }
+    }
+    Ok(json!({
+        "me": {"person_id": user, "name": user_name(db, user)?.unwrap_or_default()},
+        "spaces": spaces.iter().map(|(id, name, role)| json!({"id": id, "name": name, "role": role.name()}))
+            .collect::<Vec<_>>(),
+        "members": members,
+    }))
+}
+
+/// A space shared by its people, made by the caller (its owner), with a first list of the same name.
+pub fn create_space(db: &Connection, actor: &Actor, name: &str) -> Result<(String, List)> {
+    if !actor.write {
+        return Err(Error::Scope);
+    }
+    let name = py::clean(name, LIST_NAME_MAX);
+    if name.is_empty() {
+        return Err(invalid("name", "a name is needed"));
+    }
+    let now = now_ms();
+    let space = crate::random::id();
+    db.execute(
+        "INSERT INTO spaces (id, name, created_ms) VALUES (?, ?, ?)",
+        params![space, name, now],
+    )?;
+    db.execute(
+        "INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, 'owner')",
+        params![space, actor.user_id],
+    )?;
+    let list = create_list(db, actor, &name, Some(&space))?;
+    Ok((space, list))
+}
+
+/// The caller owns `space` (to change who is in it).
+fn owns(db: &Connection, actor: &Actor, space: &str) -> Result<()> {
+    let role = readable(db, actor, space, "space")?;
+    if !actor.write {
+        return Err(Error::Scope);
+    }
+    if role != Role::Owner {
+        return Err(Error::Forbidden("only the space's owners change who is in it".into()));
+    }
+    Ok(())
+}
+
+fn owners(db: &Connection, space: &str) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT COUNT(*) FROM space_members WHERE space_id = ? AND role = 'owner'",
+        [space],
+        |row| row.get(0),
+    )?)
+}
+
+/// Puts a person in a space with a role, or changes their role there: whether they are new to it.
+pub fn set_member(db: &Connection, actor: &Actor, space: &str, person: &str, role_name: &str) -> Result<bool> {
+    owns(db, actor, space)?;
+    let role = match role_name {
+        "owner" | "editor" | "viewer" => role_name,
+        _ => return Err(invalid("role", "owner, editor or viewer")),
+    };
+    if user_name(db, person)?.is_none() {
+        return Err(Error::NotFound("person"));
+    }
+    let before = self::role(db, person, space)?;
+    if before == Some(Role::Owner) && role != "owner" && owners(db, space)? == 1 {
+        return Err(invalid("role", "a space keeps at least one owner"));
+    }
+    db.execute(
+        "INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, ?) \
+         ON CONFLICT(space_id, user_id) DO UPDATE SET role = excluded.role",
+        params![space, person, role],
+    )?;
+    Ok(before.is_none())
+}
+
+/// Takes a person out of a space (an owner does it, or they leave): the tasks that had them assigned, as they
+/// are now.
+pub fn remove_member(db: &Connection, actor: &Actor, space: &str, person: &str) -> Result<Vec<Task>> {
+    if person != actor.user_id {
+        owns(db, actor, space)?;
+    } else {
+        readable(db, actor, space, "space")?;
+        if !actor.write {
+            return Err(Error::Scope);
+        }
+    }
+    let role = self::role(db, person, space)?.ok_or(Error::NotFound("member"))?;
+    if role == Role::Owner && owners(db, space)? == 1 {
+        return Err(invalid("person_id", "a space keeps at least one owner"));
+    }
+    if is_personal(db, space, person)? {
+        return Err(invalid("person_id", "a person keeps their own space"));
+    }
+    db.execute(
+        "DELETE FROM space_members WHERE space_id = ? AND user_id = ?",
+        params![space, person],
+    )?;
+    let mut changed = Vec::new();
+    for mut task in tasks_in_space(db, space)? {
+        if task.assignees.iter().any(|assigned| assigned == person) {
+            task.assignees.retain(|assigned| assigned != person);
+            task.touched();
+            save(db, &task)?;
+            changed.push(task);
+        }
+    }
+    Ok(changed)
+}
+
+/// A space of the person's own (made with them, with a default list) that they own.
+fn is_personal(db: &Connection, space: &str, person: &str) -> Result<bool> {
+    let defaults: i64 = db.query_row(
+        "SELECT COUNT(*) FROM lists WHERE space_id = ? AND is_default = 1",
+        [space],
+        |row| row.get(0),
+    )?;
+    Ok(defaults > 0 && self::role(db, person, space)? == Some(Role::Owner))
+}
+
+fn tasks_in_space(db: &Connection, space: &str) -> Result<Vec<Task>> {
+    let mut query = db.prepare("SELECT * FROM tasks WHERE space_id = ? AND deleted = 0")?;
+    Ok(query.query_map([space], task_of)?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Everyone on this hub (to put in a space): `{id, name}`.
+pub fn people(db: &Connection) -> Result<Vec<Value>> {
+    let mut query = db.prepare("SELECT id, name FROM users ORDER BY created_ms, rowid")?;
+    let rows = query.query_map([], |row| {
+        Ok(json!({"id": row.get::<_, String>(0)?, "name": row.get::<_, String>(1)?}))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 // Lists
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -517,6 +681,16 @@ pub struct Task {
     pub remind_sent_ms: Option<i64>,
     /// To how many devices the reminder went out.
     pub remind_devices: Option<i64>,
+    /// Who set the reminder: whom it rings for when nobody is assigned.
+    pub remind_by: Option<String>,
+    pub pinned: bool,
+    pub tags: Vec<String>,
+    /// `{id, title, done, position}` each, as `clean_subtasks` keeps them.
+    pub subtasks: Vec<Value>,
+    /// People of the task's space who may change it.
+    pub assignees: Vec<String>,
+    /// `{id, name, size, mime, created_ms, by}` each: kept by the hub, never put by a device.
+    pub attachments: Vec<Value>,
     pub version: i64,
 }
 
@@ -537,6 +711,25 @@ fn text_column(row: &Row, name: &str) -> rusqlite::Result<Option<String>> {
         ValueRef::Integer(value) => Some(value.to_string()),
         ValueRef::Real(value) => Some(value.to_string()),
     })
+}
+
+/// A JSON array kept as text (none, or not one: empty).
+fn json_column(row: &Row, name: &str) -> rusqlite::Result<Vec<Value>> {
+    Ok(match text_column(row, name)?.map(|text| serde_json::from_str(&text)) {
+        Some(Ok(Value::Array(items))) => items,
+        _ => Vec::new(),
+    })
+}
+
+fn string_column(row: &Row, name: &str) -> rusqlite::Result<Vec<String>> {
+    Ok(json_column(row, name)?
+        .into_iter()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect())
+}
+
+fn json_text(items: impl Into<Value>) -> String {
+    items.into().to_string()
 }
 
 fn task_of(row: &Row) -> rusqlite::Result<Task> {
@@ -560,6 +753,12 @@ fn task_of(row: &Row) -> rusqlite::Result<Task> {
         remind_repeat: text_column(row, "remind_repeat")?,
         remind_sent_ms: int_column(row, "remind_sent_ms")?,
         remind_devices: int_column(row, "remind_devices")?,
+        remind_by: text_column(row, "remind_by")?,
+        pinned: int_column(row, "pinned")?.unwrap_or(0) != 0,
+        tags: string_column(row, "tags")?,
+        subtasks: json_column(row, "subtasks")?,
+        assignees: string_column(row, "assignees")?,
+        attachments: json_column(row, "attachments")?,
         version: int_column(row, "version")?.unwrap_or(1),
     })
 }
@@ -577,13 +776,16 @@ fn save(db: &Connection, task: &Task) -> Result<()> {
     db.execute(
         "INSERT INTO tasks (id, title, done, done_at_ms, created_ms, updated_ms, deleted, due_ms, list_id, space_id, \
          created_by, note, due_date, due_time, plan_day, remind_at_ms, remind_sent_ms, remind_devices, version, \
-         remind_repeat) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET \
+         remind_repeat, remind_by, pinned, tags, subtasks, assignees, attachments) \
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET \
          title = excluded.title, done = excluded.done, done_at_ms = excluded.done_at_ms, \
          updated_ms = excluded.updated_ms, deleted = 0, due_ms = excluded.due_ms, list_id = excluded.list_id, \
          space_id = excluded.space_id, note = excluded.note, due_date = excluded.due_date, \
          due_time = excluded.due_time, plan_day = excluded.plan_day, remind_at_ms = excluded.remind_at_ms, \
          remind_sent_ms = excluded.remind_sent_ms, remind_devices = excluded.remind_devices, version = excluded.version, \
-         remind_repeat = excluded.remind_repeat",
+         remind_repeat = excluded.remind_repeat, remind_by = excluded.remind_by, pinned = excluded.pinned, \
+         tags = excluded.tags, subtasks = excluded.subtasks, assignees = excluded.assignees, \
+         attachments = excluded.attachments",
         params![
             task.id,
             task.title,
@@ -604,6 +806,12 @@ fn save(db: &Connection, task: &Task) -> Result<()> {
             task.remind_devices,
             task.version,
             task.remind_repeat,
+            task.remind_by,
+            i64::from(task.pinned),
+            json_text(task.tags.clone()),
+            json_text(task.subtasks.clone()),
+            json_text(task.assignees.clone()),
+            json_text(task.attachments.clone()),
         ],
     )?;
     Ok(())
@@ -627,6 +835,11 @@ impl Task {
             "plan_day": self.plan_day,
             "remind_at_ms": self.remind_at_ms,
             "remind_repeat": self.remind_repeat,
+            "pinned": self.pinned,
+            "tags": self.tags,
+            "subtasks": self.subtasks,
+            "assignee_ids": self.assignees,
+            "attachments": self.attachments,
             "version": self.version,
         })
     }
@@ -663,6 +876,11 @@ impl Task {
             "due": self.due_date.as_ref().map(|date| json!({"date": date, "time": self.due_time})),
             "my_day": self.plan_day,
             "reminder": reminder,
+            "pinned": self.pinned,
+            "tags": self.tags,
+            "subtasks": self.subtasks,
+            "assignee_ids": self.assignees,
+            "attachments": self.attachments,
             "created_at": utc(self.created_ms),
             "updated_at": utc(self.updated_ms),
             "version": self.version,
@@ -733,6 +951,11 @@ pub struct Query {
     pub my_day: Option<String>,
     /// In the title or the note, letter case aside.
     pub text: Option<String>,
+    /// Only those with this tag (letter case aside).
+    pub tag: Option<String>,
+    pub pinned: Option<bool>,
+    /// Only those assigned to this person (`me`: the caller).
+    pub assignee: Option<String>,
     /// `created` (the default) or `due`.
     pub sort: Option<String>,
     pub limit: Option<usize>,
@@ -825,6 +1048,19 @@ pub fn list_tasks(db: &Connection, actor: &Actor, clock: &Clock, query: &Query) 
         })
         .filter(|task| my_day.as_ref().is_none_or(|day| task.plan_day.as_ref() == Some(day)))
         .filter(|task| {
+            query.tag.as_ref().is_none_or(|tag| {
+                let tag = tag.trim().to_lowercase();
+                task.tags.iter().any(|kept| kept.to_lowercase() == tag)
+            })
+        })
+        .filter(|task| query.pinned.is_none_or(|pinned| task.pinned == pinned))
+        .filter(|task| {
+            query.assignee.as_ref().is_none_or(|person| {
+                let person = if person == "me" { &actor.user_id } else { person };
+                task.assignees.contains(person)
+            })
+        })
+        .filter(|task| {
             text.as_ref()
                 .is_none_or(|text| task.title.to_lowercase().contains(text) || task.note.to_lowercase().contains(text))
         })
@@ -860,6 +1096,10 @@ pub struct NewTask {
     pub my_day: Option<String>,
     pub reminder_at: Option<String>,
     pub reminder_repeat: Option<String>,
+    pub pinned: bool,
+    pub tags: Option<Value>,
+    pub subtasks: Option<Value>,
+    pub assignees: Option<Value>,
 }
 
 impl NewTask {
@@ -872,7 +1112,11 @@ impl NewTask {
             self.due_time,
             self.my_day,
             self.reminder_at,
-            self.reminder_repeat
+            self.reminder_repeat,
+            self.pinned,
+            self.tags,
+            self.subtasks,
+            self.assignees
         ])
         .to_string();
         hex::encode(sha256(&SHA256, text.as_bytes()))
@@ -986,11 +1230,24 @@ pub fn create_task(db: &Connection, actor: &Actor, clock: &Clock, new: &NewTask,
         created_ms: now,
         updated_ms: now,
         list_id: list.id,
-        space_id: list.space_id,
+        space_id: list.space_id.clone(),
         created_by: actor.user_id.clone(),
         plan_day,
+        remind_by: remind_at_ms.map(|_| actor.user_id.clone()),
         remind_at_ms,
         remind_repeat,
+        pinned: new.pinned,
+        tags: new.tags.as_ref().map(tags_field).transpose()?.unwrap_or_default(),
+        subtasks: new
+            .subtasks
+            .as_ref()
+            .map(subtasks_field)
+            .transpose()?
+            .unwrap_or_default(),
+        assignees: match &new.assignees {
+            Some(value) => assignees_field(db, &list.space_id, value)?,
+            None => Vec::new(),
+        },
         version: 1,
         ..Task::default()
     };
@@ -1058,6 +1315,11 @@ pub struct Patch {
     pub my_day: Change<String>,
     pub reminder_at: Change<String>,
     pub reminder_repeat: Change<String>,
+    pub pinned: Option<bool>,
+    /// Each as given; `null` clears.
+    pub tags: Option<Value>,
+    pub subtasks: Option<Value>,
+    pub assignees: Option<Value>,
 }
 
 pub struct Changed {
@@ -1066,24 +1328,134 @@ pub struct Changed {
     pub same: bool,
     /// Its list moved it to another space: the devices of the old one are told it is gone there.
     pub left_space: Option<String>,
+    /// People newly assigned to it: their devices get a note.
+    pub assigned: Vec<String>,
+    /// Who changed it.
+    pub by: String,
 }
 
-fn finish(db: &Connection, before: &Task, mut task: Task) -> Result<Changed> {
-    if task == *before {
-        return Ok(Changed {
+impl Changed {
+    /// `task` as it is after `before` (none: it is new), changed by `by`.
+    pub fn of(before: Option<&Task>, task: Task, by: &str) -> Changed {
+        let left_space = before
+            .filter(|before| before.space_id != task.space_id)
+            .map(|before| before.space_id.clone());
+        let assigned = task
+            .assignees
+            .iter()
+            .filter(|person| before.is_none_or(|before| !before.assignees.contains(person)) && *person != by)
+            .cloned()
+            .collect();
+        Changed {
             task,
-            same: true,
-            left_space: None,
-        });
+            same: false,
+            left_space,
+            assigned,
+            by: by.into(),
+        }
     }
+}
+
+fn finish(db: &Connection, actor: &Actor, before: &Task, mut task: Task) -> Result<Changed> {
+    if task == *before {
+        let mut changed = Changed::of(Some(before), task, &actor.user_id);
+        changed.same = true;
+        changed.assigned.clear();
+        return Ok(changed);
+    }
+    task.assignees = keep_assignees(db, &task.space_id, &task.assignees)?;
     task.touched();
     save(db, &task)?;
-    let left_space = (task.space_id != before.space_id).then(|| before.space_id.clone());
-    Ok(Changed {
-        task,
-        same: false,
-        left_space,
-    })
+    Ok(Changed::of(Some(before), task, &actor.user_id))
+}
+
+/// Of `people`, those who may change tasks in `space` (each once, at most `ASSIGNEES_MAX`).
+fn keep_assignees(db: &Connection, space: &str, people: &[String]) -> Result<Vec<String>> {
+    let mut kept: Vec<String> = Vec::new();
+    for person in people {
+        if kept.len() < ASSIGNEES_MAX && !kept.contains(person) && role(db, person, space)?.is_some_and(Role::writes) {
+            kept.push(person.clone());
+        }
+    }
+    Ok(kept)
+}
+
+/// Tags as kept: trimmed, at most `TAG_MAX` characters, none empty or twice (letter case aside), at most
+/// `TAGS_MAX`. Null: none. Not a list: `None`.
+pub fn clean_tags(value: &Value) -> Option<Vec<String>> {
+    let items = match value {
+        Value::Null => return Some(Vec::new()),
+        Value::Array(items) => items,
+        _ => return None,
+    };
+    let mut tags: Vec<String> = Vec::new();
+    for tag in items
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|text| py::clean(text, TAG_MAX))
+    {
+        let lower = tag.to_lowercase();
+        if !tag.is_empty() && tags.len() < TAGS_MAX && !tags.iter().any(|kept| kept.to_lowercase() == lower) {
+            tags.push(tag);
+        }
+    }
+    Some(tags)
+}
+
+/// Subtasks as kept: `{id, title, done, position}`, each with an id (the client's) and a title, each id once, at
+/// most `SUBTASKS_MAX`. Null: none. Not a list: `None`.
+pub fn clean_subtasks(value: &Value) -> Option<Vec<Value>> {
+    let items = match value {
+        Value::Null => return Some(Vec::new()),
+        Value::Array(items) => items,
+        _ => return None,
+    };
+    let mut kept: Vec<Value> = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let Some(item) = item.as_object() else { continue };
+        let id = py::cut(&py::text_of(item, "id", ""), 64);
+        let title = py::clean(&py::text_of(item, "title", ""), TITLE_MAX);
+        if id.is_empty() || title.is_empty() || kept.iter().any(|sub| sub["id"] == id.as_str()) {
+            continue;
+        }
+        if kept.len() == SUBTASKS_MAX {
+            break;
+        }
+        let position = py::int(item.get("position")).unwrap_or(index as i64);
+        kept.push(json!({"id": id, "title": title, "done": py::truthy_of(item, "done"), "position": position}));
+    }
+    Some(kept)
+}
+
+fn tags_field(value: &Value) -> Result<Vec<String>> {
+    clean_tags(value).ok_or_else(|| invalid("tags", "a list of texts, or null"))
+}
+
+fn subtasks_field(value: &Value) -> Result<Vec<Value>> {
+    clean_subtasks(value).ok_or_else(|| invalid("subtasks", "a list of {id, title, done, position}, or null"))
+}
+
+/// People to assign, each of whom must be able to change tasks in `space`.
+fn assignees_field(db: &Connection, space: &str, value: &Value) -> Result<Vec<String>> {
+    let people = person_ids(value).ok_or_else(|| invalid("assignee_ids", "a list of person ids, or null"))?;
+    let kept = keep_assignees(db, space, &people)?;
+    match people.iter().find(|person| !kept.contains(person)) {
+        Some(person) if kept.len() < ASSIGNEES_MAX => Err(invalid(
+            "assignee_ids",
+            format!("{person} is not a person who may change tasks in this space"),
+        )),
+        Some(_) => Err(invalid("assignee_ids", format!("at most {ASSIGNEES_MAX}"))),
+        None => Ok(kept),
+    }
+}
+
+/// Person ids as given (strings only). Null: none. Not a list: `None`.
+pub fn person_ids(value: &Value) -> Option<Vec<String>> {
+    match value {
+        Value::Null => Some(Vec::new()),
+        Value::Array(items) => Some(items.iter().filter_map(Value::as_str).map(str::to_string).collect()),
+        _ => None,
+    }
 }
 
 pub fn update_task(
@@ -1138,7 +1510,7 @@ pub fn update_task(
     match &patch.reminder_at {
         Change::Keep => {}
         Change::Clear => clear_reminder(&mut task),
-        Change::Set(text) => set_reminder_at(&mut task, reminder(clock, text)?),
+        Change::Set(text) => set_reminder_at(&mut task, reminder(clock, text)?, &actor.user_id),
     }
     match &patch.reminder_repeat {
         Change::Keep => {}
@@ -1148,19 +1520,33 @@ pub fn update_task(
     if task.remind_repeat.is_some() && task.remind_at_ms.is_none() {
         return Err(invalid("reminder_repeat", "a repeat needs a reminder"));
     }
-    finish(db, &before, task)
+    if let Some(pinned) = patch.pinned {
+        task.pinned = pinned;
+    }
+    if let Some(tags) = &patch.tags {
+        task.tags = tags_field(tags)?;
+    }
+    if let Some(subtasks) = &patch.subtasks {
+        task.subtasks = subtasks_field(subtasks)?;
+    }
+    if let Some(assignees) = &patch.assignees {
+        task.assignees = assignees_field(db, &task.space_id, assignees)?;
+    }
+    finish(db, actor, &before, task)
 }
 
 fn clear_reminder(task: &mut Task) {
     task.remind_at_ms = None;
+    task.remind_by = None;
     task.remind_repeat = None;
     task.remind_sent_ms = None;
     task.remind_devices = None;
 }
 
-fn set_reminder_at(task: &mut Task, at: i64) {
+fn set_reminder_at(task: &mut Task, at: i64, by: &str) {
     if task.remind_at_ms != Some(at) {
         task.remind_at_ms = Some(at);
+        task.remind_by = Some(by.into());
         task.remind_sent_ms = None;
         task.remind_devices = None;
     }
@@ -1174,7 +1560,7 @@ pub fn set_done(db: &Connection, actor: &Actor, id: &str, done: bool) -> Result<
         task.done = done;
         task.done_at_ms = done.then(now_ms);
     }
-    finish(db, &before, task)
+    finish(db, actor, &before, task)
 }
 
 /// Plans it for a day ("My day" on that date), or for none.
@@ -1182,7 +1568,7 @@ pub fn set_my_day(db: &Connection, actor: &Actor, clock: &Clock, id: &str, day: 
     let before = task_to_change(db, actor, id)?;
     let mut task = before.clone();
     task.plan_day = date_field(clock, "date", day)?;
-    finish(db, &before, task)
+    finish(db, actor, &before, task)
 }
 
 /// Sets its reminder to a moment, or takes it away (and its repeat with it). `repeat` left as it is keeps the one it has.
@@ -1205,6 +1591,7 @@ pub fn set_reminder(
                     "a future moment as 2026-12-23T09:00 (the hub's time zone) or with an offset",
                 )
             })?,
+            &actor.user_id,
         ),
         None => clear_reminder(&mut task),
     }
@@ -1215,7 +1602,7 @@ pub fn set_reminder(
             Change::Set(text) => task.remind_repeat = repeat_field(Some(text))?,
         }
     }
-    finish(db, &before, task)
+    finish(db, actor, &before, task)
 }
 
 /// The reminder due at `at` went out, at `now`, to `devices` devices. A repeating one moves on to its next time
@@ -1252,6 +1639,30 @@ pub fn reminded(
     Ok(Some(task))
 }
 
+/// Whom a task's reminder rings for: its assignees; with none, whoever set the reminder (for a reminder at the due
+/// time: whoever made the task); if they have left the space, all its people.
+pub fn reminded_people(db: &Connection, task: &Task) -> Result<Vec<String>> {
+    let members = members(db, &task.space_id)?;
+    let assigned: Vec<String> = task
+        .assignees
+        .iter()
+        .filter(|person| members.contains(person))
+        .cloned()
+        .collect();
+    if !assigned.is_empty() {
+        return Ok(assigned);
+    }
+    let setter = if task.remind_at_ms.is_some() {
+        task.remind_by.as_ref()
+    } else {
+        Some(&task.created_by)
+    };
+    Ok(match setter {
+        Some(person) if members.contains(person) => vec![person.clone()],
+        _ => members,
+    })
+}
+
 /// Open tasks to be reminded of after `after`, the soonest first.
 pub fn reminders_after(db: &Connection, after: i64) -> Result<Vec<(i64, Task)>> {
     let mut query = db.prepare(
@@ -1278,7 +1689,7 @@ pub fn reminders_after(db: &Connection, after: i64) -> Result<Vec<(i64, Task)>> 
 
 /// A put from a device of `user`: kept if it is newer than what is kept and the person may change it there.
 /// Fields it does not carry stay as they are (a device from before lists keeps a task's list, note and day).
-pub fn device_put(db: &Connection, user: &str, clock: &Clock, put: &Object) -> Result<Option<(Task, Option<String>)>> {
+pub fn device_put(db: &Connection, user: &str, clock: &Clock, put: &Object) -> Result<Option<Changed>> {
     let id = py::cut(&py::text_of(put, "id", ""), 64);
     let title = py::clean(&py::text_of(put, "title", ""), TITLE_MAX);
     if id.is_empty() || title.is_empty() {
@@ -1365,7 +1776,7 @@ pub fn device_put(db: &Connection, user: &str, clock: &Clock, put: &Object) -> R
     }
     if put.contains_key("remind_at_ms") {
         match py::int(put.get("remind_at_ms")).filter(|at| *at > 0) {
-            Some(at) => set_reminder_at(&mut task, at),
+            Some(at) => set_reminder_at(&mut task, at, user),
             None => clear_reminder(&mut task),
         }
     }
@@ -1382,13 +1793,24 @@ pub fn device_put(db: &Connection, user: &str, clock: &Clock, put: &Object) -> R
     if task.remind_at_ms.is_none() {
         task.remind_repeat = None;
     }
+    if let Some(pinned) = put.get("pinned") {
+        task.pinned = py::truthy(pinned);
+    }
+    if let Some(tags) = put.get("tags").and_then(clean_tags) {
+        task.tags = tags;
+    }
+    if let Some(subtasks) = put.get("subtasks").and_then(clean_subtasks) {
+        task.subtasks = subtasks;
+    }
+    if let Some(people) = put.get("assignee_ids").and_then(person_ids) {
+        task.assignees = people;
+    }
+    // Those who may not change tasks here (any more) are dropped without a word.
+    task.assignees = keep_assignees(db, &task.space_id, &task.assignees)?;
     task.version += 1;
     task.updated_ms = updated;
     save(db, &task)?;
-    let left = before
-        .filter(|before| before.space_id != task.space_id)
-        .map(|before| before.space_id);
-    Ok(Some((task, left)))
+    Ok(Some(Changed::of(before.as_ref(), task, user)))
 }
 
 /// A delete from a device of `user`: the space the task was in, if it was deleted.
@@ -1464,6 +1886,197 @@ pub fn device_list_put(db: &Connection, user: &str, put: &Object) -> Result<Opti
         params![list.id, list.space_id, list.name, list.position, now, list.updated_ms],
     )?;
     Ok(Some(list))
+}
+
+// Attachments: files on a task, kept by the hub (the bytes in its data folder, under the attachment's id)
+
+pub const ATTACHMENT_MAX: u64 = 25 * 1024 * 1024;
+pub const TASK_ATTACHMENTS_MAX: u64 = 100 * 1024 * 1024;
+pub const ATTACHMENTS_TOTAL: u64 = 2 * 1024 * 1024 * 1024;
+
+/// How much more may be put on the task by `user` (who must be able to change it): the least of one file's
+/// limit, the task's room and the hub's.
+pub fn attachment_room(db: &Connection, user: &str, task_id: &str) -> Result<u64> {
+    let task = get_task(db, &device_actor(user), task_id)?;
+    if !role(db, user, &task.space_id)?.is_some_and(Role::writes) {
+        return Err(Error::Forbidden("you only view this task's space".into()));
+    }
+    let sum = |sql: &str, key: &str| -> Result<u64> {
+        Ok(db.query_row(sql, [key], |row| row.get::<_, i64>(0))?.max(0) as u64)
+    };
+    let on_task = sum(
+        "SELECT COALESCE(SUM(size), 0) FROM attachments WHERE task_id = ?",
+        task_id,
+    )?;
+    let on_hub = db
+        .query_row("SELECT COALESCE(SUM(size), 0) FROM attachments", [], |row| {
+            row.get::<_, i64>(0)
+        })?
+        .max(0) as u64;
+    Ok(ATTACHMENT_MAX
+        .min(TASK_ATTACHMENTS_MAX.saturating_sub(on_task))
+        .min(ATTACHMENTS_TOTAL.saturating_sub(on_hub)))
+}
+
+/// A file put on a task (its bytes already kept under `id`): the task as it is now.
+pub fn add_attachment(
+    db: &Connection,
+    user: &str,
+    task_id: &str,
+    id: &str,
+    name: &str,
+    size: u64,
+    mime: &str,
+) -> Result<Changed> {
+    let actor = device_actor(user);
+    let before = task_to_change(db, &actor, task_id)?;
+    let now = now_ms();
+    db.execute(
+        "INSERT INTO attachments (id, task_id, name, size, mime, created_ms, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        params![id, task_id, name, size as i64, mime, now, user],
+    )?;
+    let mut task = before.clone();
+    task.attachments
+        .push(json!({"id": id, "name": name, "size": size, "mime": mime, "created_ms": now, "by": user}));
+    finish(db, &actor, &before, task)
+}
+
+/// An attachment `user` may read: its task's id, name and type.
+pub fn attachment_of(db: &Connection, user: &str, id: &str) -> Result<(String, String, String)> {
+    let found: Option<(String, String, String)> = db
+        .query_row(
+            "SELECT task_id, name, mime FROM attachments WHERE id = ?",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let (task_id, name, mime) = found.ok_or(Error::NotFound("attachment"))?;
+    get_task(db, &device_actor(user), &task_id).map_err(|_| Error::NotFound("attachment"))?;
+    Ok((task_id, name, mime))
+}
+
+/// Takes an attachment off its task (by someone who may change the task): the task as it is now.
+pub fn remove_attachment(db: &Connection, user: &str, id: &str) -> Result<Changed> {
+    let (task_id, _, _) = attachment_of(db, user, id)?;
+    let actor = device_actor(user);
+    let before = task_to_change(db, &actor, &task_id)?;
+    db.execute("DELETE FROM attachments WHERE id = ?", [id])?;
+    let mut task = before.clone();
+    task.attachments.retain(|attachment| attachment["id"] != id);
+    finish(db, &actor, &before, task)
+}
+
+/// A device acts for its person, reading and writing.
+fn device_actor(user: &str) -> Actor {
+    Actor {
+        user_id: user.into(),
+        write: true,
+        principal: String::new(),
+    }
+}
+
+// Comments on a task: anyone who may change it writes them; everyone who sees it reads them
+
+pub const COMMENT_MAX: usize = 10_000;
+
+fn comment_wire(db: &Connection, id: &str) -> Result<Option<Value>> {
+    Ok(db
+        .query_row(
+            "SELECT c.id, c.task_id, c.text, c.created_by, COALESCE(u.name, ''), c.created_ms, c.updated_ms \
+             FROM comments c LEFT JOIN users u ON u.id = c.created_by WHERE c.id = ? AND c.deleted = 0",
+            [id],
+            |row| {
+                Ok(
+                    json!({"id": row.get::<_, String>(0)?, "task_id": row.get::<_, String>(1)?,
+                          "text": row.get::<_, String>(2)?, "by": row.get::<_, String>(3)?,
+                          "by_name": row.get::<_, String>(4)?, "created_ms": row.get::<_, i64>(5)?,
+                          "updated_ms": row.get::<_, i64>(6)?}),
+                )
+            },
+        )
+        .optional()?)
+}
+
+/// A comment made or edited on a device of `user` (the device makes its id): the comment as kept and its task's
+/// space, or `None` if it is not theirs to write (a task they only view, someone else's comment, an older edit).
+pub fn comment_put(db: &Connection, user: &str, put: &Object) -> Result<Option<(Value, String)>> {
+    let id = py::cut(&py::text_of(put, "id", ""), 64);
+    let text = py::clean(&py::text_of(put, "text", ""), COMMENT_MAX);
+    if id.is_empty() || text.is_empty() {
+        return Ok(None);
+    }
+    let now = now_ms();
+    let updated = py::int_or(put, "updated_ms", now).min(now + CLOCK_AHEAD_MS);
+    let kept: Option<(String, String, i64, i64)> = db
+        .query_row(
+            "SELECT task_id, created_by, updated_ms, deleted FROM comments WHERE id = ?",
+            [&id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let task_id = match &kept {
+        Some((task_id, _, _, _)) => task_id.clone(),
+        None => py::text_of(put, "task_id", ""),
+    };
+    let Ok(task) = task_to_change(db, &device_actor(user), &task_id) else {
+        return Ok(None);
+    };
+    match kept {
+        Some((_, by, at, deleted)) => {
+            if by != user || deleted != 0 || at >= updated {
+                return Ok(None);
+            }
+            db.execute(
+                "UPDATE comments SET text = ?, updated_ms = ? WHERE id = ?",
+                params![text, updated, id],
+            )?;
+        }
+        None => {
+            let created = py::int_or(put, "created_ms", updated).min(updated);
+            db.execute(
+                "INSERT INTO comments (id, task_id, created_by, text, created_ms, updated_ms) VALUES (?, ?, ?, ?, ?, ?)",
+                params![id, task_id, user, text, created, updated],
+            )?;
+        }
+    }
+    Ok(comment_wire(db, &id)?.map(|comment| (comment, task.space_id)))
+}
+
+/// Deletes a comment of `user`'s own: its task and the task's space.
+pub fn comment_delete(db: &Connection, user: &str, id: &str) -> Result<Option<(String, String)>> {
+    let kept: Option<String> = db
+        .query_row(
+            "SELECT task_id FROM comments WHERE id = ? AND created_by = ? AND deleted = 0",
+            [id, user],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(task_id) = kept else { return Ok(None) };
+    let Ok(task) = task_to_change(db, &device_actor(user), &task_id) else {
+        return Ok(None);
+    };
+    db.execute(
+        "UPDATE comments SET deleted = 1, updated_ms = ? WHERE id = ?",
+        params![now_ms(), id],
+    )?;
+    Ok(Some((task_id, task.space_id)))
+}
+
+/// The comments on a task `user` sees, the oldest first (`None`: no such task for them).
+pub fn comments_of(db: &Connection, user: &str, task_id: &str) -> Result<Option<Vec<Value>>> {
+    if get_task(db, &device_actor(user), task_id).is_err() {
+        return Ok(None);
+    }
+    let mut query =
+        db.prepare("SELECT id FROM comments WHERE task_id = ? AND deleted = 0 ORDER BY created_ms, rowid LIMIT 1000")?;
+    let ids: Vec<String> = query
+        .query_map([task_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut items = Vec::new();
+    for id in ids {
+        items.extend(comment_wire(db, &id)?);
+    }
+    Ok(Some(items))
 }
 
 // API tokens

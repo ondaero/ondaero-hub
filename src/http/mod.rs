@@ -16,6 +16,7 @@ use serde_json::Value;
 use crate::hub::Hub;
 use crate::py::{self, Object};
 
+mod attachments;
 mod files;
 mod legacy;
 mod v1;
@@ -33,6 +34,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .merge(v1::routes())
         .merge(ws::routes())
         .merge(files::routes())
+        .merge(attachments::routes())
         .merge(legacy::routes())
         .fallback(|| async { Failure::status(StatusCode::NOT_FOUND) })
         .layer(DefaultBodyLimit::max(BODY_MAX))

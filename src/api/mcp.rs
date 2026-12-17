@@ -241,6 +241,24 @@ fn nullable(description: &str) -> Value {
     json!({"type": ["string", "null"], "description": description})
 }
 
+fn tags() -> Value {
+    json!({"type": ["array", "null"], "items": {"type": "string", "maxLength": tasks::TAG_MAX}, "maxItems": tasks::TAGS_MAX,
+           "description": "All its tags (this list replaces the ones it has; null: none)."})
+}
+
+fn subtasks() -> Value {
+    json!({"type": ["array", "null"], "maxItems": tasks::SUBTASKS_MAX,
+           "items": {"type": "object", "required": ["id", "title"], "properties": {
+               "id": {"type": "string", "description": "Your id for the step (keep it when you change the step)."},
+               "title": {"type": "string"}, "done": {"type": "boolean"}, "position": {"type": "integer"}}},
+           "description": "All its steps (this list replaces the ones it has; null: none)."})
+}
+
+fn assignees() -> Value {
+    json!({"type": ["array", "null"], "items": {"type": "string"},
+           "description": "Person ids (from list_people) of people who may change tasks in its space; this list replaces the ones assigned; null: nobody."})
+}
+
 fn repeat() -> Value {
     json!({"type": ["string", "null"], "enum": ["daily", "weekly", "monthly", "yearly", null],
            "description": "The reminder repeats: when it goes off it moves on to the next day, week, month or year (the due date stays). Null: once."})
@@ -273,12 +291,22 @@ fn tools() -> Vec<Value> {
                     "due_to": string(&format!("Due on or before this date. {DATE}")),
                     "my_day": string(&format!("Only those in My day of this date. {DATE}")),
                     "query": string("Text in the title or the note, letter case aside."),
+                    "tag": string("Only those with this tag."),
+                    "pinned": {"type": "boolean", "description": "Only pinned ones (true) or only the others (false)."},
+                    "assignee": string("Only those assigned to this person id, or 'me'."),
                     "sort": {"type": "string", "enum": ["created", "due"], "description": "By creation (the default) or by due date."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": tasks::PAGE_MAX, "description": "At most this many (default 50)."},
                     "cursor": string("next_cursor of the page before."),
                 },
                 "additionalProperties": false,
             },
+            "annotations": read,
+        }),
+        json!({
+            "name": "list_people",
+            "title": "Who is in my spaces",
+            "description": "The person you act for (me), the spaces they are in with their role, and the people of those spaces with theirs: the ids assignee_ids takes.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
             "annotations": read,
         }),
         json!({
@@ -304,6 +332,10 @@ fn tools() -> Vec<Value> {
                     "my_day": string(&format!("Put it in My day of this date. {DATE}")),
                     "reminder_at": string("A reminder at this moment: 2026-12-23T09:00 (the hub's time zone) or with an offset."),
                     "reminder_repeat": repeat(),
+                    "pinned": {"type": "boolean", "description": "Pinned: it stays in My day day after day."},
+                    "tags": tags(),
+                    "subtasks": subtasks(),
+                    "assignee_ids": assignees(),
                     "request_id": string("Your id for this request: the same one again gives back the same task."),
                 },
                 "required": ["title"],
@@ -328,6 +360,10 @@ fn tools() -> Vec<Value> {
                     "my_day": nullable(&format!("My day of this date, or null. {DATE}")),
                     "reminder_at": nullable("A reminder moment, or null."),
                     "reminder_repeat": repeat(),
+                    "pinned": {"type": "boolean", "description": "Pin or unpin it."},
+                    "tags": tags(),
+                    "subtasks": subtasks(),
+                    "assignee_ids": assignees(),
                 },
                 "required": ["task_id", "expected_version"],
                 "additionalProperties": false,
@@ -391,6 +427,7 @@ fn call(api: &Api, actor: &Actor, params: &Object) -> Result<Value, Failure> {
     };
     let outcome = match name {
         "list_lists" => ops::only(&args, &[]).and_then(|()| ops::lists(api, actor)),
+        "list_people" => ops::only(&args, &[]).and_then(|()| ops::spaces(api, actor)),
         "list_tasks" => ops::query_of(&args).and_then(|query| ops::list_tasks(api, actor, &query)),
         "get_task" => task_id(&args, &[]).and_then(|id| ops::get_task(api, actor, &id).map(|(task, _)| task)),
         "create_task" => ops::text(&args, "request_id").and_then(|key| {

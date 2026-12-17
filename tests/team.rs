@@ -1,0 +1,493 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Hub 0.10: pinning, tags and subtasks on the socket; people in shared spaces, assigning and whom reminders ring
+//! for; files on tasks; comments.
+
+mod common;
+
+use common::{Client, SETUP, TestHub, Ws};
+use ondaero_hub::store::now_ms;
+use ondaero_hub::tasks;
+use serde_json::{Value, json};
+
+/// A device of `person` (none: the hub's first one), connected, with its welcome.
+async fn device_of(hub: &TestHub, name: &str, person: Option<&str>) -> (Ws, Value, String) {
+    let client = hub.plain();
+    let token = client.register(name, "phone").await;
+    if let Some(person) = person {
+        let (ws, welcome) = client.connect_ws(&token).await;
+        let id = welcome["you"]["id"].as_str().unwrap().to_string();
+        ws.close().await;
+        let mut st = hub.hub.lock();
+        st.store
+            .connection()
+            .execute("UPDATE devices SET user_id = ? WHERE id = ?", [person, &id])
+            .unwrap();
+        st.devices.get_mut(&id).unwrap().user_id = person.into();
+    }
+    let (ws, welcome) = client.connect_ws(&token).await;
+    (ws, welcome, token)
+}
+
+fn person(hub: &TestHub, name: &str) -> String {
+    let st = hub.hub.lock();
+    tasks::add_user(st.store.connection(), name).unwrap().0
+}
+
+fn token(hub: &TestHub, person: Option<&str>) -> String {
+    let st = hub.hub.lock();
+    let user = person.map_or_else(|| st.store.first_user().unwrap(), str::to_string);
+    tasks::add_token(st.store.connection(), &user, "test", true, None)
+        .unwrap()
+        .1
+}
+
+async fn call(client: &Client, method: &str, path: &str, token: &str, body: Option<Value>) -> common::Reply {
+    let headers = vec![
+        ("Authorization".to_string(), format!("Bearer {token}")),
+        ("Content-Type".to_string(), "application/json".to_string()),
+    ];
+    client
+        .send_with(method, path, &headers, body.map(|body| body.to_string().into_bytes()))
+        .await
+}
+
+#[tokio::test]
+async fn pinning_tags_and_subtasks_merge_like_the_other_fields() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let (mut pc, welcome, _) = device_of(&hub, "PC", None).await;
+    let (mut old_phone, _, _) = device_of(&hub, "Old phone", None).await;
+    assert_eq!(welcome["me"]["name"], "Owner");
+    assert_eq!(welcome["spaces"][0]["role"], "owner");
+    assert_eq!(welcome["members"][0]["person_id"], welcome["me"]["person_id"]);
+    let now = now_ms();
+    let long = "x".repeat(40);
+    pc.send(
+        json!({"t": "task", "op": "put", "task": {"id": "t-1", "title": "Ремонт", "created_ms": now,
+        "updated_ms": now, "pinned": true, "tags": [" дом ", "Дом", "", long, 5],
+        "subtasks": [{"id": "s-1", "title": "Краска", "done": true}, {"id": "s-1", "title": "again"},
+                     {"id": "s-2", "title": "  Кисти "}, {"title": "no id"}],
+        "note": "н".repeat(70_000)}}),
+    )
+    .await;
+    let task = old_phone.next_of("task").await["task"].clone();
+    assert_eq!(task["pinned"], true);
+    assert_eq!(task["tags"], json!(["дом", "x".repeat(32)]));
+    assert_eq!(
+        task["subtasks"],
+        json!([{"id": "s-1", "title": "Краска", "done": true, "position": 0},
+               {"id": "s-2", "title": "Кисти", "done": false, "position": 2}])
+    );
+    assert_eq!(task["note"].as_str().unwrap().chars().count(), 60_000);
+    // An older build marks it done with protocol 2's fields only: nothing else is lost.
+    old_phone
+        .send(
+            json!({"t": "task", "op": "put", "task": {"id": "t-1", "title": "Ремонт", "done": true,
+            "done_at_ms": now, "created_ms": now, "updated_ms": now + 1, "due_ms": null}}),
+        )
+        .await;
+    let kept = loop {
+        let task = pc.next_of("task").await["task"].clone();
+        if task["done"] == true {
+            break task;
+        }
+    };
+    assert_eq!(
+        (kept["pinned"].clone(), kept["tags"].clone()),
+        (json!(true), task["tags"].clone())
+    );
+    assert_eq!(kept["subtasks"], task["subtasks"]);
+    // The API filters by them.
+    let api = hub.api();
+    let writer = token(&hub, None);
+    let found = call(
+        &api,
+        "GET",
+        "/api/v1/tasks?status=all&tag=%D0%94%D0%9E%D0%9C&pinned=true",
+        &writer,
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(found["tasks"][0]["id"], "t-1");
+    assert_eq!(found["tasks"][0]["subtasks"][1]["title"], "Кисти");
+    let none = call(&api, "GET", "/api/v1/tasks?status=all&pinned=false", &writer, None)
+        .await
+        .json();
+    assert_eq!(none["tasks"], json!([]));
+    let bad = call(
+        &api,
+        "POST",
+        "/api/v1/tasks",
+        &writer,
+        Some(json!({"title": "x", "tags": "дом"})),
+    )
+    .await;
+    assert_eq!((bad.status, bad.json()["error"]["field"].clone()), (422, json!("tags")));
+}
+
+#[tokio::test]
+async fn people_share_a_space_assign_and_leave() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let api = hub.api();
+    let owner = token(&hub, None);
+    let bob = person(&hub, "Bob");
+    let carol = person(&hub, "Carol");
+    let (mut owner_pc, _, _) = device_of(&hub, "Owner's PC", None).await;
+    let (mut bob_phone, bob_welcome, _) = device_of(&hub, "Bob's phone", Some(&bob)).await;
+    assert_eq!(bob_welcome["me"]["name"], "Bob");
+    assert_eq!(bob_welcome["spaces"].as_array().unwrap().len(), 1);
+
+    let made = call(
+        &api,
+        "POST",
+        "/api/v1/spaces",
+        &owner,
+        Some(json!({"name": "Ремонт офиса"})),
+    )
+    .await;
+    assert_eq!(made.status, 201, "{}", made.text());
+    let space = made.json()["id"].as_str().unwrap().to_string();
+    let list = made.json()["list"]["id"].as_str().unwrap().to_string();
+    // Bob comes in as an editor: his devices get the space, its people and its list.
+    let path = format!("/api/v1/spaces/{space}/members/{bob}");
+    let put = call(&api, "PUT", &path, &owner, Some(json!({"role": "editor"}))).await;
+    assert_eq!(put.status, 200, "{}", put.text());
+    assert_eq!(bob_phone.next_of("space").await["space"]["role"], "editor");
+    assert_eq!(bob_phone.next_of("list").await["list"]["id"], list.as_str());
+    let heard = loop {
+        let member = owner_pc.next_of("member").await["member"].clone();
+        if member["person_id"] == bob.as_str() {
+            break member;
+        }
+    };
+    assert_eq!(
+        (heard["person_id"].as_str(), heard["role"].as_str()),
+        (Some(bob.as_str()), Some("editor"))
+    );
+    // Carol only views: she cannot be assigned.
+    let path_carol = format!("/api/v1/spaces/{space}/members/{carol}");
+    call(&api, "PUT", &path_carol, &owner, Some(json!({"role": "viewer"}))).await;
+    let refused = call(
+        &api,
+        "POST",
+        "/api/v1/tasks",
+        &owner,
+        Some(json!({"title": "Покрасить стены", "list_id": list, "assignee_ids": [carol]})),
+    )
+    .await;
+    assert_eq!(refused.json()["error"]["field"], "assignee_ids", "{}", refused.text());
+    // Bob is assigned: his devices hear who did it.
+    let made = call(
+        &api,
+        "POST",
+        "/api/v1/tasks",
+        &owner,
+        Some(json!({"title": "Покрасить стены", "list_id": list, "assignee_ids": [bob]})),
+    )
+    .await
+    .json();
+    let task_id = made["task_id"].as_str().unwrap().to_string();
+    let note = bob_phone.next_of("event").await;
+    assert_eq!(note["data"]["code"], "assigned");
+    assert_eq!(
+        note["data"]["args"],
+        json!({"title": "Покрасить стены", "task_id": task_id, "by": "Owner"})
+    );
+    // Bob's assignee list, in his own words: an unknown id is dropped without a word.
+    bob_phone
+        .send(
+            json!({"t": "task", "op": "put", "task": {"id": task_id, "title": "Покрасить стены",
+            "updated_ms": now_ms() + 5, "assignee_ids": [bob, "nobody", carol]}}),
+        )
+        .await;
+    let kept = loop {
+        let task = owner_pc.next_of("task").await["task"].clone();
+        if task["version"].as_i64() > Some(1) {
+            break task;
+        }
+    };
+    assert_eq!(kept["assignee_ids"], json!([bob]));
+    // Carol sees the space; a stranger sees none of it.
+    let people = call(&api, "GET", "/api/v1/spaces", &token(&hub, Some(&carol)), None)
+        .await
+        .json();
+    assert!(
+        people["spaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|info| info["id"] == space.as_str())
+    );
+    let dave = person(&hub, "Dave");
+    let hidden = call(
+        &api,
+        "GET",
+        &format!("/api/v1/tasks/{task_id}"),
+        &token(&hub, Some(&dave)),
+        None,
+    )
+    .await;
+    assert_eq!(hidden.status, 404);
+    // Only owners change who is in it; Bob leaves on his own, and is no longer assigned.
+    let not_owner = call(&api, "DELETE", &path_carol, &token(&hub, Some(&bob)), None).await;
+    assert_eq!(not_owner.status, 403);
+    let left = call(&api, "DELETE", &path, &token(&hub, Some(&bob)), None).await;
+    assert_eq!(left.status, 204, "{}", left.text());
+    let gone = bob_phone.next_of("member").await;
+    assert_eq!(
+        (gone["op"].as_str(), gone["person_id"].as_str()),
+        (Some("delete"), Some(bob.as_str()))
+    );
+    let read = call(&api, "GET", &format!("/api/v1/tasks/{task_id}"), &owner, None)
+        .await
+        .json();
+    assert_eq!(read["assignee_ids"], json!([]));
+    // The last owner stays.
+    let me = owner_pc_person(&hub);
+    let last = call(
+        &api,
+        "DELETE",
+        &format!("/api/v1/spaces/{space}/members/{me}"),
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(last.status, 422);
+}
+
+fn owner_pc_person(hub: &TestHub) -> String {
+    hub.hub.lock().store.first_user().unwrap()
+}
+
+#[tokio::test]
+async fn a_reminder_rings_for_the_assignee() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let api = hub.api();
+    let owner = token(&hub, None);
+    let bob = person(&hub, "Bob");
+    let (mut owner_pc, _, _) = device_of(&hub, "Owner's PC", None).await;
+    let (mut bob_phone, _, _) = device_of(&hub, "Bob's phone", Some(&bob)).await;
+    let space = call(&api, "POST", "/api/v1/spaces", &owner, Some(json!({"name": "Team"})))
+        .await
+        .json();
+    let list = space["list"]["id"].as_str().unwrap().to_string();
+    let space = space["id"].as_str().unwrap().to_string();
+    call(
+        &api,
+        "PUT",
+        &format!("/api/v1/spaces/{space}/members/{bob}"),
+        &owner,
+        Some(json!({"role": "editor"})),
+    )
+    .await;
+    let at = jiff::Timestamp::from_millisecond(now_ms() + 1500).unwrap().to_string();
+    // Two reminders: one assigned to Bob, one to nobody (it rings for whoever set it: the owner).
+    let theirs = call(
+        &api,
+        "POST",
+        "/api/v1/tasks",
+        &owner,
+        Some(json!({"title": "Bob's", "list_id": list, "assignee_ids": [bob], "reminder_at": at})),
+    )
+    .await
+    .json()["task_id"]
+        .clone();
+    let mine = call(
+        &api,
+        "POST",
+        "/api/v1/tasks",
+        &owner,
+        Some(json!({"title": "Mine", "list_id": list, "reminder_at": at})),
+    )
+    .await
+    .json()["task_id"]
+        .clone();
+    let rung = loop {
+        let note = bob_phone.next_of("event").await;
+        if note["data"]["code"] == "reminder" {
+            break note;
+        }
+    };
+    assert_eq!(rung["data"]["args"]["task_id"], theirs);
+    let rung = loop {
+        let note = owner_pc.next_of("event").await;
+        if note["data"]["code"] == "reminder" {
+            break note;
+        }
+    };
+    assert_eq!(rung["data"]["args"]["task_id"], mine);
+}
+
+#[tokio::test]
+async fn files_go_on_a_task_for_those_who_may_change_it() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let api = hub.api();
+    let owner = token(&hub, None);
+    let viewer = person(&hub, "Viewer");
+    let stranger = person(&hub, "Stranger");
+    let (mut pc, _, pc_token) = device_of(&hub, "PC", None).await;
+    let (_, _, viewer_token) = device_of(&hub, "Viewer's phone", Some(&viewer)).await;
+    let (_, _, stranger_token) = device_of(&hub, "Stranger's phone", Some(&stranger)).await;
+    let space = call(&api, "POST", "/api/v1/spaces", &owner, Some(json!({"name": "Docs"})))
+        .await
+        .json();
+    let list = space["list"]["id"].as_str().unwrap().to_string();
+    let space = space["id"].as_str().unwrap().to_string();
+    call(
+        &api,
+        "PUT",
+        &format!("/api/v1/spaces/{space}/members/{viewer}"),
+        &owner,
+        Some(json!({"role": "viewer"})),
+    )
+    .await;
+    let task = call(
+        &api,
+        "POST",
+        "/api/v1/tasks",
+        &owner,
+        Some(json!({"title": "Договор", "list_id": list})),
+    )
+    .await
+    .json()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let device = hub.plain();
+    let upload = |token: String| {
+        let device = &device;
+        let task = task.clone();
+        async move {
+            let headers = vec![
+                ("Authorization".to_string(), format!("Bearer {token}")),
+                ("Content-Type".to_string(), "text/plain".to_string()),
+            ];
+            device
+                .send_with(
+                    "POST",
+                    &format!("/v1/tasks/{task}/attachments?name=..%2F%D0%B4%D0%BE%D0%B3%D0%BE%D0%B2%D0%BE%D1%80.txt"),
+                    &headers,
+                    Some(b"hello, contract".to_vec()),
+                )
+                .await
+        }
+    };
+    let put = upload(pc_token.clone()).await;
+    assert_eq!(put.status, 201, "{}", put.text());
+    let file = put.json();
+    assert_eq!(
+        (file["name"].as_str(), file["size"].as_i64()),
+        (Some("договор.txt"), Some(15))
+    );
+    assert_eq!(file["mime"], "text/plain");
+    let told = loop {
+        let task = pc.next_of("task").await["task"].clone();
+        if !task["attachments"].as_array().unwrap().is_empty() {
+            break task;
+        }
+    };
+    assert_eq!(told["attachments"][0]["id"], file["id"]);
+    // A viewer reads it but puts nothing; a stranger does not find it.
+    assert_eq!(upload(viewer_token.clone()).await.status, 403);
+    let path = format!("/v1/attachments/{}", file["id"].as_str().unwrap());
+    let read = device.get(&path, Some(&viewer_token)).await;
+    assert_eq!((read.status, read.text()), (200, "hello, contract".to_string()));
+    assert_eq!(read.headers["x-content-type-options"], "nosniff");
+    assert_eq!(device.get(&path, Some(&stranger_token)).await.status, 404);
+    assert_eq!(upload(stranger_token).await.status, 404);
+    let headers = vec![("Authorization".to_string(), format!("Bearer {viewer_token}"))];
+    assert_eq!(device.send_with("DELETE", &path, &headers, None).await.status, 403);
+    let headers = vec![("Authorization".to_string(), format!("Bearer {pc_token}"))];
+    assert_eq!(device.send_with("DELETE", &path, &headers, None).await.status, 204);
+    assert_eq!(device.get(&path, Some(&pc_token)).await.status, 404);
+    let read = call(&api, "GET", &format!("/api/v1/tasks/{task}"), &owner, None)
+        .await
+        .json();
+    assert_eq!(read["attachments"], json!([]));
+}
+
+#[tokio::test]
+async fn comments_are_told_to_the_space_and_kept() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let api = hub.api();
+    let owner = token(&hub, None);
+    let bob = person(&hub, "Bob");
+    let (mut pc, _, _) = device_of(&hub, "PC", None).await;
+    let (mut phone, _, _) = device_of(&hub, "Bob's phone", Some(&bob)).await;
+    let space = call(&api, "POST", "/api/v1/spaces", &owner, Some(json!({"name": "Team"})))
+        .await
+        .json();
+    let list = space["list"]["id"].as_str().unwrap().to_string();
+    let space = space["id"].as_str().unwrap().to_string();
+    call(
+        &api,
+        "PUT",
+        &format!("/api/v1/spaces/{space}/members/{bob}"),
+        &owner,
+        Some(json!({"role": "editor"})),
+    )
+    .await;
+    let task = call(
+        &api,
+        "POST",
+        "/api/v1/tasks",
+        &owner,
+        Some(json!({"title": "План", "list_id": list})),
+    )
+    .await
+    .json()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let now = now_ms();
+    phone
+        .send(
+            json!({"t": "comment", "op": "put", "comment": {"id": "c-1", "task_id": task, "text": " Готово? ",
+            "created_ms": now, "updated_ms": now}}),
+        )
+        .await;
+    let heard = pc.next_of("comment").await;
+    assert_eq!(heard["op"], "put");
+    assert_eq!(heard["comment"]["text"], "Готово?");
+    assert_eq!(
+        (heard["comment"]["by"].as_str(), heard["comment"]["by_name"].as_str()),
+        (Some(bob.as_str()), Some("Bob"))
+    );
+    // Someone else's comment is not theirs to change.
+    pc.send(
+        json!({"t": "comment", "op": "put", "comment": {"id": "c-1", "task_id": task, "text": "changed",
+        "updated_ms": now + 10}}),
+    )
+    .await;
+    pc.send(
+        json!({"t": "comment", "op": "put", "comment": {"id": "c-2", "task_id": task, "text": "Да",
+        "updated_ms": now + 20}}),
+    )
+    .await;
+    assert_eq!(phone.next_of("comment").await["comment"]["id"], "c-1");
+    assert_eq!(phone.next_of("comment").await["comment"]["id"], "c-2");
+    pc.send(json!({"t": "comments", "task_id": task})).await;
+    let listed = pc.next_of("comments").await;
+    let texts: Vec<&str> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["Готово?", "Да"]);
+    phone.send(json!({"t": "comment", "op": "delete", "id": "c-1"})).await;
+    let gone = pc.next_of("comment").await;
+    assert_eq!(
+        (gone["op"].as_str(), gone["id"].as_str()),
+        (Some("delete"), Some("c-1"))
+    );
+    // Another person's device asking for them learns nothing.
+    let dave = person(&hub, "Dave");
+    let (mut theirs, _, _) = device_of(&hub, "Dave's", Some(&dave)).await;
+    theirs.send(json!({"t": "comments", "task_id": task})).await;
+    let none = theirs.next_of("comments").await;
+    assert_eq!(
+        (none["items"].clone(), none["error"].clone()),
+        (json!([]), json!("not_found"))
+    );
+}

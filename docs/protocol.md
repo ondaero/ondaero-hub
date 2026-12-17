@@ -79,6 +79,16 @@ Tokens go only in `Authorization: Bearer …`, never in an address.
 | `POST /v1/files?name=<name>` (body: the file, up to 512 MB; 4 GB for all files at once) | `{"id", "name", "size"}` |
 | `GET /v1/files/<id>` | the file; kept 24 hours |
 
+Files on a task (with the device's token; kept with the task):
+
+| Request | Answer |
+|---|---|
+| `POST /v1/tasks/<task>/attachments?name=<name>` (body: the file, `Content-Type` its type; 25 MB a file, 100 MB a task, 2 GB for the hub) | 201 `{"id", "name", "size", "mime", "created_ms", "by"}`; 403 if the person only views the task's space, 404 if they do not see it, 413 if it does not fit |
+| `GET /v1/attachments/<id>` | the file, to anyone who sees the task |
+| `DELETE /v1/attachments/<id>` | 204; by anyone who may change the task |
+
+After each, the task's devices get it again with its `attachments`.
+
 ## The Android app's own updates (outside Google Play)
 
 `GET /v1/app` → `{"version_code", "version_name"}`; `GET /v1/app/apk` → the APK (`<data>/app/ondaero.apk`).
@@ -92,7 +102,7 @@ Tokens go only in `Authorization: Bearer …`, never in an address.
 
 | `t` | Fields | When |
 |---|---|---|
-| `welcome` | `protocol`, `server: {name, version}`, `tls: {port, fingerprint}`, `you`, `server_ms`, `devices`, `timer`, `tasks`, `lists`, `media`, `settings`, `focus_log` | right after connecting (`tasks` and `lists`: those of this device's person) |
+| `welcome` | `protocol`, `server: {name, version}`, `tls: {port, fingerprint}`, `you`, `server_ms`, `devices`, `timer`, `tasks`, `lists`, `media`, `settings`, `focus_log` | right after connecting (`tasks` and `lists`: those of this device's person). Also `me: {person_id, name}`, `spaces: [{id, name, role}]` (its role there) and `members: [{space_id, person_id, name, role}]` |
 | `device` | `device` | a device came, went, or changed |
 | `device_removed` | `id` | a device was removed |
 | `join_request`, `join_done` | see Joining | to owners |
@@ -104,6 +114,10 @@ Tokens go only in `Authorization: Bearer …`, never in an address.
 | `timer` | `state`, sometimes `finished`/`next` | the timer changed |
 | `task` | `op: "put"`, `task` / `op: "delete"`, `id`, `updated_ms` | a task changed |
 | `list` | `op: "put"`, `list: {id, space_id, name, position, default, updated_ms}` | a list was made or changed |
+| `space` | `op: "put"`, `space: {id, name, role}` | this device's person was put in a space (its people, lists and tasks follow) |
+| `member` | `op: "put"`, `member: {space_id, person_id, name, role}` / `op: "delete"`, `space_id`, `person_id` | someone was put in a space, given another role, or left (if it is this device's person, the space's lists and tasks are gone for it) |
+| `comment` | `op: "put"`, `comment: {id, task_id, text, by, by_name, created_ms, updated_ms}` / `op: "delete"`, `id`, `task_id` | a comment on a task of the space |
+| `comments` | `task_id`, `items`, `error`? | the answer to `comments`: the task's comments, the oldest first (`error: "not_found"`: no such task for this person) |
 
 ### From a device
 
@@ -120,6 +134,8 @@ Tokens go only in `Authorization: Bearer …`, never in an address.
 | `timer` | `action`: `start`, `pause`, `stop`, `skip`, `phase`, `config`, `set` | applies, sends `timer` to all |
 | `task` | `op: "put"`, `task: {id,title,done,done_at_ms,created_ms,updated_ms,due_ms}` (and, from a device of the Tasks screen, `list_id`, `note`, `due_date`, `due_time`, `plan_day`, `remind_at_ms`, `remind_repeat`) / `op: "delete"`, `id`, `updated_ms` | keeps the newer if the person may change the task; fields not sent stay as they are; a time more than a minute ahead of the hub's clock is taken as now |
 | `list` | `op: "put"`, `list: {id, name, position?, updated_ms, space_id?}` | makes or renames a list (the device makes its id, as for tasks); keeps the newer if the person may change lists there; a new one goes to `space_id` if theirs, else to their default list's space; sends `list` to the space's devices |
+| `comment` | `op: "put"`, `comment: {id, task_id, text, created_ms?, updated_ms}` / `op: "delete"`, `id` | makes a comment (the device makes its id; up to 10,000 characters) or edits or deletes one of its person's own; only on a task the person may change; the space hears of it |
+| `comments` | `task_id` | answers with `comments` |
 | `rename` | `name` | renames this device |
 
 ### Commands
@@ -170,9 +186,17 @@ A task, as the hub sends it, has protocol 2's seven fields and then those of the
   as before.
 - `remind_repeat`: `null`, `daily`, `weekly`, `monthly` or `yearly`. When a repeating reminder goes off, the hub
   moves `remind_at_ms` to the next time on its wall clock (the due date stays) and sends the task again.
+- `pinned`; `tags` (up to 20, each trimmed and at most 32 characters, each once); `subtasks`
+  (`[{id, title, done, position}]`, up to 100, ids made by the device; the whole list is the newer put's).
+- `assignee_ids`: people who may change tasks in the space; others are dropped without a word. Someone newly assigned
+  gets a `note` with code `assigned` and `args: {title, task_id, by}` (`by`: the name of whoever assigned them).
+- A reminder rings for the assignees. With none, it rings for whoever set it; at the due time, for whoever made the
+  task.
+- `attachments` (`[{id, name, size, mime, created_ms, by}]`): kept by the hub; a put's `attachments` is ignored.
+- A note may be 60,000 characters long.
 
-A device sees, and is told about, only the tasks of the spaces its person is in (every device so far belongs to
-the hub's first person). Programs use the REST API and MCP on the hub's API port ([api.md](api.md)), not this
+A device sees, and is told about, only the tasks of the spaces its person is in (a device belongs to the hub's first person
+unless `ondaero-hub device person` gave it to someone else). Programs use the REST API and MCP on the hub's API port ([api.md](api.md)), not this
 socket.
 
 ## Moving from protocol 1

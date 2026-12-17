@@ -19,6 +19,9 @@
       "id": {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
     },
     "schemas": {
+      "Tags": {"type": ["array", "null"], "maxItems": 20, "items": {"type": "string", "maxLength": 32}, "description": "All its tags: trimmed, each once (letter case aside). A change replaces them; null: none."},
+      "Subtasks": {"type": ["array", "null"], "maxItems": 100, "items": {"type": "object", "required": ["id", "title"], "properties": {"id": {"type": "string", "description": "The caller's id for the step."}, "title": {"type": "string"}, "done": {"type": "boolean"}, "position": {"type": "integer"}}}, "description": "All its steps. A change replaces them; null: none."},
+      "Assignees": {"type": ["array", "null"], "items": {"type": "string"}, "description": "Person ids of people who may change tasks in its space (GET /spaces). A change replaces them; null: nobody. The newly assigned get a note."},
       "Repeat": {"type": ["string", "null"], "enum": ["daily", "weekly", "monthly", "yearly", null], "description": "The reminder repeats: when it goes off it moves on to the next day, week, month or year on the hub's wall clock. It needs a reminder; null: once."},
       "Error": {
         "type": "object",
@@ -62,6 +65,11 @@
               "note": {"type": "string"}
             }
           },
+          "pinned": {"type": "boolean", "description": "It stays in My day day after day."},
+          "tags": {"$ref": "#/components/schemas/Tags"},
+          "subtasks": {"$ref": "#/components/schemas/Subtasks"},
+          "assignee_ids": {"$ref": "#/components/schemas/Assignees"},
+          "attachments": {"type": "array", "description": "Files on it (devices put them over /v1/tasks/{id}/attachments).", "items": {"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}, "size": {"type": "integer"}, "mime": {"type": "string"}, "created_ms": {"type": "integer"}, "by": {"type": "string"}}}},
           "created_at": {"type": "string", "format": "date-time"},
           "updated_at": {"type": "string", "format": "date-time"},
           "version": {"type": "integer", "description": "Grows with every change; PATCH needs it (If-Match or \"version\")."}
@@ -82,14 +90,18 @@
         "additionalProperties": false,
         "properties": {
           "title": {"type": "string", "maxLength": 500},
-          "note": {"type": "string", "maxLength": 10000},
+          "note": {"type": "string", "maxLength": 60000},
           "list_id": {"type": "string", "description": "Default: the person's default list."},
           "list_name": {"type": "string", "description": "Or the list's exact name (letter case aside)."},
           "due_date": {"type": "string", "description": "YYYY-MM-DD, today or tomorrow."},
           "due_time": {"type": "string", "description": "HH:MM; needs due_date."},
           "my_day": {"type": "string", "description": "YYYY-MM-DD, today or tomorrow."},
           "reminder_at": {"type": "string", "description": "2026-12-23T09:00 (the hub's time zone) or RFC 3339 with an offset; in the future."},
-          "reminder_repeat": {"$ref": "#/components/schemas/Repeat"}
+          "reminder_repeat": {"$ref": "#/components/schemas/Repeat"},
+          "pinned": {"type": "boolean"},
+          "tags": {"$ref": "#/components/schemas/Tags"},
+          "subtasks": {"$ref": "#/components/schemas/Subtasks"},
+          "assignee_ids": {"$ref": "#/components/schemas/Assignees"}
         }
       },
       "TaskChange": {
@@ -104,7 +116,11 @@
           "due_time": {"type": ["string", "null"]},
           "my_day": {"type": ["string", "null"]},
           "reminder_at": {"type": ["string", "null"]},
-          "reminder_repeat": {"$ref": "#/components/schemas/Repeat"}
+          "reminder_repeat": {"$ref": "#/components/schemas/Repeat"},
+          "pinned": {"type": "boolean"},
+          "tags": {"$ref": "#/components/schemas/Tags"},
+          "subtasks": {"$ref": "#/components/schemas/Subtasks"},
+          "assignee_ids": {"$ref": "#/components/schemas/Assignees"}
         }
       }
     },
@@ -116,6 +132,26 @@
   "paths": {
     "/me": {
       "get": {"summary": "Who the token is, its scopes, spaces and today's date", "responses": {"200": {"description": "The caller"}, "401": {"$ref": "#/components/responses/Problem"}}}
+    },
+    "/people": {
+      "get": {"summary": "Everyone on this hub (to put in a space)", "responses": {"200": {"description": "{people: [{id, name}]}"}}}
+    },
+    "/spaces": {
+      "get": {"summary": "Who the caller is, their spaces with their role, and the people of those spaces", "responses": {"200": {"description": "{me, spaces, members}"}}},
+      "post": {
+        "summary": "A space to share (tasks:write); the caller owns it, and it gets a first list of the same name",
+        "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}}}}},
+        "responses": {"201": {"description": "{id, name, list: {id, name}}"}, "422": {"$ref": "#/components/responses/Problem"}}
+      }
+    },
+    "/spaces/{space}/members/{person}": {
+      "parameters": [{"name": "space", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "person", "in": "path", "required": true, "schema": {"type": "string"}}],
+      "put": {
+        "summary": "Puts a person in the space, or changes their role (owners only)",
+        "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["role"], "properties": {"role": {"type": "string", "enum": ["owner", "editor", "viewer"]}}}}}},
+        "responses": {"200": {"description": "{space_id, person_id, name, role}"}, "403": {"$ref": "#/components/responses/Problem"}, "404": {"$ref": "#/components/responses/Problem"}, "422": {"$ref": "#/components/responses/Problem"}}
+      },
+      "delete": {"summary": "Takes the person out (owners; or the person leaves). A space keeps one owner; a person keeps their own space.", "responses": {"204": {"description": "Gone"}, "403": {"$ref": "#/components/responses/Problem"}, "422": {"$ref": "#/components/responses/Problem"}}}
     },
     "/lists": {
       "get": {"summary": "The lists the person sees, with today's date in the hub's time zone", "responses": {"200": {"description": "{lists, today}"}}},
@@ -135,6 +171,9 @@
           {"name": "due_to", "in": "query", "schema": {"type": "string"}},
           {"name": "my_day", "in": "query", "schema": {"type": "string"}, "description": "Only those in My day of this date."},
           {"name": "query", "in": "query", "schema": {"type": "string"}, "description": "Text in the title or note, letter case aside."},
+          {"name": "tag", "in": "query", "schema": {"type": "string"}, "description": "Only those with this tag."},
+          {"name": "pinned", "in": "query", "schema": {"type": "boolean"}, "description": "Only pinned ones, or only the others."},
+          {"name": "assignee", "in": "query", "schema": {"type": "string"}, "description": "Only those assigned to this person id, or me."},
           {"name": "sort", "in": "query", "schema": {"type": "string", "enum": ["created", "due"], "default": "created"}},
           {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}},
           {"name": "cursor", "in": "query", "schema": {"type": "string"}, "description": "next_cursor of the page before."}

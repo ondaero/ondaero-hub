@@ -757,6 +757,7 @@ async fn mcp_follows_the_transport_rules() {
         [
             "list_lists",
             "list_tasks",
+            "list_people",
             "get_task",
             "create_task",
             "update_task",

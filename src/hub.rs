@@ -504,13 +504,13 @@ impl Hub {
         }
     }
 
-    /// A reminder to the devices of the people in the task's space (and the first hub's listeners, if the hub's
+    /// A reminder to the devices of the people it rings for (`tasks::reminded_people`; and the first hub's listeners, if the hub's
     /// first person is one of them): to how many it went.
     fn remind_of(&self, st: &State, task: &tasks::Task) -> usize {
         let title = task.title.as_str();
         let data = json!({"app": "Ondaero", "title": "Reminder", "text": title, "code": "reminder",
                           "args": {"title": title, "task_id": task.id}});
-        let users = logged(tasks::members(st.store.connection(), &task.space_id).map_err(db_error));
+        let users = logged(tasks::reminded_people(st.store.connection(), task).map_err(db_error));
         let mut count = self.send_users(
             st,
             &users,
@@ -611,6 +611,20 @@ impl Hub {
                 }
                 "task" => {
                     self.task(&mut st, &device, &message);
+                    None
+                }
+                "comment" => {
+                    self.comment(&st, &device, &message);
+                    None
+                }
+                "comments" => {
+                    let task_id = py::text_of(&message, "task_id", "");
+                    let items = tasks::comments_of(st.store.connection(), &device.user_id, &task_id);
+                    let reply = match logged(items.map_err(db_error)) {
+                        Some(items) => json!({"t": "comments", "task_id": task_id, "items": items}),
+                        None => json!({"t": "comments", "task_id": task_id, "items": [], "error": "not_found"}),
+                    };
+                    self.send_device(&st, device_id, &reply);
                     None
                 }
                 "list" => {
@@ -768,15 +782,16 @@ impl Hub {
             _ => Object::new(),
         };
         let kept = tasks::device_put(st.store.connection(), &device.user_id, &clock, &put);
-        if let Some((task, left)) = logged(kept.map_err(db_error)) {
-            self.task_changed(st, &task, left.as_deref());
+        if let Some(changed) = logged(kept.map_err(db_error)) {
+            self.task_changed(st, &changed);
         }
     }
 
     // Tasks changed through the API, MCP or a device
 
     /// Tells the devices of the task's space (and of the space it left) and moves the reminders.
-    pub fn task_changed(self: &Arc<Self>, st: &mut State, task: &tasks::Task, left: Option<&str>) {
+    pub fn task_changed(self: &Arc<Self>, st: &mut State, changed: &tasks::Changed) {
+        let (task, left) = (&changed.task, changed.left_space.as_deref());
         self.send_space(
             st,
             &task.space_id,
@@ -791,6 +806,64 @@ impl Hub {
                 .collect();
             self.send_users(st, &users, &gone);
         }
+        if !changed.assigned.is_empty() {
+            let db = st.store.connection();
+            let by = logged(tasks::user_name(db, &changed.by).map_err(db_error)).unwrap_or_default();
+            let data = json!({"app": "Ondaero", "title": "Assigned to you", "text": task.title, "code": "assigned",
+                              "args": {"title": task.title, "task_id": task.id, "by": by}});
+            self.send_users(
+                st,
+                &changed.assigned,
+                &json!({"t": "event", "from": "hub", "kind": "note", "data": data}),
+            );
+        }
+        self.schedule_reminders(st);
+    }
+
+    /// A person was put in a space or given another role there. Everyone there hears of it; someone new to it also
+    /// gets the space, its people, lists and tasks.
+    pub fn member_put(&self, st: &State, space: &str, person: &str, new: bool) {
+        let db = st.store.connection();
+        let Some(member) = logged(tasks::member_wire(db, space, person).map_err(db_error)) else {
+            return;
+        };
+        self.send_space(st, space, &json!({"t": "member", "op": "put", "member": member}));
+        if !new {
+            return;
+        }
+        let people = [person.to_string()];
+        let team = logged(tasks::team_of(db, person).map_err(db_error));
+        if let Some(info) = team["spaces"]
+            .as_array()
+            .and_then(|spaces| spaces.iter().find(|info| info["id"] == space))
+        {
+            self.send_users(st, &people, &json!({"t": "space", "op": "put", "space": info}));
+        }
+        for other in logged(tasks::members(db, space).map_err(db_error)) {
+            if let Some(member) = logged(tasks::member_wire(db, space, &other).map_err(db_error)) {
+                self.send_users(st, &people, &json!({"t": "member", "op": "put", "member": member}));
+            }
+        }
+        for list in logged(tasks::lists_of(db, person).map_err(db_error)) {
+            if list.space_id == space {
+                self.send_users(st, &people, &json!({"t": "list", "op": "put", "list": list.wire()}));
+            }
+        }
+        for task in logged(tasks::tasks_of(db, person).map_err(db_error)) {
+            if task.space_id == space {
+                self.send_users(st, &people, &json!({"t": "task", "op": "put", "task": task.wire()}));
+            }
+        }
+    }
+
+    /// A person left a space: they and everyone there hear of it, and the tasks they were assigned to are sent again.
+    pub fn member_removed(self: &Arc<Self>, st: &mut State, space: &str, person: &str, changed: &[tasks::Task]) {
+        let gone = json!({"t": "member", "op": "delete", "space_id": space, "person_id": person});
+        self.send_space(st, space, &gone);
+        self.send_users(st, &[person.to_string()], &gone);
+        for task in changed {
+            self.send_space(st, space, &json!({"t": "task", "op": "put", "task": task.wire()}));
+        }
         self.schedule_reminders(st);
     }
 
@@ -800,6 +873,34 @@ impl Hub {
             &list.space_id,
             &json!({"t": "list", "op": "put", "list": list.wire()}),
         );
+    }
+
+    /// A comment put or deleted on a device: everyone in the task's space hears of it.
+    fn comment(&self, st: &State, device: &Device, message: &Object) {
+        let db = st.store.connection();
+        if message.get("op").and_then(Value::as_str) == Some("delete") {
+            let id = py::text_of(message, "id", "");
+            if let Some((task_id, space)) = logged(tasks::comment_delete(db, &device.user_id, &id).map_err(db_error)) {
+                let told = json!({"t": "comment", "op": "delete", "id": id, "task_id": task_id});
+                self.send_space(st, &space, &told);
+            }
+            return;
+        }
+        let put = match message.get("comment") {
+            Some(Value::Object(comment)) => comment.clone(),
+            _ => return,
+        };
+        if let Some((comment, space)) = logged(tasks::comment_put(db, &device.user_id, &put).map_err(db_error)) {
+            self.send_space(st, &space, &json!({"t": "comment", "op": "put", "comment": comment}));
+        }
+    }
+
+    /// `message` to every socket of one device.
+    pub fn send_device(&self, st: &State, device_id: &str, message: &Value) {
+        let data = py::dumps(message, false);
+        for peer in st.sockets.get(device_id).into_iter().flat_map(|peers| peers.values()) {
+            let _ = peer.send(Outgoing::Text(data.clone()));
+        }
     }
 
     /// `message` to the devices of the people in `space`: how many sockets it went to.

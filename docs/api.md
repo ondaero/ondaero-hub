@@ -50,8 +50,33 @@ front (Caddy, nginx, a Cloudflare Tunnel), keep `API_BIND=127.0.0.1`, and set `P
     next time on the hub's wall clock, and the due date stays as it is. From the 31st, a monthly one comes on
     the last day of a shorter month and goes on from there. While the next time waits, `state` is `saved` and
     `sent_at`/`devices` tell of the last time.
+- A task also has:
+  - `pinned` (it stays in My day day after day);
+  - `tags`: up to 20, each up to 32 characters;
+  - `subtasks`: up to 100 steps, `{id, title, done, position}`;
+  - `assignee_ids`;
+  - `attachments`, files kept by the hub (devices put them; see `docs/protocol.md`).
+
+  A note may be 60,000 characters long.
+
+  A change to tags, subtasks or assignees gives the whole list, which replaces the old one.
 - **`version`** grows with every change. An edit names the version it was made on. If the task changed since,
   nothing is written and the answer is a conflict, with the task as it is now.
+
+## Teams
+
+- `POST /spaces` makes a space to share: the caller owns it, and it gets a first list.
+- `PUT /spaces/{space}/members/{person}` with `{"role"}` puts a person in, or changes their role. Only owners do
+  this.
+- `DELETE` on the same path takes a person out: an owner does it, or the person leaves. A space always keeps an
+  owner, and a person keeps their own space.
+- `GET /spaces` lists the caller, their spaces and the people in them. `GET /people` lists everyone on the hub.
+- A task can be assigned only to people who may change tasks in its space. Those newly assigned get a note on their
+  devices (`code: "assigned"`), from whoever assigned them.
+- A reminder rings for the task's assignees. With none, it rings for whoever set it; for a reminder at the due
+  time, for whoever made the task.
+- So far every device belongs to the hub's first person. To give one to someone else, run
+  `ondaero-hub device person DEVICE PERSON` on the hub's computer and restart the hub. Joining does not ask yet.
 
 ## Access
 
@@ -115,6 +140,10 @@ curl -s -X PATCH -H "$T" -H "$J" -H 'If-Match: "3"' $H/tasks/<id> -d '{"title": 
 curl -s -X POST -H "$T" $H/tasks/<id>/complete            # …/reopen
 curl -s -X PUT -H "$T" -H "$J" $H/tasks/<id>/my-day -d '{"date": "2026-12-23"}'   # DELETE takes it out
 curl -s -X PUT -H "$T" -H "$J" $H/tasks/<id>/reminder -d '{"at": "2026-12-23T10:00", "repeat": "weekly"}'  # DELETE takes it away
+
+curl -s -H "$T" -H "$J" $H/spaces -d '{"name": "Office"}'              # a space to share; GET lists yours and their people
+curl -s -X PUT -H "$T" -H "$J" $H/spaces/<space>/members/<person> -d '{"role": "editor"}'
+curl -s -X PATCH -H "$T" -H "$J" -H 'If-Match: "4"' $H/tasks/<id> -d '{"assignee_ids": ["<person>"], "tags": ["office"]}'
 ```
 
 Dates accept `today` and `tomorrow`. Times are `HH:MM` on the 24-hour clock. A reminder is
@@ -134,9 +163,10 @@ Tools:
 | Tool | Arguments |
 |---|---|
 | `list_lists` | none |
-| `list_tasks` | `list_id`, `status`, `due_from`, `due_to`, `my_day`, `query`, `sort`, `limit`, `cursor` |
+| `list_people` | none: the caller, their spaces and the people in them |
+| `list_tasks` | `list_id`, `status`, `due_from`, `due_to`, `my_day`, `query`, `tag`, `pinned`, `assignee`, `sort`, `limit`, `cursor` |
 | `get_task` | `task_id` |
-| `create_task` | `title`, `note`, `list_id` or `list_name`, `due_date`, `due_time`, `my_day`, `reminder_at`, `reminder_repeat`, `request_id` |
+| `create_task` | `title`, `note`, `list_id` or `list_name`, `due_date`, `due_time`, `my_day`, `reminder_at`, `reminder_repeat`, `pinned`, `tags`, `subtasks`, `assignee_ids`, `request_id` |
 | `update_task` | `task_id`, `expected_version`, and the fields to change (`null` clears) |
 | `complete_task`, `reopen_task` | `task_id` |
 | `set_my_day` | `task_id`, `date` (`null` takes it out) |
@@ -184,6 +214,7 @@ Checked (`cargo test`, `tests/api.rs`, and a run on a copy of a real hub's datab
   - idempotency, pages, dates in a far time zone;
   - a reminder going out, and a repeating one moving on (also across a change of summer time);
   - lists made and renamed on devices;
+  - pins, tags and steps on the socket; teams, assigning, whom reminders ring for; files on tasks; comments;
   - the transport rules of 2026-07-28 and of the earlier handshake.
 - The OAuth flow, against the hub's own endpoints, with a test client:
   - metadata, registration, sign-in with a code, PKCE, `iss`;

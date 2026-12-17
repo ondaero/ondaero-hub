@@ -21,8 +21,7 @@ fn changing(api: &Api, work: impl FnOnce(&Connection, &Clock) -> Result<Changed>
     let mut st = api.hub.lock();
     let changed = work(st.store.connection(), &api.hub.config.clock)?;
     if !changed.same {
-        api.hub
-            .task_changed(&mut st, &changed.task, changed.left_space.as_deref());
+        api.hub.task_changed(&mut st, &changed);
     }
     Ok(changed)
 }
@@ -32,6 +31,15 @@ pub fn only(args: &Object, allowed: &[&str]) -> Result<()> {
     match args.keys().find(|key| !allowed.contains(&key.as_str())) {
         Some(key) => Err(invalid(key, format!("unknown field; known: {}", allowed.join(", ")))),
         None => Ok(()),
+    }
+}
+
+/// A true/false field: missing (or `null`) is `None`.
+pub fn boolean(args: &Object, key: &str) -> Result<Option<bool>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(invalid(key, "true or false")),
     }
 }
 
@@ -83,8 +91,45 @@ pub fn create_list(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
     Ok(json!({"id": list.id, "name": list.name, "space_id": list.space_id}))
 }
 
-pub const QUERY_FIELDS: [&str; 9] = [
-    "list_id", "status", "due_from", "due_to", "my_day", "query", "sort", "limit", "cursor",
+/// Everyone on this hub, to put in a space.
+pub fn people(api: &Api, _actor: &Actor) -> Result<Value> {
+    reading(api, |db, _| Ok(json!({"people": tasks::people(db)?})))
+}
+
+/// The caller's spaces and their people.
+pub fn spaces(api: &Api, actor: &Actor) -> Result<Value> {
+    reading(api, |db, _| tasks::team_of(db, &actor.user_id))
+}
+
+pub fn create_space(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
+    only(args, &["name"])?;
+    let name = required(args, "name")?;
+    let st = api.hub.lock();
+    let (space, list) = tasks::create_space(st.store.connection(), actor, &name)?;
+    api.hub.member_put(&st, &space, &actor.user_id, true);
+    Ok(json!({"id": space, "name": name.trim(), "list": {"id": list.id, "name": list.name}}))
+}
+
+pub fn set_member(api: &Api, actor: &Actor, space: &str, person: &str, args: &Object) -> Result<Value> {
+    only(args, &["role"])?;
+    let role = required(args, "role")?;
+    let st = api.hub.lock();
+    let db = st.store.connection();
+    let new = tasks::set_member(db, actor, space, person, &role)?;
+    api.hub.member_put(&st, space, person, new);
+    Ok(tasks::member_wire(db, space, person)?.unwrap_or_default())
+}
+
+pub fn remove_member(api: &Api, actor: &Actor, space: &str, person: &str) -> Result<()> {
+    let mut st = api.hub.lock();
+    let changed = tasks::remove_member(st.store.connection(), actor, space, person)?;
+    api.hub.member_removed(&mut st, space, person, &changed);
+    Ok(())
+}
+
+pub const QUERY_FIELDS: [&str; 12] = [
+    "list_id", "status", "due_from", "due_to", "my_day", "query", "tag", "pinned", "assignee", "sort", "limit",
+    "cursor",
 ];
 
 pub fn query_of(args: &Object) -> Result<Query> {
@@ -97,6 +142,13 @@ pub fn query_of(args: &Object) -> Result<Query> {
         due_to: text(args, "due_to")?,
         my_day: text(args, "my_day")?,
         text: text(args, "query")?,
+        tag: text(args, "tag")?,
+        pinned: match args.get("pinned") {
+            Some(Value::String(text)) if text == "true" => Some(true),
+            Some(Value::String(text)) if text == "false" => Some(false),
+            _ => boolean(args, "pinned")?,
+        },
+        assignee: text(args, "assignee")?,
         sort: text(args, "sort")?,
         limit: match limit {
             Some(limit) if limit < 1 => return Err(invalid("limit", format!("from 1 to {}", tasks::PAGE_MAX))),
@@ -123,7 +175,7 @@ pub fn get_task(api: &Api, actor: &Actor, id: &str) -> Result<(Value, i64)> {
     })
 }
 
-pub const CREATE_FIELDS: [&str; 9] = [
+pub const CREATE_FIELDS: [&str; 13] = [
     "title",
     "note",
     "list_id",
@@ -133,6 +185,10 @@ pub const CREATE_FIELDS: [&str; 9] = [
     "my_day",
     "reminder_at",
     "reminder_repeat",
+    "pinned",
+    "tags",
+    "subtasks",
+    "assignee_ids",
 ];
 
 /// A new task: its answer, and whether it is an earlier one given back (the same request again).
@@ -157,10 +213,15 @@ pub fn create_task(api: &Api, actor: &Actor, args: &Object, key: Option<&str>) -
         my_day: text(args, "my_day")?,
         reminder_at: text(args, "reminder_at")?,
         reminder_repeat: text(args, "reminder_repeat")?,
+        pinned: boolean(args, "pinned")?.unwrap_or(false),
+        tags: args.get("tags").cloned(),
+        subtasks: args.get("subtasks").cloned(),
+        assignees: args.get("assignee_ids").cloned(),
     };
     let created = tasks::create_task(db, actor, &clock, &new, key)?;
     if !created.replayed {
-        api.hub.task_changed(&mut st, &created.task, None);
+        api.hub
+            .task_changed(&mut st, &tasks::Changed::of(None, created.task.clone(), &actor.user_id));
     }
     Ok((written(&created.task, &clock, !created.replayed), created.replayed))
 }
@@ -170,7 +231,7 @@ fn written(task: &tasks::Task, clock: &Clock, changed: bool) -> Value {
     json!({"task_id": task.id, "changed": changed, "version": task.version, "task": task.api(clock)})
 }
 
-pub const UPDATE_FIELDS: [&str; 8] = [
+pub const UPDATE_FIELDS: [&str; 12] = [
     "title",
     "note",
     "list_id",
@@ -179,6 +240,10 @@ pub const UPDATE_FIELDS: [&str; 8] = [
     "my_day",
     "reminder_at",
     "reminder_repeat",
+    "pinned",
+    "tags",
+    "subtasks",
+    "assignee_ids",
 ];
 
 pub fn patch_of(args: &Object, extra: &[&str]) -> Result<Patch> {
@@ -200,6 +265,10 @@ pub fn patch_of(args: &Object, extra: &[&str]) -> Result<Patch> {
         my_day: Change::of(args, "my_day")?,
         reminder_at: Change::of(args, "reminder_at")?,
         reminder_repeat: Change::of(args, "reminder_repeat")?,
+        pinned: boolean(args, "pinned")?,
+        tags: args.get("tags").cloned(),
+        subtasks: args.get("subtasks").cloned(),
+        assignees: args.get("assignee_ids").cloned(),
     })
 }
 

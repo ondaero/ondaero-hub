@@ -152,7 +152,7 @@ fn read(path: &Path) -> String {
 }
 
 /// A file served whole or in ranges, as aiohttp's `FileResponse` did.
-async fn served(path: PathBuf, headers: HeaderMap, uri: Uri) -> Response {
+pub async fn served(path: PathBuf, headers: HeaderMap, uri: Uri) -> Response {
     let mut request = axum::http::Request::new(Body::empty());
     *request.uri_mut() = uri;
     *request.headers_mut() = headers;

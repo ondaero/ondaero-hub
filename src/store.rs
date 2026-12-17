@@ -263,7 +263,7 @@ impl Store {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 2] = [
+const MIGRATIONS: [&str; 3] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -340,6 +340,35 @@ const MIGRATIONS: [&str; 2] = [
     ",
     // 2: a reminder that repeats.
     "ALTER TABLE tasks ADD COLUMN remind_repeat TEXT;",
+    // 3: pinning, tags, subtasks, assignees, attachments, comments, and who set a reminder.
+    "
+    ALTER TABLE tasks ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE tasks ADD COLUMN tags TEXT;
+    ALTER TABLE tasks ADD COLUMN subtasks TEXT;
+    ALTER TABLE tasks ADD COLUMN assignees TEXT;
+    ALTER TABLE tasks ADD COLUMN attachments TEXT;
+    ALTER TABLE tasks ADD COLUMN remind_by TEXT;
+    CREATE TABLE attachments (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        mime TEXT NOT NULL,
+        created_ms INTEGER NOT NULL,
+        created_by TEXT NOT NULL
+    );
+    CREATE INDEX attachments_task ON attachments (task_id);
+    CREATE TABLE comments (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        text TEXT NOT NULL,
+        created_ms INTEGER NOT NULL,
+        updated_ms INTEGER NOT NULL,
+        deleted INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX comments_task ON comments (task_id);
+    ",
 ];
 
 fn migrate(db: &Connection) -> Result<()> {
