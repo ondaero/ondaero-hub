@@ -1,0 +1,202 @@
+# Ondaero Hub: tasks API and MCP
+
+The hub's tasks can be read and changed by programs:
+
+- **REST**, under `/api/v1`. The full description is at `GET /api/v1/openapi.json` (OpenAPI 3.1).
+- **MCP**, at `/mcp`, for AI assistants.
+
+Both use the same code (`src/tasks.rs` under `src/api/ops.rs`), the same database, the same access rules, and
+the same sync. Whatever they change reaches the devices at once, over the devices' own socket. What the devices
+change, the API reads next.
+
+## Where it listens
+
+A listener of its own, apart from the devices' port:
+
+| Setting (`ONDAERO_HUB_…`) | Default | |
+|---|---|---|
+| `API_PORT` | `47803` | `0` turns it off |
+| `API_BIND` | `127.0.0.1` | only this computer reaches it |
+| `PUBLIC_URL` | `http://127.0.0.1:47803` | the address clients use: the OAuth issuer and the MCP address are made from it |
+| `API_ORIGINS` | none | web pages (`Origin`) allowed to call MCP from a browser, comma-separated |
+| `TZ` | the system's | the time zone of due times, "today" and reminders given without an offset (IANA, such as `Europe/Kyiv`) |
+
+In Docker, the API must listen inside the container: set `ONDAERO_HUB_API_BIND=0.0.0.0` and publish the port only
+to the host's own address, `-p 127.0.0.1:47803:47803`.
+
+It speaks plain HTTP. For anything other than this computer, put a reverse proxy with a real certificate in
+front (Caddy, nginx, a Cloudflare Tunnel), keep `API_BIND=127.0.0.1`, and set `PUBLIC_URL` to the proxy's
+`https://` address. Do not open the plain port to a network.
+
+## The model
+
+- A **person** (user) has devices and tokens. A hub that existed before this API keeps all its devices and
+  tasks under its first person, `Owner`.
+- A **space** holds lists. Its members are owners, editors or viewers. Owners and editors change what is in the
+  space; viewers only read. Each person gets a space of their own, `Personal`, with a list in it, `Tasks`.
+- A **task** is in one list. It has a title, a note, a status (`open`/`done`), and three things kept apart:
+  - **`due`**: a date (`YYYY-MM-DD`), with a time (`HH:MM`) or without one. A date is a calendar date: it never
+    moves with a time zone.
+  - **`my_day`**: the date the task is planned for, shown in My day of that day. It is not the due date.
+  - **`reminder`**: a moment. `reminder.state` says honestly what happened:
+    - `saved`: only the time is stored so far;
+    - `sent`: at that time the hub sent a note to the devices that were online, and `devices` says how many
+      (the hub does not learn whether a note was shown);
+    - `missed`: no device was online.
+
+    A task with no reminder but a due time is reminded at its due time, as before.
+- **`version`** grows with every change. An edit names the version it was made on. If the task changed since,
+  nothing is written and the answer is a conflict, with the task as it is now.
+
+## Access
+
+Every request carries `Authorization: Bearer <token>`. A token is never put in an address, and the hub never
+writes one, nor anything a task says, to its log.
+
+| Token | Where | What |
+|---|---|---|
+| API token `odt_…` | REST and MCP | reads only, unless made with write |
+| OAuth access token `oda_…` | MCP only | what the person allowed when signing in (an hour, renewed by a refresh token) |
+| a device's own token | REST only | the device's person, read and write |
+
+Every operation checks that the task's space has the caller's person in it. Someone else's id answers 404, just
+like an id that does not exist. A read-only token gets 403 `insufficient_scope` when it tries to change
+something.
+
+Tokens are made on the hub's computer:
+
+```sh
+ondaero-hub token add --name "My script"              # reads only
+ondaero-hub token add --name "Claude" --write         # reads and writes
+ondaero-hub token add --user <id> --days 30           # another person's, expiring
+ondaero-hub tokens                                    # list (never the tokens themselves)
+ondaero-hub token revoke <id>
+ondaero-hub users                                     # people; ondaero-hub user add NAME
+```
+
+A device can also make a token for its own person with `POST /api/v1/tokens`.
+
+## REST in short
+
+Errors look like `{"error": {"code", "message", "field"?}}`:
+
+| Status | Codes |
+|---|---|
+| 401 | `unauthorized` |
+| 403 | `insufficient_scope`, `forbidden` |
+| 404 | `not_found` |
+| 409 | `version_conflict` (with `current`) |
+| 422 | `invalid` (with `field`), `idempotency_key_reused` |
+| 428 | `version_required` |
+
+A change answers `{"task_id", "changed", "version", "task"}`. `changed: false` means the task already was so.
+
+```sh
+H=http://127.0.0.1:47803/api/v1; T="Authorization: Bearer $TOKEN"; J="Content-Type: application/json"
+
+curl -s -H "$T" $H/lists                                  # lists, and today's date and weekday here
+curl -s -H "$T" -H "$J" $H/lists -d '{"name": "Work projects"}'
+
+# A task; the same Idempotency-Key and body again within a day gives back the same task (200, not 201).
+curl -s -H "$T" -H "$J" -H "Idempotency-Key: 6f1c…" $H/tasks \
+     -d '{"title": "Report", "list_name": "Work projects", "due_date": "2026-12-18",
+          "my_day": "2026-12-23", "reminder_at": "2026-12-23T10:00"}'
+
+curl -s -H "$T" "$H/tasks?list_id=…&status=open&due_to=2026-12-31&query=report&limit=50"
+curl -s -H "$T" "$H/tasks?cursor=<next_cursor>"           # the next page
+curl -si -H "$T" $H/tasks/<id>                            # ETag: "3"
+
+curl -s -X PATCH -H "$T" -H "$J" -H 'If-Match: "3"' $H/tasks/<id> -d '{"title": "Report v2", "note": null}'
+curl -s -X POST -H "$T" $H/tasks/<id>/complete            # …/reopen
+curl -s -X PUT -H "$T" -H "$J" $H/tasks/<id>/my-day -d '{"date": "2026-12-23"}'   # DELETE takes it out
+curl -s -X PUT -H "$T" -H "$J" $H/tasks/<id>/reminder -d '{"at": "2026-12-23T10:00"}'  # DELETE takes it away
+```
+
+Dates accept `today` and `tomorrow`. Times are `HH:MM` on the 24-hour clock. A reminder is
+`2026-12-23T10:00` in the hub's time zone, or RFC 3339 with an offset, and must be in the future. A task has no
+delete in this version.
+
+## MCP
+
+Streamable HTTP at `<PUBLIC_URL>/mcp`. Each answer is one JSON object. Supported revisions:
+
+- **2026-07-28** (current): stateless, with `server/discover`, the `Mcp-Method` and `Mcp-Name` headers, and
+  `resultType`.
+- **2025-11-25, 2025-06-18, 2025-03-26** (`initialize` first): served too. No session id is given.
+
+Tools:
+
+| Tool | Arguments |
+|---|---|
+| `list_lists` | none |
+| `list_tasks` | `list_id`, `status`, `due_from`, `due_to`, `my_day`, `query`, `sort`, `limit`, `cursor` |
+| `get_task` | `task_id` |
+| `create_task` | `title`, `note`, `list_id` or `list_name`, `due_date`, `due_time`, `my_day`, `reminder_at`, `request_id` |
+| `update_task` | `task_id`, `expected_version`, and the fields to change (`null` clears) |
+| `complete_task`, `reopen_task` | `task_id` |
+| `set_my_day` | `task_id`, `date` (`null` takes it out) |
+| `set_reminder` | `task_id`, `at` (`null` takes it away) |
+
+Every write gives back the task's id and its new state. Any part of the request that is not right comes back as
+the tool's error (`isError`), with the field and the reason. `create_task` with the same `request_id` gives back
+the task made the first time. With no `request_id`, the same request within ten minutes does the same.
+
+This version has no bulk delete, no access to the whole database, and no other commands.
+
+### Connecting a client
+
+**On the hub's own computer** (self-hosted, local), with an API token:
+
+```sh
+claude mcp add --transport http ondaero http://127.0.0.1:47803/mcp --header "Authorization: Bearer odt_…"
+```
+
+or, in a client's JSON config:
+
+```json
+{"mcpServers": {"ondaero": {"type": "http", "url": "http://127.0.0.1:47803/mcp",
+                            "headers": {"Authorization": "Bearer odt_…"}}}}
+```
+
+**From elsewhere** (another computer, or a cloud assistant such as claude.ai):
+
+1. Put the API listener behind HTTPS (see "Where it listens") and set `ONDAERO_HUB_PUBLIC_URL`.
+2. Add `<PUBLIC_URL>/mcp` as a remote MCP server (on claude.ai: a custom connector). With no token, the client
+   gets 401 and finds the sign-in itself:
+   - `/.well-known/oauth-protected-resource/mcp`, then `/.well-known/oauth-authorization-server`;
+   - a Client ID Metadata Document, or `POST /oauth/register`;
+   - PKCE S256.
+3. The hub's sign-in page asks for a code. Make one on the hub's computer:
+   `ondaero-hub signin-code` (it lasts ten minutes and works once). Add `--write` to let it allow changes. On the
+   page, tick "Also allow it to change tasks" only if it should.
+
+### What was checked, and what was not
+
+Checked (`cargo test`, `tests/api.rs`, and a run on a copy of a real hub's database, 2026-12-17):
+
+- REST and MCP:
+  - access, scopes, other people's ids, versions and conflicts;
+  - idempotency, pages, dates in a far time zone;
+  - a reminder going out, the transport rules of 2026-07-28 and of the earlier handshake.
+- The OAuth flow, against the hub's own endpoints, with a test client:
+  - metadata, registration, sign-in with a code, PKCE, `iss`;
+  - refresh rotation, the audience check, `insufficient_scope`.
+- The official MCP Python SDK (2.3) as the client, over local HTTP with API tokens.
+  - It went through `server/discover` to 2026-07-28, and also through the earlier `initialize` handshake.
+  - It made a task in the list "Рабочие проекты": due Friday, in My day of Wednesday, with its own reminder.
+  - The same request again gave back the same id with `created: false`.
+  - A read-only token was refused, and another person got "not found".
+- Two devices on the protocol 2 socket, standing in for the PC and the phone.
+  - Both got the task with the same id and fields.
+  - The "phone" marked it done with protocol 2's fields only. The "PC" heard it, and REST then read `done`, with
+    the list, due date, My day and reminder unchanged.
+- That run used a copy of a real hub's database. Its migration kept every device and task.
+
+Not checked:
+
+- Claude Code or claude.ai as the client. The Claude Code CLI on the test computer was not signed in, so it could
+  not be run.
+- Behind an HTTPS proxy.
+- claude.ai or another cloud client signing in with OAuth.
+- Fetching a real Client ID Metadata Document.
+- The Windows and Android apps themselves: their Tasks screens do not use the hub's lists, My day or reminders yet.

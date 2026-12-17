@@ -17,6 +17,16 @@ pub struct Config {
     pub bind: Option<IpAddr>,
     pub setup_token: Option<String>,
     pub phone_url: Option<String>,
+    /// The time zone of due times and "today" (IANA); the system's if empty.
+    pub time_zone: String,
+    /// The API and MCP listener: off when its port is 0. Only this computer reaches it unless `api_bind` says
+    /// otherwise; a reverse proxy in front gives it to the internet (README).
+    pub api_port: Option<u16>,
+    pub api_bind: IpAddr,
+    /// The address clients reach the API at, as they see it (behind a proxy: its https address).
+    pub public_url: String,
+    /// Web pages allowed to call MCP from a browser (`Origin`); none by default.
+    pub api_origins: Vec<String>,
 }
 
 /// `ONDAERO_HUB_<name>` from the environment; `ISLE_HUB_<name>` still works.
@@ -60,6 +70,29 @@ impl Config {
         let plain = setting("PLAIN", if setup_token.is_some() { "1" } else { "0" }) == "1";
         let phone_url = read(Path::new(&setting("PHONE_FILE", "/etc/ondaero-hub/phone-url")));
         let bind = setting("BIND", "");
+        let api_port = port("API_PORT", "47803")?;
+        let api_bind = setting("API_BIND", "127.0.0.1");
+        let api_bind: IpAddr = api_bind
+            .parse()
+            .map_err(|_| format!("ONDAERO_HUB_API_BIND is not an address: {api_bind}"))?;
+        let shown_host = if api_bind.is_unspecified() {
+            "127.0.0.1".to_string()
+        } else {
+            api_bind.to_string()
+        };
+        let shown_host = if shown_host.contains(':') {
+            format!("[{shown_host}]")
+        } else {
+            shown_host
+        };
+        let public_url = setting("PUBLIC_URL", &format!("http://{shown_host}:{api_port}"))
+            .trim_end_matches('/')
+            .to_string();
+        if !(public_url.starts_with("https://") || public_url.starts_with("http://")) {
+            return Err(format!(
+                "ONDAERO_HUB_PUBLIC_URL is not an http(s) address: {public_url}"
+            ));
+        }
         Ok(Config {
             db,
             data_dir,
@@ -77,6 +110,15 @@ impl Config {
             },
             setup_token,
             phone_url: (!phone_url.is_empty()).then_some(phone_url),
+            time_zone: setting("TZ", ""),
+            api_port: Some(api_port).filter(|port| *port != 0),
+            api_bind,
+            public_url,
+            api_origins: setting("API_ORIGINS", "")
+                .split(',')
+                .map(|origin| origin.trim().trim_end_matches('/').to_string())
+                .filter(|origin| !origin.is_empty())
+                .collect(),
         })
     }
 }

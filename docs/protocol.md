@@ -92,7 +92,7 @@ Tokens go only in `Authorization: Bearer …`, never in an address.
 
 | `t` | Fields | When |
 |---|---|---|
-| `welcome` | `protocol`, `server: {name, version}`, `tls: {port, fingerprint}`, `you`, `server_ms`, `devices`, `timer`, `tasks`, `media`, `settings`, `focus_log` | right after connecting |
+| `welcome` | `protocol`, `server: {name, version}`, `tls: {port, fingerprint}`, `you`, `server_ms`, `devices`, `timer`, `tasks`, `lists`, `media`, `settings`, `focus_log` | right after connecting (`tasks` and `lists`: those of this device's person) |
 | `device` | `device` | a device came, went, or changed |
 | `device_removed` | `id` | a device was removed |
 | `join_request`, `join_done` | see Joining | to owners |
@@ -103,6 +103,7 @@ Tokens go only in `Authorization: Bearer …`, never in an address.
 | `media` | `device`, `data` or `null` | something plays, changed, or stopped |
 | `timer` | `state`, sometimes `finished`/`next` | the timer changed |
 | `task` | `op: "put"`, `task` / `op: "delete"`, `id`, `updated_ms` | a task changed |
+| `list` | `op: "put"`, `list: {id, space_id, name, position, default, updated_ms}` | a list was made or changed |
 
 ### From a device
 
@@ -117,7 +118,7 @@ Tokens go only in `Authorization: Bearer …`, never in an address.
 | `command` | `to`, `name`, `args` | to `to`: a device id, `others`, `computers`, `phones`, `all` |
 | `media` | `data` or `null` | to the others |
 | `timer` | `action`: `start`, `pause`, `stop`, `skip`, `phase`, `config`, `set` | applies, sends `timer` to all |
-| `task` | `op: "put"`, `task: {id,title,done,done_at_ms,created_ms,updated_ms,due_ms}` / `op: "delete"`, `id`, `updated_ms` | keeps the newer; a time more than a minute ahead of the hub's clock is taken as now |
+| `task` | `op: "put"`, `task: {id,title,done,done_at_ms,created_ms,updated_ms,due_ms}` (and, from a device of the Tasks screen, `list_id`, `note`, `due_date`, `due_time`, `plan_day`, `remind_at_ms`) / `op: "delete"`, `id`, `updated_ms` | keeps the newer if the person may change the task; fields not sent stay as they are; a time more than a minute ahead of the hub's clock is taken as now |
 | `rename` | `name` | renames this device |
 
 ### Commands
@@ -155,6 +156,21 @@ yes on that device unless they allowed that sender for it.
 `state`: `{"phase":"idle|focus|short_break|long_break","running","ends_at_ms","started_at_ms","remaining_ms",
 "duration_ms","completed_sessions","config":{...}}` — times in ms UTC; a device corrects for its clock with
 `server_ms`. Task ids are UUIDs; the larger `updated_ms` wins; deletions are kept 30 days.
+
+A task, as the hub sends it, has protocol 2's seven fields and then those of the Tasks screen:
+
+- `list_id`, `note` and `version` (it grows with every change).
+- `due_date` (`YYYY-MM-DD`) and `due_time` (`HH:MM` on the hub's clock, or `null`). For devices that know only
+  `due_ms`, the hub keeps that as the same moment: a due date without a time is midnight there. A device that
+  sends only `due_ms` changes the due date only if the moment differs from the one it was given.
+- `plan_day`: the date the task is in My day of (not its due date).
+- `remind_at_ms`: its reminder, apart from the due date. At that moment the hub sends a `note` event with code
+  `reminder` and `args: {title, task_id}`. With no reminder, a task with a due time is reminded at its due time,
+  as before.
+
+A device sees, and is told about, only the tasks of the spaces its person is in (every device so far belongs to
+the hub's first person). Programs use the REST API and MCP on the hub's API port ([api.md](api.md)), not this
+socket.
 
 ## Moving from protocol 1
 

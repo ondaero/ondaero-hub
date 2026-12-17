@@ -20,6 +20,7 @@ use crate::hub::{Hub, KEEPALIVE, Outgoing};
 use crate::joining::Status;
 use crate::py;
 use crate::store::now_ms;
+use crate::tasks;
 use crate::{PROTOCOL, VERSION};
 
 /// The biggest message a device may send.
@@ -63,6 +64,7 @@ async fn connected(hub: Arc<Hub>, device_id: String, socket: WebSocket) {
         crate::hub::logged(store.seen(device));
         let you = device.public(true);
         let (kind, owner) = (device.kind.clone(), device.is_owner());
+        let user = device.user_id.clone();
         st.sockets
             .entry(device_id.clone())
             .or_default()
@@ -78,7 +80,10 @@ async fn connected(hub: Arc<Hub>, device_id: String, socket: WebSocket) {
             "server_ms": now_ms(),
             "devices": hub.device_list(&st),
             "timer": st.timer.state(now_ms()),
-            "tasks": crate::hub::logged(st.store.tasks()),
+            "tasks": crate::hub::logged(tasks::tasks_of(st.store.connection(), &user).map_err(crate::hub::db_error))
+                .iter().map(tasks::Task::wire).collect::<Vec<_>>(),
+            "lists": crate::hub::logged(tasks::lists_of(st.store.connection(), &user).map_err(crate::hub::db_error))
+                .iter().map(tasks::List::wire).collect::<Vec<_>>(),
             "media": Value::Object(st.media.iter().map(|(key, value)| (key.clone(), value.clone())).collect()),
             "settings": Value::Object(st.settings.clone()),
             "focus_log": Value::Array(st.focus_log.clone()),

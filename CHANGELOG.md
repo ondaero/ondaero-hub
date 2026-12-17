@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.8.0
+
+- A tasks API: REST under `/api/v1`, with an OpenAPI description and curl examples in `docs/api.md`.
+  - Lists, search and filters, with pages.
+  - Create and edit tasks: errors name the field, a retry does not create a second task (`Idempotency-Key`),
+    and an edit of an older version is a conflict.
+  - Complete and reopen; My day; reminders.
+- MCP over Streamable HTTP (2026-07-28 and the earlier handshake) at `/mcp`, with nine tools. MCP clients sign in
+  with OAuth 2.1:
+  - protected-resource metadata, PKCE, Client ID Metadata Documents or registration;
+  - a one-time sign-in code from `ondaero-hub signin-code`.
+- People, spaces and lists. A task has a list, a note, a due date with or without a time, a day in My day and a
+  reminder, each kept apart. Dates do not move with time zones (`ONDAERO_HUB_TZ`).
+- Devices get the new fields and `list` messages over the same socket. A device that does not know them keeps
+  working, and what it does not send stays as it was.
+- API tokens read only unless made to write (`ondaero-hub token add`). Every operation checks the token's person
+  against the task's space; someone else's task is "not found".
+- The API and MCP listen on 127.0.0.1:47803 only unless told otherwise. The hub logs neither tokens nor what
+  tasks say.
+- The database gains its first numbered migration. The Python hub and 0.7 still run on it.
+
 ## 0.7.0
 
 - The hub is written in Rust: one static program, no Python to install. The protocol, the database and the

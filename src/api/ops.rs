@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The operations REST and MCP share: each reads its arguments from a JSON object, checks them, runs the `tasks`
+//! function under the hub's lock and, for a change, tells the devices. A REST body and an MCP tool's arguments
+//! use the same names.
+
+use rusqlite::Connection;
+use serde_json::{Value, json};
+
+use super::Api;
+use crate::py::Object;
+use crate::tasks::{self, Actor, Change, Changed, Clock, Error, NewTask, Patch, Query, Result, invalid};
+
+/// Reads under the hub's lock.
+fn reading<T>(api: &Api, work: impl FnOnce(&Connection, &Clock) -> Result<T>) -> Result<T> {
+    let st = api.hub.lock();
+    work(st.store.connection(), &api.hub.config.clock)
+}
+
+/// A change under the hub's lock; the devices of the task's space hear of it before the lock goes.
+fn changing(api: &Api, work: impl FnOnce(&Connection, &Clock) -> Result<Changed>) -> Result<Changed> {
+    let mut st = api.hub.lock();
+    let changed = work(st.store.connection(), &api.hub.config.clock)?;
+    if !changed.same {
+        api.hub
+            .task_changed(&mut st, &changed.task, changed.left_space.as_deref());
+    }
+    Ok(changed)
+}
+
+/// Only these keys: a misspelt one is an error, not silently nothing.
+pub fn only(args: &Object, allowed: &[&str]) -> Result<()> {
+    match args.keys().find(|key| !allowed.contains(&key.as_str())) {
+        Some(key) => Err(invalid(key, format!("unknown field; known: {}", allowed.join(", ")))),
+        None => Ok(()),
+    }
+}
+
+/// A string field: missing (or `null`) is `None`.
+pub fn text(args: &Object, key: &str) -> Result<Option<String>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(invalid(key, "a string")),
+    }
+}
+
+pub fn required(args: &Object, key: &str) -> Result<String> {
+    text(args, key)?.ok_or_else(|| invalid(key, "is required"))
+}
+
+pub fn integer(args: &Object, key: &str) -> Result<Option<i64>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number.as_i64().map(Some).ok_or_else(|| invalid(key, "a whole number")),
+        Some(Value::String(text)) => text
+            .trim()
+            .parse()
+            .map(Some)
+            .map_err(|_| invalid(key, "a whole number")),
+        Some(_) => Err(invalid(key, "a whole number")),
+    }
+}
+
+fn today(clock: &Clock) -> Value {
+    let day = clock.today();
+    json!({"date": day.to_string(), "weekday": day.strftime("%A").to_string(), "time_zone": clock.name})
+}
+
+/// The lists the caller sees, with today's date in the hub's time zone.
+pub fn lists(api: &Api, actor: &Actor) -> Result<Value> {
+    reading(api, |db, clock| {
+        Ok(json!({"lists": tasks::list_lists(db, actor)?, "today": today(clock)}))
+    })
+}
+
+pub fn create_list(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
+    only(args, &["name", "space_id"])?;
+    let name = required(args, "name")?;
+    let space = text(args, "space_id")?;
+    let st = api.hub.lock();
+    let list = tasks::create_list(st.store.connection(), actor, &name, space.as_deref())?;
+    api.hub.list_changed(&st, &list);
+    Ok(json!({"id": list.id, "name": list.name, "space_id": list.space_id}))
+}
+
+pub const QUERY_FIELDS: [&str; 9] = [
+    "list_id", "status", "due_from", "due_to", "my_day", "query", "sort", "limit", "cursor",
+];
+
+pub fn query_of(args: &Object) -> Result<Query> {
+    only(args, &QUERY_FIELDS)?;
+    let limit = integer(args, "limit")?;
+    Ok(Query {
+        list_id: text(args, "list_id")?,
+        status: text(args, "status")?,
+        due_from: text(args, "due_from")?,
+        due_to: text(args, "due_to")?,
+        my_day: text(args, "my_day")?,
+        text: text(args, "query")?,
+        sort: text(args, "sort")?,
+        limit: match limit {
+            Some(limit) if limit < 1 => return Err(invalid("limit", format!("from 1 to {}", tasks::PAGE_MAX))),
+            limit => limit.map(|limit| limit as usize),
+        },
+        cursor: text(args, "cursor")?,
+    })
+}
+
+pub fn list_tasks(api: &Api, actor: &Actor, query: &Query) -> Result<Value> {
+    reading(api, |db, clock| {
+        let page = tasks::list_tasks(db, actor, clock, query)?;
+        Ok(json!({
+            "tasks": page.tasks.iter().map(|task| task.api(clock)).collect::<Vec<_>>(),
+            "next_cursor": page.next_cursor,
+        }))
+    })
+}
+
+pub fn get_task(api: &Api, actor: &Actor, id: &str) -> Result<(Value, i64)> {
+    reading(api, |db, clock| {
+        let task = tasks::get_task(db, actor, id)?;
+        Ok((task.api(clock), task.version))
+    })
+}
+
+pub const CREATE_FIELDS: [&str; 8] = [
+    "title",
+    "note",
+    "list_id",
+    "list_name",
+    "due_date",
+    "due_time",
+    "my_day",
+    "reminder_at",
+];
+
+/// A new task: its answer, and whether it is an earlier one given back (the same request again).
+pub fn create_task(api: &Api, actor: &Actor, args: &Object, key: Option<&str>) -> Result<(Value, bool)> {
+    only(args, &[&CREATE_FIELDS[..], &["request_id"]].concat())?;
+    let list_name = text(args, "list_name")?;
+    let mut st = api.hub.lock();
+    let clock = api.hub.config.clock.clone();
+    let db = st.store.connection();
+    let list_id = match (text(args, "list_id")?, list_name) {
+        (Some(_), Some(_)) => return Err(invalid("list_name", "give list_id or list_name, not both")),
+        (Some(id), None) => Some(id),
+        (None, Some(name)) => Some(tasks::list_named(db, actor, &name)?.id),
+        (None, None) => None,
+    };
+    let new = NewTask {
+        title: required(args, "title")?,
+        note: text(args, "note")?,
+        list_id,
+        due_date: text(args, "due_date")?,
+        due_time: text(args, "due_time")?,
+        my_day: text(args, "my_day")?,
+        reminder_at: text(args, "reminder_at")?,
+    };
+    let created = tasks::create_task(db, actor, &clock, &new, key)?;
+    if !created.replayed {
+        api.hub.task_changed(&mut st, &created.task, None);
+    }
+    Ok((written(&created.task, &clock, !created.replayed), created.replayed))
+}
+
+/// What a change gives back: the task's id, whether anything changed, and the task as it is now.
+fn written(task: &tasks::Task, clock: &Clock, changed: bool) -> Value {
+    json!({"task_id": task.id, "changed": changed, "version": task.version, "task": task.api(clock)})
+}
+
+pub const UPDATE_FIELDS: [&str; 7] = [
+    "title",
+    "note",
+    "list_id",
+    "due_date",
+    "due_time",
+    "my_day",
+    "reminder_at",
+];
+
+pub fn patch_of(args: &Object, extra: &[&str]) -> Result<Patch> {
+    only(args, &[&UPDATE_FIELDS[..], extra].concat())?;
+    let title = match args.get("title") {
+        Some(Value::Null) => return Err(invalid("title", "a task keeps a title")),
+        _ => text(args, "title")?,
+    };
+    let list_id = match args.get("list_id") {
+        Some(Value::Null) => return Err(invalid("list_id", "a task stays in a list")),
+        _ => text(args, "list_id")?,
+    };
+    Ok(Patch {
+        title,
+        note: Change::of(args, "note")?,
+        list_id,
+        due_date: Change::of(args, "due_date")?,
+        due_time: Change::of(args, "due_time")?,
+        my_day: Change::of(args, "my_day")?,
+        reminder_at: Change::of(args, "reminder_at")?,
+    })
+}
+
+pub fn update_task(api: &Api, actor: &Actor, id: &str, patch: &Patch, version: Option<i64>) -> Result<Value> {
+    let changed = changing(api, |db, clock| {
+        tasks::update_task(db, actor, clock, id, patch, version)
+    })?;
+    Ok(written(&changed.task, &api.hub.config.clock, !changed.same))
+}
+
+pub fn set_done(api: &Api, actor: &Actor, id: &str, done: bool) -> Result<Value> {
+    let changed = changing(api, |db, _| tasks::set_done(db, actor, id, done))?;
+    Ok(written(&changed.task, &api.hub.config.clock, !changed.same))
+}
+
+pub fn set_my_day(api: &Api, actor: &Actor, id: &str, date: Option<&str>) -> Result<Value> {
+    let changed = changing(api, |db, clock| tasks::set_my_day(db, actor, clock, id, date))?;
+    Ok(written(&changed.task, &api.hub.config.clock, !changed.same))
+}
+
+pub fn set_reminder(api: &Api, actor: &Actor, id: &str, at: Option<&str>) -> Result<Value> {
+    let changed = changing(api, |db, clock| tasks::set_reminder(db, actor, clock, id, at))?;
+    Ok(written(&changed.task, &api.hub.config.clock, !changed.same))
+}
+
+/// The caller and what it may do.
+pub fn me(api: &Api, actor: &Actor) -> Result<Value> {
+    reading(api, |db, clock| {
+        let spaces: Vec<Value> = tasks::spaces(db, &actor.user_id)?
+            .into_iter()
+            .map(|(id, name, role)| json!({"id": id, "name": name, "role": role.name()}))
+            .collect();
+        let scopes = if actor.write {
+            vec![tasks::READ, tasks::WRITE]
+        } else {
+            vec![tasks::READ]
+        };
+        Ok(json!({
+            "user": {"id": actor.user_id, "name": tasks::user_name(db, &actor.user_id)?},
+            "scopes": scopes,
+            "spaces": spaces,
+            "today": today(clock),
+        }))
+    })
+}
+
+/// A token for the caller's own person (`write` only if the caller itself writes).
+pub fn create_token(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
+    only(args, &["name", "scopes", "expires_in_days"])?;
+    if !actor.principal.starts_with("device:") {
+        return Err(Error::Forbidden(
+            "tokens are made from a device or with `ondaero-hub token add`".into(),
+        ));
+    }
+    let write = match args.get("scopes") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(scopes)) => {
+            let mut write = false;
+            for scope in scopes {
+                match scope.as_str() {
+                    Some(tasks::READ) => {}
+                    Some(tasks::WRITE) => write = true,
+                    _ => return Err(invalid("scopes", "tasks:read and tasks:write")),
+                }
+            }
+            write
+        }
+        Some(_) => return Err(invalid("scopes", "a list such as [\"tasks:read\"]")),
+    };
+    let expires = match integer(args, "expires_in_days")? {
+        Some(days) if !(1..=3650).contains(&days) => return Err(invalid("expires_in_days", "from 1 to 3650")),
+        days => days.map(|days| crate::store::now_ms() + days * 24 * 3600 * 1000),
+    };
+    let name = text(args, "name")?.unwrap_or_default();
+    let st = api.hub.lock();
+    let (mut shown, token) = tasks::add_token(st.store.connection(), &actor.user_id, &name, write, expires)?;
+    shown["token"] = json!(token);
+    Ok(shown)
+}
+
+pub fn tokens(api: &Api, actor: &Actor) -> Result<Value> {
+    reading(api, |db, _| {
+        Ok(json!({"tokens": tasks::tokens(db, Some(&actor.user_id))?}))
+    })
+}
+
+pub fn revoke_token(api: &Api, actor: &Actor, id: &str) -> Result<()> {
+    if !actor.write {
+        return Err(Error::Scope);
+    }
+    reading(api, |db, _| {
+        if tasks::revoke_token(db, Some(&actor.user_id), id)? {
+            Ok(())
+        } else {
+            Err(Error::NotFound("token"))
+        }
+    })
+}

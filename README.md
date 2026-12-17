@@ -63,6 +63,7 @@ program can go back the same way: nothing in the data changes shape.
 | 47801/tcp | devices (TLS) |
 | 47802/udp | devices find the hub on the local network |
 | 47800/tcp | only while devices move from protocol 1 (plain, see `docs/protocol.md`) |
+| 47803/tcp | the tasks API and MCP, on 127.0.0.1 only (see [docs/api.md](docs/api.md)) |
 
 Away from home, devices reach the hub through a VPN you already use (WireGuard, Tailscale, NetBird…) or through a
 port you forward. Add that address on a device in **Settings → Devices → Hub addresses**.
@@ -82,9 +83,21 @@ All optional, as environment variables:
 | `ONDAERO_HUB_TOKEN_FILE` | `/etc/ondaero-hub/token` | only to move devices from protocol 1 (see `docs/protocol.md`) |
 | `ONDAERO_HUB_PHONE_FILE` | `/etc/ondaero-hub/phone-url` | protocol 1: the phone asked to reject a call |
 | `ONDAERO_HUB_PORT` | `47800` | protocol 1: the plain port, open while the token file is there |
+| `ONDAERO_HUB_TZ` | the system's | the time zone of due times and "today" (IANA, such as `Europe/Kyiv`) |
+| `ONDAERO_HUB_API_PORT` | `47803` | the tasks API and MCP; `0` turns them off |
+| `ONDAERO_HUB_API_BIND` | `127.0.0.1` | its address: keep it local and put an HTTPS proxy in front for anything else |
+| `ONDAERO_HUB_PUBLIC_URL` | `http://127.0.0.1:47803` | the address clients reach the API at (the proxy's `https://…`) |
+| `ONDAERO_HUB_API_ORIGINS` | none | web pages allowed to call MCP from a browser |
 | `RUST_LOG` | `info` | how much the log tells |
 
 `ISLE_HUB_*`, the names from before Ondaero, still work.
+
+## Tasks API and MCP
+
+Programs and AI assistants read and change the tasks over REST (`/api/v1`) and MCP (`/mcp`). Both share the
+devices' database, access rules and sync. Tokens are made with `ondaero-hub token add` (they only read unless
+made with `--write`). See [docs/api.md](docs/api.md): examples, connecting a client on this computer or from the
+cloud, and what has been checked.
 
 ## Security
 
@@ -92,6 +105,8 @@ All optional, as environment variables:
 - Devices pin the hub's own certificate. Joining proves both sides saw the same certificate, so a hub in the
   middle cannot join or listen in.
 - A new device joins only with a one-time code and the yes of a device you already have.
+- API tokens read only unless made to write; every request is checked against the spaces of the token's
+  person. The API listens on 127.0.0.1 unless told otherwise, and logs neither tokens nor what tasks say.
 - Traffic between devices goes through the hub over TLS. It is **not** end-to-end encrypted: whoever runs the hub
   can read what passes through it. Run it on a computer you trust.
 

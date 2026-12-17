@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use common::TestHub;
 use ondaero_hub::pomodoro::Pomodoro;
 use ondaero_hub::store::Store;
-use ondaero_hub::{discovery, hub, joining, py};
+use ondaero_hub::{discovery, hub, joining, py, tasks};
 use serde_json::{Value, json};
 
 fn fixtures() -> PathBuf {
@@ -26,6 +26,34 @@ fn object(value: &Value) -> py::Object {
 }
 
 /// A copy of a fixture database, to open and change.
+/// Tasks as protocol 2 gave them: its seven fields (the hub now sends more, which old devices pass over).
+fn legacy(tasks: &Value) -> Value {
+    const FIELDS: [&str; 7] = [
+        "id",
+        "title",
+        "done",
+        "done_at_ms",
+        "created_ms",
+        "updated_ms",
+        "due_ms",
+    ];
+    Value::Array(
+        tasks
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|task| FIELDS.iter().map(|key| (key.to_string(), task[*key].clone())).collect())
+            .collect(),
+    )
+}
+
+/// The tasks of the hub's first person, as devices get them.
+fn wire_tasks(store: &Store) -> Value {
+    let user = store.first_user().unwrap();
+    let tasks = tasks::tasks_of(store.connection(), &user).unwrap();
+    Value::Array(tasks.iter().map(tasks::Task::wire).collect())
+}
+
 fn copy_of(name: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sync.db");
@@ -188,8 +216,13 @@ fn the_python_hubs_database_reads_the_same() {
         .map(|device| device.public(false))
         .collect();
     assert_eq!(Value::Array(devices), expected["devices"]);
-    assert_eq!(Value::Array(store.tasks().unwrap()), expected["tasks"]);
-    assert_eq!(Value::Array(store.due_tasks(0).unwrap()), expected["due_tasks"]);
+    assert_eq!(legacy(&wire_tasks(&store)), expected["tasks"]);
+    let due: Vec<Value> = tasks::reminders_after(store.connection(), 0)
+        .unwrap()
+        .iter()
+        .map(|(_, task)| task.wire())
+        .collect();
+    assert_eq!(legacy(&Value::Array(due)), expected["due_tasks"]);
     for (key, value) in expected["kv"].as_object().unwrap() {
         assert_eq!(&store.get(key).unwrap(), value, "{key}");
     }
@@ -223,7 +256,7 @@ fn a_database_from_before_roles_is_brought_up_to_date() {
         .map(|device| device.public(false))
         .collect();
     assert_eq!(Value::Array(devices), expected["devices"]);
-    assert_eq!(Value::Array(store.tasks().unwrap()), expected["tasks"]);
+    assert_eq!(legacy(&wire_tasks(&store)), expected["tasks"]);
     assert_eq!(
         store.device_by_token("test").unwrap().unwrap().public(false),
         expected["by_token_test"]
@@ -285,7 +318,7 @@ async fn devices_sign_in_with_their_tokens_and_see_their_data() {
     };
     assert_eq!(without_online(&listed), without_online(&expected["devices"]));
     let (_ws, welcome) = client.connect_ws(owner).await;
-    assert_eq!(welcome["tasks"], expected["tasks"]);
+    assert_eq!(legacy(&welcome["tasks"]), expected["tasks"]);
     assert_eq!(
         welcome["settings"],
         json!({"focus_quiet": false, "battery_low": 15, "battery_full": 80,

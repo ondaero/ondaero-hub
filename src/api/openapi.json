@@ -1,0 +1,194 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Ondaero Hub API",
+    "version": "1",
+    "description": "The tasks of the person a token belongs to. The same operations, database, access rules and device sync as the hub's MCP server (/mcp). Dates are YYYY-MM-DD and never move with time zones; a due time is HH:MM on the hub's clock; a reminder is a moment. Errors are {\"error\": {\"code\", \"message\", \"field\"?}}."
+  },
+  "servers": [{"url": "http://127.0.0.1:47803/api/v1"}],
+  "security": [{"bearer": []}],
+  "components": {
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "An API token (odt_…, `ondaero-hub token add`; it only reads unless made with --write) or a device's own token."
+      }
+    },
+    "parameters": {
+      "id": {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": ["code", "message"],
+            "properties": {
+              "code": {"type": "string", "enum": ["unauthorized", "insufficient_scope", "forbidden", "not_found", "invalid", "bad_json", "version_required", "version_conflict", "idempotency_key_reused", "internal"]},
+              "message": {"type": "string"},
+              "field": {"type": "string", "description": "The field that is wrong (code invalid)."},
+              "current": {"$ref": "#/components/schemas/Task", "description": "The task as it is now (code version_conflict)."}
+            }
+          }
+        }
+      },
+      "Task": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "string"},
+          "list_id": {"type": "string"},
+          "space_id": {"type": "string"},
+          "title": {"type": "string"},
+          "note": {"type": "string"},
+          "status": {"type": "string", "enum": ["open", "done"]},
+          "done_at": {"type": ["string", "null"], "format": "date-time"},
+          "due": {
+            "type": ["object", "null"],
+            "properties": {"date": {"type": "string", "format": "date"}, "time": {"type": ["string", "null"], "pattern": "^\\d{2}:\\d{2}$"}}
+          },
+          "my_day": {"type": ["string", "null"], "format": "date", "description": "The day it is planned for (My day). Not its due date."},
+          "reminder": {
+            "type": ["object", "null"],
+            "properties": {
+              "at": {"type": "string", "format": "date-time", "description": "With the hub's offset."},
+              "at_ms": {"type": "integer"},
+              "state": {"type": "string", "enum": ["saved", "sent", "missed"], "description": "saved: only the time is stored so far. sent: the hub sent a note to the devices online then (it does not learn whether one was shown). missed: no device was online."},
+              "sent_at": {"type": ["string", "null"], "format": "date-time"},
+              "devices": {"type": ["integer", "null"]},
+              "note": {"type": "string"}
+            }
+          },
+          "created_at": {"type": "string", "format": "date-time"},
+          "updated_at": {"type": "string", "format": "date-time"},
+          "version": {"type": "integer", "description": "Grows with every change; PATCH needs it (If-Match or \"version\")."}
+        }
+      },
+      "Written": {
+        "type": "object",
+        "properties": {
+          "task_id": {"type": "string"},
+          "changed": {"type": "boolean", "description": "false: it already was so (or an earlier same create was given back)."},
+          "version": {"type": "integer"},
+          "task": {"$ref": "#/components/schemas/Task"}
+        }
+      },
+      "NewTask": {
+        "type": "object",
+        "required": ["title"],
+        "additionalProperties": false,
+        "properties": {
+          "title": {"type": "string", "maxLength": 500},
+          "note": {"type": "string", "maxLength": 10000},
+          "list_id": {"type": "string", "description": "Default: the person's default list."},
+          "list_name": {"type": "string", "description": "Or the list's exact name (letter case aside)."},
+          "due_date": {"type": "string", "description": "YYYY-MM-DD, today or tomorrow."},
+          "due_time": {"type": "string", "description": "HH:MM; needs due_date."},
+          "my_day": {"type": "string", "description": "YYYY-MM-DD, today or tomorrow."},
+          "reminder_at": {"type": "string", "description": "2026-12-23T09:00 (the hub's time zone) or RFC 3339 with an offset; in the future."}
+        }
+      },
+      "TaskChange": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "version": {"type": "integer", "description": "The version edited (or send If-Match)."},
+          "title": {"type": "string"},
+          "note": {"type": ["string", "null"]},
+          "list_id": {"type": "string"},
+          "due_date": {"type": ["string", "null"]},
+          "due_time": {"type": ["string", "null"]},
+          "my_day": {"type": ["string", "null"]},
+          "reminder_at": {"type": ["string", "null"]}
+        }
+      }
+    },
+    "responses": {
+      "Problem": {"description": "An error", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+      "Written": {"description": "The task's id and its new state", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Written"}}}}
+    }
+  },
+  "paths": {
+    "/me": {
+      "get": {"summary": "Who the token is, its scopes, spaces and today's date", "responses": {"200": {"description": "The caller"}, "401": {"$ref": "#/components/responses/Problem"}}}
+    },
+    "/lists": {
+      "get": {"summary": "The lists the person sees, with today's date in the hub's time zone", "responses": {"200": {"description": "{lists, today}"}}},
+      "post": {
+        "summary": "A new list (tasks:write)",
+        "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}, "space_id": {"type": "string"}}}}}},
+        "responses": {"201": {"description": "{id, name, space_id}"}, "403": {"$ref": "#/components/responses/Problem"}, "422": {"$ref": "#/components/responses/Problem"}}
+      }
+    },
+    "/tasks": {
+      "get": {
+        "summary": "Find tasks, a page at a time",
+        "parameters": [
+          {"name": "list_id", "in": "query", "schema": {"type": "string"}},
+          {"name": "status", "in": "query", "schema": {"type": "string", "enum": ["open", "done", "all"], "default": "open"}},
+          {"name": "due_from", "in": "query", "schema": {"type": "string"}, "description": "Due on or after (YYYY-MM-DD, today, tomorrow)."},
+          {"name": "due_to", "in": "query", "schema": {"type": "string"}},
+          {"name": "my_day", "in": "query", "schema": {"type": "string"}, "description": "Only those in My day of this date."},
+          {"name": "query", "in": "query", "schema": {"type": "string"}, "description": "Text in the title or note, letter case aside."},
+          {"name": "sort", "in": "query", "schema": {"type": "string", "enum": ["created", "due"], "default": "created"}},
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}},
+          {"name": "cursor", "in": "query", "schema": {"type": "string"}, "description": "next_cursor of the page before."}
+        ],
+        "responses": {
+          "200": {"description": "A page", "content": {"application/json": {"schema": {"type": "object", "properties": {"tasks": {"type": "array", "items": {"$ref": "#/components/schemas/Task"}}, "next_cursor": {"type": ["string", "null"]}}}}}},
+          "422": {"$ref": "#/components/responses/Problem"}
+        }
+      },
+      "post": {
+        "summary": "A new task (tasks:write)",
+        "parameters": [{"name": "Idempotency-Key", "in": "header", "schema": {"type": "string", "maxLength": 200}, "description": "The same key and body again within 24 hours gives back the first task (200, Idempotent-Replayed: true); the same key with another body is 422."}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NewTask"}}}},
+        "responses": {
+          "201": {"$ref": "#/components/responses/Written"},
+          "200": {"$ref": "#/components/responses/Written"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "422": {"$ref": "#/components/responses/Problem"}
+        }
+      }
+    },
+    "/tasks/{id}": {
+      "parameters": [{"$ref": "#/components/parameters/id"}],
+      "get": {"summary": "One task (its ETag is its version)", "responses": {"200": {"description": "The task", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Task"}}}}, "404": {"$ref": "#/components/responses/Problem"}}},
+      "patch": {
+        "summary": "Edit the fields given; null clears (tasks:write)",
+        "parameters": [{"name": "If-Match", "in": "header", "schema": {"type": "string"}, "description": "The ETag read; or \"version\" in the body. One is required."}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TaskChange"}}}},
+        "responses": {
+          "200": {"$ref": "#/components/responses/Written"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "409": {"$ref": "#/components/responses/Problem"},
+          "422": {"$ref": "#/components/responses/Problem"},
+          "428": {"$ref": "#/components/responses/Problem"}
+        }
+      }
+    },
+    "/tasks/{id}/complete": {"parameters": [{"$ref": "#/components/parameters/id"}], "post": {"summary": "Mark it done", "responses": {"200": {"$ref": "#/components/responses/Written"}}}},
+    "/tasks/{id}/reopen": {"parameters": [{"$ref": "#/components/parameters/id"}], "post": {"summary": "Mark it open again", "responses": {"200": {"$ref": "#/components/responses/Written"}}}},
+    "/tasks/{id}/my-day": {
+      "parameters": [{"$ref": "#/components/parameters/id"}],
+      "put": {"summary": "Put it in My day of a date (default today)", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"date": {"type": "string"}}}}}}, "responses": {"200": {"$ref": "#/components/responses/Written"}}},
+      "delete": {"summary": "Take it out of My day", "responses": {"200": {"$ref": "#/components/responses/Written"}}}
+    },
+    "/tasks/{id}/reminder": {
+      "parameters": [{"$ref": "#/components/parameters/id"}],
+      "put": {"summary": "Set its reminder", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["at"], "properties": {"at": {"type": "string"}}}}}}, "responses": {"200": {"$ref": "#/components/responses/Written"}, "422": {"$ref": "#/components/responses/Problem"}}},
+      "delete": {"summary": "Take its reminder away", "responses": {"200": {"$ref": "#/components/responses/Written"}}}
+    },
+    "/tokens": {
+      "get": {"summary": "The person's API tokens (never the tokens themselves)", "responses": {"200": {"description": "{tokens}"}}},
+      "post": {
+        "summary": "A new API token for the person (only with a device's token)",
+        "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"name": {"type": "string"}, "scopes": {"type": "array", "items": {"type": "string", "enum": ["tasks:read", "tasks:write"]}, "default": ["tasks:read"]}, "expires_in_days": {"type": "integer"}}}}}},
+        "responses": {"201": {"description": "The token, shown this once"}, "403": {"$ref": "#/components/responses/Problem"}}
+      }
+    },
+    "/tokens/{id}": {"parameters": [{"$ref": "#/components/parameters/id"}], "delete": {"summary": "Revoke a token (tasks:write)", "responses": {"204": {"description": "Revoked"}, "404": {"$ref": "#/components/responses/Problem"}}}}
+  }
+}

@@ -75,7 +75,7 @@ async fn tasks_last_change_wins() {
     b.send(json!({"t": "task", "op": "put", "task": {"id": "t1", "title": "Хлеб", "done": true, "updated_ms": 20}}))
         .await;
     assert_eq!(
-        a.next_of("task").await["task"],
+        common::legacy_task(&a.next_of("task").await["task"]),
         json!({
             "id": "t1",
             "title": "Хлеб",
@@ -255,7 +255,7 @@ async fn a_due_task_is_reminded() {
     let told = ws_laptop.next_of("event").await;
     assert_eq!(
         told["data"],
-        json!({"app": "Ondaero", "title": "Reminder", "text": "Позвонить", "code": "reminder", "args": {"title": "Позвонить"}})
+        json!({"app": "Ondaero", "title": "Reminder", "text": "Позвонить", "code": "reminder", "args": {"title": "Позвонить", "task_id": "t1"}})
     );
 }
 

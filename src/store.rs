@@ -12,7 +12,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 
-use crate::py::{self, Object};
+use crate::py;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS devices (
@@ -65,6 +65,8 @@ pub struct Device {
     pub role: String,
     pub platform: String,
     pub app_version: String,
+    /// The person it belongs to.
+    pub user_id: String,
     /// The commands this device runs, as it said when it connected (`None`: it did not say, so all are sent).
     pub accepts: Option<Vec<String>>,
 }
@@ -117,7 +119,15 @@ impl Store {
                 db.execute(&format!("ALTER TABLE devices ADD COLUMN {column} {kind}"), [])?;
             }
         }
+        db.execute_batch("PRAGMA foreign_keys = ON")?;
+        migrate(&db)?;
+        adopt(&db)?;
         Ok(Store { db })
+    }
+
+    /// The connection, for the parts that keep their own tables here (`tasks`, `api`).
+    pub fn connection(&self) -> &Connection {
+        &self.db
     }
 
     // Devices
@@ -142,12 +152,14 @@ impl Store {
             battery: None,
             charging: false,
             last_seen_ms: 0,
+            // Every device joins the hub's first person: devices of other people are not there yet.
+            user_id: self.first_user()?,
             accepts: None,
         };
         let token = crate::random::token_urlsafe(32);
         self.db.execute(
-            "INSERT INTO devices (id, name, kind, token_hash, created_ms, role, platform, app_version) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO devices (id, name, kind, token_hash, created_ms, role, platform, app_version, user_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 device.id,
                 device.name,
@@ -156,10 +168,19 @@ impl Store {
                 now_ms(),
                 device.role,
                 device.platform,
-                device.app_version
+                device.app_version,
+                device.user_id
             ],
         )?;
         Ok((device, token))
+    }
+
+    /// The hub's first person (made by the first migration).
+    pub fn first_user(&self) -> Result<String> {
+        self.db
+            .query_row("SELECT id FROM users ORDER BY created_ms, rowid LIMIT 1", [], |row| {
+                row.get(0)
+            })
     }
 
     pub fn describe(&self, device: &mut Device, platform: &str, app_version: &str) -> Result<()> {
@@ -237,97 +258,152 @@ impl Store {
         )?;
         Ok(())
     }
+}
 
-    // Tasks: the last change of each wins (its `updated_ms`); a deletion is kept a while as a tombstone.
+/// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
+/// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
+/// add tables and columns with defaults.
+const MIGRATIONS: [&str; 1] = [
+    // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
+    "
+    CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
+    CREATE TABLE spaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
+    CREATE TABLE space_members (
+        space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK (role IN ('owner', 'editor', 'viewer')),
+        PRIMARY KEY (space_id, user_id)
+    );
+    CREATE TABLE lists (
+        id TEXT PRIMARY KEY,
+        space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0,
+        is_default INTEGER NOT NULL DEFAULT 0,
+        created_ms INTEGER NOT NULL,
+        updated_ms INTEGER NOT NULL,
+        deleted INTEGER NOT NULL DEFAULT 0
+    );
+    ALTER TABLE devices ADD COLUMN user_id TEXT;
+    ALTER TABLE tasks ADD COLUMN list_id TEXT;
+    ALTER TABLE tasks ADD COLUMN space_id TEXT;
+    ALTER TABLE tasks ADD COLUMN created_by TEXT;
+    ALTER TABLE tasks ADD COLUMN note TEXT NOT NULL DEFAULT '';
+    ALTER TABLE tasks ADD COLUMN due_date TEXT;
+    ALTER TABLE tasks ADD COLUMN due_time TEXT;
+    ALTER TABLE tasks ADD COLUMN plan_day TEXT;
+    ALTER TABLE tasks ADD COLUMN remind_at_ms INTEGER;
+    ALTER TABLE tasks ADD COLUMN remind_sent_ms INTEGER;
+    ALTER TABLE tasks ADD COLUMN remind_devices INTEGER;
+    ALTER TABLE tasks ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+    CREATE INDEX tasks_space ON tasks (space_id, deleted);
+    CREATE TABLE api_tokens (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        scopes TEXT NOT NULL,
+        created_ms INTEGER NOT NULL,
+        last_used_ms INTEGER,
+        expires_ms INTEGER,
+        revoked_ms INTEGER
+    );
+    CREATE TABLE idempotency (
+        principal TEXT NOT NULL,
+        key TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        created_ms INTEGER NOT NULL,
+        PRIMARY KEY (principal, key)
+    );
+    CREATE TABLE oauth_clients (
+        client_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        redirect_uris TEXT NOT NULL,
+        created_ms INTEGER NOT NULL
+    );
+    CREATE TABLE oauth_tokens (
+        token_hash TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('access', 'refresh')),
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        client_id TEXT NOT NULL,
+        scopes TEXT NOT NULL,
+        resource TEXT NOT NULL,
+        expires_ms INTEGER NOT NULL
+    );
+    CREATE TABLE signin_codes (
+        code_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        scopes TEXT NOT NULL,
+        expires_ms INTEGER NOT NULL
+    );
+    ",
+];
 
-    /// Open tasks due after `after`, the soonest first.
-    pub fn due_tasks(&self, after: i64) -> Result<Vec<Value>> {
-        let mut query = self
-            .db
-            .prepare("SELECT * FROM tasks WHERE deleted = 0 AND done = 0 AND due_ms > ? ORDER BY due_ms")?;
-        query.query_map([after], task_of)?.collect()
-    }
-
-    pub fn tasks(&self) -> Result<Vec<Value>> {
-        self.db.execute(
-            "DELETE FROM tasks WHERE deleted = 1 AND updated_ms < ?",
-            [now_ms() - TOMBSTONE_MS],
-        )?;
-        let mut query = self
-            .db
-            .prepare("SELECT * FROM tasks WHERE deleted = 0 ORDER BY created_ms")?;
-        query.query_map([], task_of)?.collect()
-    }
-
-    /// `task` kept if it is newer than what is kept; what is kept then, or `None` if it was older.
-    pub fn put_task(&self, task: &Object) -> Result<Option<Value>> {
-        let task_id = py::cut(&py::text_of(task, "id", ""), 64);
-        let title = py::clean(&py::text_of(task, "title", ""), 500);
-        if task_id.is_empty() || title.is_empty() {
-            return Ok(None);
-        }
-        let now = now_ms();
-        let updated = py::int_or(task, "updated_ms", now).min(now + CLOCK_AHEAD_MS);
-        let kept: Option<(i64, i64)> = self
-            .db
-            .query_row(
-                "SELECT updated_ms, created_ms FROM tasks WHERE id = ?",
-                [&task_id],
-                |row| {
-                    Ok((
-                        int_column(row, "updated_ms")?.unwrap_or(0),
-                        int_column(row, "created_ms")?.unwrap_or(0),
-                    ))
-                },
-            )
-            .optional()?;
-        if kept.is_some_and(|(kept_updated, _)| kept_updated >= updated) {
-            return Ok(None);
-        }
-        let done = py::truthy_of(task, "done");
-        let done_at = if done { py::int(task.get("done_at_ms")) } else { None };
-        let due = py::int(task.get("due_ms")).filter(|due| *due > 0);
-        let created = match kept {
-            Some((_, created)) => created,
-            None => py::int_or(task, "created_ms", updated),
-        };
-        self.db.execute(
-            "INSERT INTO tasks (id, title, done, done_at_ms, created_ms, updated_ms, deleted, due_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, \
-             done = excluded.done, done_at_ms = excluded.done_at_ms, updated_ms = excluded.updated_ms, deleted = 0, \
-             due_ms = excluded.due_ms",
-            params![task_id, title, i64::from(done), done_at, created, updated, due],
-        )?;
-        Ok(Some(json!({
-            "id": task_id,
-            "title": title,
-            "done": done,
-            "done_at_ms": done_at,
-            "created_ms": created,
-            "updated_ms": updated,
-            "due_ms": due,
-        })))
-    }
-
-    pub fn delete_task(&self, task_id: &str, updated: i64) -> Result<bool> {
-        let updated = updated.min(now_ms() + CLOCK_AHEAD_MS);
-        let kept: Option<Option<i64>> = self
-            .db
-            .query_row("SELECT updated_ms FROM tasks WHERE id = ?", [task_id], |row| {
-                int_column(row, "updated_ms")
-            })
-            .optional()?;
-        match kept {
-            Some(kept) if kept.unwrap_or(0) < updated => {
-                self.db.execute(
-                    "UPDATE tasks SET deleted = 1, updated_ms = ? WHERE id = ?",
-                    params![updated, task_id],
-                )?;
-                Ok(true)
+fn migrate(db: &Connection) -> Result<()> {
+    let done = db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?;
+    for (number, migration) in MIGRATIONS.iter().enumerate().skip(done.max(0) as usize) {
+        db.execute_batch("BEGIN IMMEDIATE")?;
+        let applied = db
+            .execute_batch(migration)
+            .and_then(|()| if number == 0 { first_owner(db) } else { Ok(()) })
+            .and_then(|()| db.execute_batch(&format!("PRAGMA user_version = {}", number + 1)));
+        match applied {
+            Ok(()) => db.execute_batch("COMMIT")?,
+            Err(error) => {
+                let _ = db.execute_batch("ROLLBACK");
+                return Err(error);
             }
-            _ => Ok(false),
         }
     }
+    Ok(())
+}
+
+/// Before people and spaces a hub served one person: they become its first user, with a space of their own and a
+/// list there, and every device and task so far is theirs.
+fn first_owner(db: &Connection) -> Result<()> {
+    let now = now_ms();
+    let (user, space, list) = (crate::random::id(), crate::random::id(), crate::random::id());
+    db.execute(
+        "INSERT INTO users (id, name, created_ms) VALUES (?, 'Owner', ?)",
+        params![user, now],
+    )?;
+    db.execute(
+        "INSERT INTO spaces (id, name, created_ms) VALUES (?, 'Personal', ?)",
+        params![space, now],
+    )?;
+    db.execute(
+        "INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, 'owner')",
+        params![space, user],
+    )?;
+    db.execute(
+        "INSERT INTO lists (id, space_id, name, position, is_default, created_ms, updated_ms) \
+         VALUES (?, ?, 'Tasks', 0, 1, ?, ?)",
+        params![list, space, now, now],
+    )?;
+    db.execute("UPDATE devices SET user_id = ?", [&user])?;
+    db.execute(
+        "UPDATE tasks SET list_id = ?, space_id = ?, created_by = ?",
+        params![list, space, user],
+    )?;
+    Ok(())
+}
+
+/// Devices and tasks an older hub added to a file after the migrations (one ran on it again): the first person's,
+/// in their first list.
+fn adopt(db: &Connection) -> Result<()> {
+    db.execute(
+        "UPDATE devices SET user_id = (SELECT id FROM users ORDER BY created_ms, rowid LIMIT 1) WHERE user_id IS NULL",
+        [],
+    )?;
+    db.execute(
+        "UPDATE tasks SET list_id = l.id, space_id = l.space_id, \
+         created_by = (SELECT id FROM users ORDER BY created_ms, rowid LIMIT 1) \
+         FROM (SELECT id, space_id FROM lists WHERE is_default = 1 AND deleted = 0 ORDER BY created_ms, rowid LIMIT 1) l \
+         WHERE tasks.space_id IS NULL",
+        [],
+    )?;
+    Ok(())
 }
 
 fn columns(db: &Connection, table: &str) -> Result<Vec<String>> {
@@ -367,18 +443,7 @@ fn device_of(row: &Row) -> Result<Device> {
         role: if role.is_empty() { "owner".into() } else { role },
         platform: text_column(row, "platform")?,
         app_version: text_column(row, "app_version")?,
+        user_id: text_column(row, "user_id")?,
         accepts: None,
     })
-}
-
-fn task_of(row: &Row) -> Result<Value> {
-    Ok(json!({
-        "id": text_column(row, "id")?,
-        "title": text_column(row, "title")?,
-        "done": int_column(row, "done")?.unwrap_or(0) != 0,
-        "done_at_ms": int_column(row, "done_at_ms")?,
-        "created_ms": int_column(row, "created_ms")?,
-        "updated_ms": int_column(row, "updated_ms")?,
-        "due_ms": int_column(row, "due_ms")?,
-    }))
 }

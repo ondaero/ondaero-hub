@@ -21,7 +21,7 @@ use crate::joining::{Invite, Join, Status, Tries};
 use crate::pomodoro::{Phase, Pomodoro, Transition};
 use crate::py::{self, Object};
 use crate::store::{Device, Store, now_ms};
-use crate::{PROTOCOL, VERSION, joining};
+use crate::{PROTOCOL, VERSION, joining, tasks};
 
 pub const KEEPALIVE: Duration = Duration::from_secs(25);
 pub const RING_FRESH: Duration = Duration::from_secs(60);
@@ -58,6 +58,8 @@ pub struct HubConfig {
     pub setup_token: Option<String>,
     /// The first hub's phone (MacroDroid), asked to reject a call when no phone app listens.
     pub phone_url: Option<String>,
+    /// The hub's time zone: due times and "today" are in it.
+    pub clock: tasks::Clock,
 }
 
 /// What a socket's writer is told to do.
@@ -113,6 +115,15 @@ pub struct Hub {
 }
 
 /// A database error is logged and the work goes on, as far as it can.
+/// A tasks error where only the database can fail (the device sync): as a database error, to be logged. Its
+/// text says nothing of the task.
+pub fn db_error(error: tasks::Error) -> rusqlite::Error {
+    match error {
+        tasks::Error::Db(error) => error,
+        _ => rusqlite::Error::InvalidParameterName("tasks".into()),
+    }
+}
+
 pub fn logged<T: Default>(result: rusqlite::Result<T>) -> T {
     result.unwrap_or_else(|error| {
         tracing::error!("database: {error}");
@@ -129,6 +140,7 @@ fn object(value: Value) -> Object {
 
 impl Hub {
     pub fn new(store: Store, config: HubConfig) -> rusqlite::Result<Arc<Hub>> {
+        tasks::backfill_due(store.connection(), &config.clock).map_err(db_error)?;
         let mut settings = default_settings();
         settings.extend(object(store.get("settings")?));
         let focus_log = match store.get("focus_log")? {
@@ -445,6 +457,8 @@ impl Hub {
         st.remind_task = Some(tokio::spawn(async move { hub.remind().await }).abort_handle());
     }
 
+    /// Waits for the next reminder (a task's own, else its due time) and sends each as it comes. What came due
+    /// while the hub was off is sent as it starts.
     async fn remind(self: Arc<Self>) {
         let mut last = {
             let st = self.lock();
@@ -460,24 +474,53 @@ impl Hub {
         loop {
             let first = {
                 let st = self.lock();
-                logged(st.store.due_tasks(last))
+                logged(tasks::reminders_after(st.store.connection(), last).map_err(db_error))
                     .first()
-                    .and_then(|task| task["due_ms"].as_i64())
+                    .map(|(at, _)| *at)
             };
-            let Some(due) = first else { return };
-            sleep_until_ms(due).await;
+            let Some(at) = first else { return };
+            sleep_until_ms(at).await;
             let st = self.lock();
             let now = now_ms();
-            for task in logged(st.store.due_tasks(last)) {
-                if task["due_ms"].as_i64().unwrap_or(0) > now {
+            for (at, task) in logged(tasks::reminders_after(st.store.connection(), last).map_err(db_error)) {
+                if at > now {
                     break;
                 }
-                let title = task["title"].as_str().unwrap_or_default();
-                self.alert(&st, "Reminder", title, None, "reminder", json!({"title": title}));
+                let count = self.remind_of(&st, &task);
+                if task.remind_at_ms == Some(at) {
+                    logged(tasks::reminded(st.store.connection(), &task.id, now, count).map_err(db_error));
+                }
             }
             last = now;
             logged(st.store.put("reminded_ms", &json!(last)));
         }
+    }
+
+    /// A reminder to the devices of the people in the task's space (and the first hub's listeners, if the hub's
+    /// first person is one of them): to how many it went.
+    fn remind_of(&self, st: &State, task: &tasks::Task) -> usize {
+        let title = task.title.as_str();
+        let data = json!({"app": "Ondaero", "title": "Reminder", "text": title, "code": "reminder",
+                          "args": {"title": title, "task_id": task.id}});
+        let users = logged(tasks::members(st.store.connection(), &task.space_id).map_err(db_error));
+        let mut count = self.send_users(
+            st,
+            &users,
+            &json!({"t": "event", "from": "hub", "kind": "note", "data": data}),
+        );
+        let first = logged(st.store.first_user());
+        if users.contains(&first) {
+            let line = format!(
+                "/note?{}",
+                py::urlencode([("app", "Ondaero"), ("title", "Reminder"), ("text", title)])
+            );
+            for listener in &st.legacy {
+                if listener.queue.try_send(Some(line.clone())).is_ok() {
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     // What a device says over its socket
@@ -559,7 +602,7 @@ impl Hub {
                     None
                 }
                 "task" => {
-                    self.task(&mut st, &message);
+                    self.task(&mut st, &device, &message);
                     None
                 }
                 "rename" => {
@@ -685,26 +728,83 @@ impl Hub {
         self.send(st, &ended, "all", None, None);
     }
 
-    fn task(self: &Arc<Self>, st: &mut State, message: &Object) {
+    fn task(self: &Arc<Self>, st: &mut State, device: &Device, message: &Object) {
+        let clock = self.config.clock.clone();
         if message.get("op").and_then(Value::as_str) == Some("delete") {
             let task_id = py::text_of(message, "id", "");
             let updated = py::int_or(message, "updated_ms", now_ms());
-            if logged(st.store.delete_task(&task_id, updated)) {
+            let deleted = tasks::device_delete(st.store.connection(), &device.user_id, &task_id, updated);
+            if let Some(space) = logged(deleted.map_err(db_error)) {
                 let told = json!({"t": "task", "op": "delete", "id": task_id, "updated_ms": updated});
-                self.send(st, &told, "all", None, None);
+                self.send_space(st, &space, &told);
                 self.schedule_reminders(st);
             }
             return;
         }
-        let task = match message.get("task") {
+        let put = match message.get("task") {
             Some(Value::Object(task)) => task.clone(),
             Some(task) if py::truthy(task) => return,
             _ => Object::new(),
         };
-        if let Some(kept) = logged(st.store.put_task(&task)) {
-            self.send(st, &json!({"t": "task", "op": "put", "task": kept}), "all", None, None);
-            self.schedule_reminders(st);
+        let kept = tasks::device_put(st.store.connection(), &device.user_id, &clock, &put);
+        if let Some((task, left)) = logged(kept.map_err(db_error)) {
+            self.task_changed(st, &task, left.as_deref());
         }
+    }
+
+    // Tasks changed through the API, MCP or a device
+
+    /// Tells the devices of the task's space (and of the space it left) and moves the reminders.
+    pub fn task_changed(self: &Arc<Self>, st: &mut State, task: &tasks::Task, left: Option<&str>) {
+        self.send_space(
+            st,
+            &task.space_id,
+            &json!({"t": "task", "op": "put", "task": task.wire()}),
+        );
+        if let Some(left) = left {
+            let gone = json!({"t": "task", "op": "delete", "id": task.id, "updated_ms": task.updated_ms});
+            let staying = logged(tasks::members(st.store.connection(), &task.space_id).map_err(db_error));
+            let users: Vec<String> = logged(tasks::members(st.store.connection(), left).map_err(db_error))
+                .into_iter()
+                .filter(|user| !staying.contains(user))
+                .collect();
+            self.send_users(st, &users, &gone);
+        }
+        self.schedule_reminders(st);
+    }
+
+    pub fn list_changed(&self, st: &State, list: &tasks::List) {
+        self.send_space(
+            st,
+            &list.space_id,
+            &json!({"t": "list", "op": "put", "list": list.wire()}),
+        );
+    }
+
+    /// `message` to the devices of the people in `space`: how many sockets it went to.
+    pub fn send_space(&self, st: &State, space: &str, message: &Value) -> usize {
+        let users = logged(tasks::members(st.store.connection(), space).map_err(db_error));
+        self.send_users(st, &users, message)
+    }
+
+    pub fn send_users(&self, st: &State, users: &[String], message: &Value) -> usize {
+        let data = py::dumps(message, false);
+        let mut count = 0;
+        for (device_id, peers) in &st.sockets {
+            if !st
+                .devices
+                .get(device_id)
+                .is_some_and(|device| users.contains(&device.user_id))
+            {
+                continue;
+            }
+            for peer in peers.values() {
+                if peer.send(Outgoing::Text(data.clone())).is_ok() {
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     /// `/reject` or `/find` to Isle Phone's first version (`/phone`): how many heard it, and whether the first

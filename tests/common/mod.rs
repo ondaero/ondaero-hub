@@ -35,6 +35,8 @@ pub struct TestHub {
     pub plain_port: u16,
     pub fingerprint: String,
     pub dir: TempDir,
+    /// The API listener (REST and MCP), plain HTTP as by default.
+    pub api_port: u16,
 }
 
 impl TestHub {
@@ -56,6 +58,7 @@ impl TestHub {
                 data_dir: Some(dir.path().to_path_buf()),
                 setup_token: setup.map(str::to_string),
                 phone_url: None,
+                clock: ondaero_hub::tasks::Clock::utc(),
             },
         )
         .expect("a hub");
@@ -71,18 +74,35 @@ impl TestHub {
             router.clone(),
         ));
         tokio::spawn(ondaero_hub::net::serve(plain, None, router));
+        let api_listener = ondaero_hub::net::listen(localhost, 0).unwrap();
+        let api_port = api_listener.local_addr().unwrap().port();
+        let api = ondaero_hub::api::Api::new(Arc::clone(&hub), &format!("http://127.0.0.1:{api_port}"), Vec::new());
+        tokio::spawn(ondaero_hub::net::serve(
+            api_listener,
+            None,
+            ondaero_hub::api::router(api),
+        ));
         TestHub {
             hub,
             tls_port,
             plain_port,
             fingerprint: made.fingerprint,
             dir,
+            api_port,
         }
     }
 
     /// A client over TLS, pinning the hub's fingerprint.
     pub fn tls(&self) -> Client {
         Client::tls(self.tls_port, &self.fingerprint)
+    }
+
+    /// A client of the API listener.
+    pub fn api(&self) -> Client {
+        Client {
+            port: self.api_port,
+            pin: None,
+        }
     }
 
     /// A client on the plain port.
@@ -228,14 +248,29 @@ impl Client {
     }
 
     pub async fn request(&self, method: &str, path: &str, token: Option<&str>, body: Option<Vec<u8>>) -> Reply {
+        let mut headers = Vec::new();
+        if let Some(token) = token {
+            headers.push(("Authorization".to_string(), format!("Bearer {token}")));
+        }
+        self.send_with(method, path, &headers, body).await
+    }
+
+    /// A request with these headers.
+    pub async fn send_with(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: Option<Vec<u8>>,
+    ) -> Reply {
         let stream = self.connect().await.expect("connected");
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .unwrap();
         tokio::spawn(connection);
         let mut request = hyper::Request::builder().method(method).uri(path).header("Host", "hub");
-        if let Some(token) = token {
-            request = request.header("Authorization", format!("Bearer {token}"));
+        for (name, value) in headers {
+            request = request.header(name.as_str(), value.as_str());
         }
         let request = request.body(Full::new(Bytes::from(body.unwrap_or_default()))).unwrap();
         let response = sender.send_request(request).await.unwrap();
@@ -333,4 +368,18 @@ impl Ws {
     pub async fn close(mut self) {
         let _ = self.socket.close(None).await;
     }
+}
+
+/// A task with protocol 2's seven fields only (the hub now sends more, which old devices pass over).
+pub fn legacy_task(task: &Value) -> Value {
+    const FIELDS: [&str; 7] = [
+        "id",
+        "title",
+        "done",
+        "done_at_ms",
+        "created_ms",
+        "updated_ms",
+        "due_ms",
+    ];
+    FIELDS.iter().map(|key| (key.to_string(), task[*key].clone())).collect()
 }

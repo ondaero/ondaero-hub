@@ -361,7 +361,9 @@ async fn a_clock_far_ahead_does_not_lock_a_task() {
         let Value::Object(task) = json!({"id": "a", "title": title, "updated_ms": updated}) else {
             unreachable!()
         };
-        st.store.put_task(&task).unwrap()
+        let user = st.store.first_user().unwrap();
+        let clock = ondaero_hub::tasks::Clock::utc();
+        ondaero_hub::tasks::device_put(st.store.connection(), &user, &clock, &task).unwrap()
     };
     put("Milk", now + 10 * 365 * 24 * 3600 * 1000);
     assert!(put("Bread", now + 120_000).is_some());

@@ -1,0 +1,1402 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Tasks, lists and who may see them: the one layer the devices' socket, the REST API and MCP all go through.
+//!
+//! - A **user** is a person; each device and each API token belongs to one.
+//! - A **space** holds lists; its members are owners, editors (both may change what is in it) or viewers.
+//! - A **list** is in one space; a **task** is in one list. Whoever is not a member of a task's space does not
+//!   learn that it exists: asking for it by id is "not found", as for an id never used.
+//! - The due date, the day the task is planned for ("My day") and the reminder are three separate fields. A date
+//!   is a calendar date (`YYYY-MM-DD`) and never moves with a time zone; a time of day is wall-clock time in the
+//!   hub's time zone; the reminder is a moment.
+//! - Every change bumps `version` (the API's conflicts) and `updated_ms` (the devices' last-change-wins sync).
+//!
+//! The functions here change only the database; `hub` tells the devices and moves the reminders after them.
+
+use jiff::Timestamp;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
+use ring::digest::{SHA256, digest as sha256};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde_json::{Map, Value, json};
+
+use crate::py::{self, Object};
+use crate::store::{CLOCK_AHEAD_MS, TOMBSTONE_MS, now_ms};
+
+pub const TITLE_MAX: usize = 500;
+pub const NOTE_MAX: usize = 10_000;
+pub const LIST_NAME_MAX: usize = 100;
+pub const PAGE_DEFAULT: usize = 50;
+pub const PAGE_MAX: usize = 200;
+/// An `Idempotency-Key` (or MCP `request_id`) is remembered this long.
+pub const KEY_KEPT_MS: i64 = 24 * 3600 * 1000;
+/// A create with no key: the same one again from the same caller within this long gives back the first task.
+pub const SAME_CREATE_MS: i64 = 10 * 60 * 1000;
+pub const READ: &str = "tasks:read";
+pub const WRITE: &str = "tasks:write";
+
+// The hub's calendar
+
+/// The hub's time zone: wall-clock times (a due time) and "today" are in it.
+#[derive(Clone, Debug)]
+pub struct Clock {
+    pub zone: TimeZone,
+    pub name: String,
+}
+
+impl Clock {
+    /// `name` (IANA, such as `Europe/Kyiv`), else the system's zone, else UTC.
+    pub fn new(name: &str) -> std::result::Result<Clock, String> {
+        let zone = if name.is_empty() {
+            TimeZone::system()
+        } else {
+            TimeZone::get(name).map_err(|error| format!("time zone {name}: {error}"))?
+        };
+        let name = zone.iana_name().unwrap_or("UTC").to_string();
+        Ok(Clock { zone, name })
+    }
+
+    pub fn utc() -> Clock {
+        Clock {
+            zone: TimeZone::UTC,
+            name: "UTC".into(),
+        }
+    }
+
+    pub fn today(&self) -> Date {
+        Timestamp::now().to_zoned_datetime(self.zone.clone()).date()
+    }
+
+    /// A moment as the date and the wall-clock time (`HH:MM`) here.
+    pub fn split(&self, ms: i64) -> Option<(String, String)> {
+        let at = Timestamp::from_millisecond(ms)
+            .ok()?
+            .to_zoned_datetime(self.zone.clone());
+        Some((
+            at.date().to_string(),
+            format!("{:02}:{:02}", at.time().hour(), at.time().minute()),
+        ))
+    }
+
+    /// The moment a date (at a time, else at its start) is here.
+    pub fn moment(&self, date: &str, time: Option<&str>) -> Option<i64> {
+        let date: Date = date.parse().ok()?;
+        let (hour, minute) = match time {
+            Some(time) => hour_minute(time)?,
+            None => (0, 0),
+        };
+        let at = date.at(hour, minute, 0, 0).to_zoned_datetime(self.zone.clone()).ok()?;
+        Some(at.timestamp().as_millisecond())
+    }
+
+    /// A moment as RFC 3339 with this zone's offset, as people here read it.
+    pub fn show(&self, ms: i64) -> Value {
+        match Timestamp::from_millisecond(ms) {
+            Ok(at) => json!(
+                at.to_zoned_datetime(self.zone.clone())
+                    .strftime("%Y-%m-%dT%H:%M:%S%:z")
+                    .to_string()
+            ),
+            Err(_) => Value::Null,
+        }
+    }
+
+    /// A moment given as text: RFC 3339 with an offset or `Z`, or a wall-clock `YYYY-MM-DDTHH:MM[:SS]` taken
+    /// as here.
+    pub fn parse_moment(&self, text: &str) -> Option<i64> {
+        let text = text.trim();
+        if let Ok(at) = text.parse::<Timestamp>() {
+            return Some(at.as_millisecond());
+        }
+        let local: jiff::civil::DateTime = text.parse().ok()?;
+        Some(
+            local
+                .to_zoned_datetime(self.zone.clone())
+                .ok()?
+                .timestamp()
+                .as_millisecond(),
+        )
+    }
+
+    /// A date given as text: `YYYY-MM-DD`, or `today` / `tomorrow` here.
+    pub fn parse_date(&self, text: &str) -> Option<String> {
+        match text.trim() {
+            "today" => Some(self.today().to_string()),
+            "tomorrow" => self.today().tomorrow().ok().map(|day| day.to_string()),
+            text => valid_date(text),
+        }
+    }
+}
+
+/// `YYYY-MM-DD` that is a real date, as it is.
+pub fn valid_date(text: &str) -> Option<String> {
+    let parsed: Date = text.parse().ok()?;
+    (text.len() == 10 && parsed.to_string() == text).then(|| text.to_string())
+}
+
+fn hour_minute(text: &str) -> Option<(i8, i8)> {
+    let (hour, minute) = text.split_once(':')?;
+    if hour.len() != 2 || minute.len() != 2 {
+        return None;
+    }
+    let (hour, minute): (i8, i8) = (hour.parse().ok()?, minute.parse().ok()?);
+    ((0..24).contains(&hour) && (0..60).contains(&minute)).then_some((hour, minute))
+}
+
+/// `HH:MM` on the 24-hour clock, as it is.
+pub fn valid_time(text: &str) -> Option<String> {
+    hour_minute(text).map(|(hour, minute)| format!("{hour:02}:{minute:02}"))
+}
+
+fn utc(ms: i64) -> Value {
+    match Timestamp::from_millisecond(ms) {
+        Ok(at) => json!(at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()),
+        Err(_) => Value::Null,
+    }
+}
+
+// Who asks
+
+/// Whoever a request comes from: a person, through a device, an API token or an MCP client.
+#[derive(Clone, Debug)]
+pub struct Actor {
+    pub user_id: String,
+    /// The token lets it change things (`tasks:write`), not only read.
+    pub write: bool,
+    /// Its own id (`device:…`, `token:…`, `oauth:…`): an idempotency key is one caller's.
+    pub principal: String,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    /// No such thing, or not one the caller may see (the two are not told apart).
+    NotFound(&'static str),
+    /// A token that only reads asked to change something.
+    Scope,
+    /// The caller sees it but may not change it (a viewer of the space).
+    Forbidden(String),
+    Invalid {
+        field: String,
+        message: String,
+    },
+    /// `expected_version` is not the task's version any more; here is what it is now.
+    Conflict(Box<Task>),
+    /// The idempotency key came back with another request.
+    KeyReused,
+    Db(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(error: rusqlite::Error) -> Error {
+        Error::Db(error)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+pub fn invalid(field: &str, message: impl Into<String>) -> Error {
+    Error::Invalid {
+        field: field.into(),
+        message: message.into(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Owner,
+    Editor,
+    Viewer,
+}
+
+impl Role {
+    fn of(text: &str) -> Role {
+        match text {
+            "owner" => Role::Owner,
+            "editor" => Role::Editor,
+            _ => Role::Viewer,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::Owner => "owner",
+            Role::Editor => "editor",
+            Role::Viewer => "viewer",
+        }
+    }
+
+    pub fn writes(self) -> bool {
+        self != Role::Viewer
+    }
+}
+
+fn role(db: &Connection, user: &str, space: &str) -> Result<Option<Role>> {
+    Ok(db
+        .query_row(
+            "SELECT role FROM space_members WHERE user_id = ? AND space_id = ?",
+            [user, space],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|text| Role::of(&text)))
+}
+
+/// The caller may read what is in `space` (else: not found).
+fn readable(db: &Connection, actor: &Actor, space: &str, what: &'static str) -> Result<Role> {
+    role(db, &actor.user_id, space)?.ok_or(Error::NotFound(what))
+}
+
+/// The caller may change what is in `space`.
+fn writable(db: &Connection, actor: &Actor, space: &str, what: &'static str) -> Result<()> {
+    let role = readable(db, actor, space, what)?;
+    if !actor.write {
+        return Err(Error::Scope);
+    }
+    if !role.writes() {
+        return Err(Error::Forbidden(format!("you only view this {what}'s space")));
+    }
+    Ok(())
+}
+
+/// The spaces a person is in, with their role there.
+pub fn spaces(db: &Connection, user: &str) -> Result<Vec<(String, String, Role)>> {
+    let mut query = db.prepare(
+        "SELECT s.id, s.name, m.role FROM spaces s JOIN space_members m ON m.space_id = s.id \
+         WHERE m.user_id = ? ORDER BY s.created_ms, s.rowid",
+    )?;
+    let rows = query.query_map([user], |row| {
+        Ok((row.get(0)?, row.get(1)?, Role::of(&row.get::<_, String>(2)?)))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The users of a space: whom its tasks are told to.
+pub fn members(db: &Connection, space: &str) -> Result<Vec<String>> {
+    let mut query = db.prepare("SELECT user_id FROM space_members WHERE space_id = ?")?;
+    Ok(query
+        .query_map([space], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+// People
+
+pub fn user_name(db: &Connection, user: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row("SELECT name FROM users WHERE id = ?", [user], |row| row.get(0))
+        .optional()?)
+}
+
+/// A new person with a space of their own (they own it) and a first list there.
+pub fn add_user(db: &Connection, name: &str) -> Result<(String, String, String)> {
+    let name = py::clean(name, 60);
+    if name.is_empty() {
+        return Err(invalid("name", "a name is needed"));
+    }
+    let now = now_ms();
+    let (user, space, list) = (crate::random::id(), crate::random::id(), crate::random::id());
+    db.execute(
+        "INSERT INTO users (id, name, created_ms) VALUES (?, ?, ?)",
+        params![user, name, now],
+    )?;
+    db.execute(
+        "INSERT INTO spaces (id, name, created_ms) VALUES (?, 'Personal', ?)",
+        params![space, now],
+    )?;
+    db.execute(
+        "INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, 'owner')",
+        params![space, user],
+    )?;
+    db.execute(
+        "INSERT INTO lists (id, space_id, name, position, is_default, created_ms, updated_ms) \
+         VALUES (?, ?, 'Tasks', 0, 1, ?, ?)",
+        params![list, space, now, now],
+    )?;
+    Ok((user, space, list))
+}
+
+pub fn users(db: &Connection) -> Result<Vec<Value>> {
+    let mut query = db.prepare("SELECT id, name, created_ms FROM users ORDER BY created_ms, rowid")?;
+    let rows = query.query_map([], |row| {
+        Ok(json!({"id": row.get::<_, String>(0)?, "name": row.get::<_, String>(1)?,
+                  "created_ms": row.get::<_, i64>(2)?}))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+// Lists
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct List {
+    pub id: String,
+    pub space_id: String,
+    pub name: String,
+    pub position: i64,
+    pub is_default: bool,
+    pub updated_ms: i64,
+}
+
+impl List {
+    pub fn wire(&self) -> Value {
+        json!({"id": self.id, "space_id": self.space_id, "name": self.name, "position": self.position,
+               "default": self.is_default, "updated_ms": self.updated_ms})
+    }
+}
+
+fn list_of(row: &Row) -> rusqlite::Result<List> {
+    Ok(List {
+        id: row.get("id")?,
+        space_id: row.get("space_id")?,
+        name: row.get("name")?,
+        position: row.get("position")?,
+        is_default: row.get::<_, i64>("is_default")? != 0,
+        updated_ms: row.get("updated_ms")?,
+    })
+}
+
+fn list_row(db: &Connection, id: &str) -> Result<Option<List>> {
+    Ok(db
+        .query_row("SELECT * FROM lists WHERE id = ? AND deleted = 0", [id], list_of)
+        .optional()?)
+}
+
+/// The lists a person sees, space by space.
+pub fn lists_of(db: &Connection, user: &str) -> Result<Vec<List>> {
+    let mut query = db.prepare(
+        "SELECT l.* FROM lists l JOIN space_members m ON m.space_id = l.space_id JOIN spaces s ON s.id = l.space_id \
+         WHERE m.user_id = ? AND l.deleted = 0 ORDER BY s.created_ms, s.rowid, l.position, l.created_ms, l.rowid",
+    )?;
+    Ok(query.query_map([user], list_of)?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Where a task goes when no list is named: the first list of the first space the person owns.
+fn default_list(db: &Connection, user: &str) -> Result<List> {
+    let found = db
+        .query_row(
+            "SELECT l.* FROM lists l JOIN space_members m ON m.space_id = l.space_id JOIN spaces s ON s.id = l.space_id \
+             WHERE m.user_id = ? AND m.role IN ('owner', 'editor') AND l.deleted = 0 \
+             ORDER BY m.role = 'owner' DESC, s.created_ms, l.is_default DESC, l.position, l.created_ms LIMIT 1",
+            [user],
+            list_of,
+        )
+        .optional()?;
+    found.ok_or_else(|| invalid("list_id", "you have no list to put a task in"))
+}
+
+pub fn list_lists(db: &Connection, actor: &Actor) -> Result<Vec<Value>> {
+    let spaces = spaces(db, &actor.user_id)?;
+    let mut counts = db.prepare("SELECT COUNT(*) FROM tasks WHERE list_id = ? AND deleted = 0 AND done = 0")?;
+    let mut out = Vec::new();
+    for list in lists_of(db, &actor.user_id)? {
+        let (space_name, role) = spaces
+            .iter()
+            .find(|(id, _, _)| *id == list.space_id)
+            .map(|(_, name, role)| (name.clone(), *role))
+            .unwrap_or((String::new(), Role::Viewer));
+        let open: i64 = counts.query_row([&list.id], |row| row.get(0))?;
+        out.push(json!({
+            "id": list.id, "name": list.name, "space_id": list.space_id, "space_name": space_name,
+            "role": role.name(), "default": list.is_default, "open_tasks": open,
+        }));
+    }
+    Ok(out)
+}
+
+pub fn create_list(db: &Connection, actor: &Actor, name: &str, space: Option<&str>) -> Result<List> {
+    let name = py::clean(name, LIST_NAME_MAX);
+    if name.is_empty() {
+        return Err(invalid("name", "a name is needed"));
+    }
+    let space = match space {
+        Some(space) => space.to_string(),
+        None => default_list(db, &actor.user_id)?.space_id,
+    };
+    writable(db, actor, &space, "space")?;
+    let now = now_ms();
+    let position: i64 = db.query_row(
+        "SELECT COALESCE(MAX(position), -1) + 1 FROM lists WHERE space_id = ?",
+        [&space],
+        |row| row.get(0),
+    )?;
+    let list = List {
+        id: crate::random::id(),
+        space_id: space,
+        name,
+        position,
+        is_default: false,
+        updated_ms: now,
+    };
+    db.execute(
+        "INSERT INTO lists (id, space_id, name, position, is_default, created_ms, updated_ms) VALUES (?, ?, ?, ?, 0, ?, ?)",
+        params![list.id, list.space_id, list.name, list.position, now, now],
+    )?;
+    Ok(list)
+}
+
+/// A list named exactly so (letter case aside) among those the caller sees.
+pub fn list_named(db: &Connection, actor: &Actor, name: &str) -> Result<List> {
+    let wanted = name.trim().to_lowercase();
+    let mut found: Vec<List> = lists_of(db, &actor.user_id)?
+        .into_iter()
+        .filter(|list| list.name.to_lowercase() == wanted)
+        .collect();
+    match found.len() {
+        0 => Err(invalid("list_name", format!("no list is named \"{}\"", name.trim()))),
+        1 => Ok(found.remove(0)),
+        _ => Err(invalid("list_name", "more than one list has this name: give list_id")),
+    }
+}
+
+// Tasks
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Task {
+    pub id: String,
+    pub title: String,
+    pub note: String,
+    pub done: bool,
+    pub done_at_ms: Option<i64>,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+    pub list_id: String,
+    pub space_id: String,
+    pub created_by: String,
+    /// The due date, and its time of day if it has one.
+    pub due_date: Option<String>,
+    pub due_time: Option<String>,
+    /// The due date as one moment, for devices from before due dates (protocol 2's `due_ms`).
+    pub due_ms: Option<i64>,
+    /// The day it is planned for: "My day" on that date.
+    pub plan_day: Option<String>,
+    pub remind_at_ms: Option<i64>,
+    pub remind_sent_ms: Option<i64>,
+    /// To how many devices the reminder went out.
+    pub remind_devices: Option<i64>,
+    pub version: i64,
+}
+
+fn int_column(row: &Row, name: &str) -> rusqlite::Result<Option<i64>> {
+    Ok(match row.get_ref(name)? {
+        ValueRef::Null => None,
+        ValueRef::Integer(value) => Some(value),
+        ValueRef::Real(value) => Some(value as i64),
+        ValueRef::Text(text) => std::str::from_utf8(text).ok().and_then(py::parse_int),
+        ValueRef::Blob(_) => None,
+    })
+}
+
+fn text_column(row: &Row, name: &str) -> rusqlite::Result<Option<String>> {
+    Ok(match row.get_ref(name)? {
+        ValueRef::Null => None,
+        ValueRef::Text(text) | ValueRef::Blob(text) => Some(String::from_utf8_lossy(text).into_owned()),
+        ValueRef::Integer(value) => Some(value.to_string()),
+        ValueRef::Real(value) => Some(value.to_string()),
+    })
+}
+
+fn task_of(row: &Row) -> rusqlite::Result<Task> {
+    let text = |name| text_column(row, name).map(Option::unwrap_or_default);
+    Ok(Task {
+        id: text("id")?,
+        title: text("title")?,
+        note: text("note")?,
+        done: int_column(row, "done")?.unwrap_or(0) != 0,
+        done_at_ms: int_column(row, "done_at_ms")?,
+        created_ms: int_column(row, "created_ms")?.unwrap_or(0),
+        updated_ms: int_column(row, "updated_ms")?.unwrap_or(0),
+        list_id: text("list_id")?,
+        space_id: text("space_id")?,
+        created_by: text("created_by")?,
+        due_date: text_column(row, "due_date")?,
+        due_time: text_column(row, "due_time")?,
+        due_ms: int_column(row, "due_ms")?,
+        plan_day: text_column(row, "plan_day")?,
+        remind_at_ms: int_column(row, "remind_at_ms")?,
+        remind_sent_ms: int_column(row, "remind_sent_ms")?,
+        remind_devices: int_column(row, "remind_devices")?,
+        version: int_column(row, "version")?.unwrap_or(1),
+    })
+}
+
+/// A task kept (deleted or not), whoever may see it.
+fn task_row(db: &Connection, id: &str) -> Result<Option<(Task, bool)>> {
+    Ok(db
+        .query_row("SELECT *, deleted AS gone FROM tasks WHERE id = ?", [id], |row| {
+            Ok((task_of(row)?, int_column(row, "gone")?.unwrap_or(0) != 0))
+        })
+        .optional()?)
+}
+
+fn save(db: &Connection, task: &Task) -> Result<()> {
+    db.execute(
+        "INSERT INTO tasks (id, title, done, done_at_ms, created_ms, updated_ms, deleted, due_ms, list_id, space_id, \
+         created_by, note, due_date, due_time, plan_day, remind_at_ms, remind_sent_ms, remind_devices, version) \
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET \
+         title = excluded.title, done = excluded.done, done_at_ms = excluded.done_at_ms, \
+         updated_ms = excluded.updated_ms, deleted = 0, due_ms = excluded.due_ms, list_id = excluded.list_id, \
+         space_id = excluded.space_id, note = excluded.note, due_date = excluded.due_date, \
+         due_time = excluded.due_time, plan_day = excluded.plan_day, remind_at_ms = excluded.remind_at_ms, \
+         remind_sent_ms = excluded.remind_sent_ms, remind_devices = excluded.remind_devices, version = excluded.version",
+        params![
+            task.id,
+            task.title,
+            i64::from(task.done),
+            task.done_at_ms,
+            task.created_ms,
+            task.updated_ms,
+            task.due_ms,
+            task.list_id,
+            task.space_id,
+            task.created_by,
+            task.note,
+            task.due_date,
+            task.due_time,
+            task.plan_day,
+            task.remind_at_ms,
+            task.remind_sent_ms,
+            task.remind_devices,
+            task.version,
+        ],
+    )?;
+    Ok(())
+}
+
+impl Task {
+    /// As devices get it over the socket: protocol 2's fields first, then the Tasks screen's.
+    pub fn wire(&self) -> Value {
+        json!({
+            "id": self.id,
+            "title": self.title,
+            "done": self.done,
+            "done_at_ms": self.done_at_ms,
+            "created_ms": self.created_ms,
+            "updated_ms": self.updated_ms,
+            "due_ms": self.due_ms,
+            "list_id": self.list_id,
+            "note": self.note,
+            "due_date": self.due_date,
+            "due_time": self.due_time,
+            "plan_day": self.plan_day,
+            "remind_at_ms": self.remind_at_ms,
+            "version": self.version,
+        })
+    }
+
+    /// As the API and MCP give it.
+    pub fn api(&self, clock: &Clock) -> Value {
+        let reminder = self.remind_at_ms.map(|at| {
+            let (state, note) = match (self.remind_sent_ms, self.remind_devices) {
+                (None, _) => (
+                    "saved",
+                    "The time is saved. At that time the hub sends a note to the devices online; it does not learn \
+                     whether one was shown.",
+                ),
+                (Some(_), Some(count)) if count > 0 => (
+                    "sent",
+                    "The hub sent the note to the devices online at that time; it does not learn whether one was \
+                     shown.",
+                ),
+                (Some(_), _) => ("missed", "No device was online when the time came."),
+            };
+            json!({"at": clock.show(at), "at_ms": at, "state": state, "sent_at": self.remind_sent_ms.map(utc),
+                   "devices": self.remind_devices, "note": note})
+        });
+        json!({
+            "id": self.id,
+            "list_id": self.list_id,
+            "space_id": self.space_id,
+            "title": self.title,
+            "note": self.note,
+            "status": if self.done { "done" } else { "open" },
+            "done_at": self.done_at_ms.map(utc),
+            "due": self.due_date.as_ref().map(|date| json!({"date": date, "time": self.due_time})),
+            "my_day": self.plan_day,
+            "reminder": reminder,
+            "created_at": utc(self.created_ms),
+            "updated_at": utc(self.updated_ms),
+            "version": self.version,
+        })
+    }
+
+    /// When the hub reminds of it: at its reminder, else at its due time (as before reminders were apart).
+    pub fn remind_at(&self) -> Option<i64> {
+        if self.done {
+            return None;
+        }
+        self.remind_at_ms
+            .or(if self.due_time.is_some() { self.due_ms } else { None })
+    }
+
+    fn touched(&mut self) {
+        self.version += 1;
+        self.updated_ms = now_ms().max(self.updated_ms + 1);
+    }
+
+    fn set_due(&mut self, clock: &Clock, date: Option<String>, time: Option<String>) {
+        self.due_ms = date.as_deref().and_then(|date| clock.moment(date, time.as_deref()));
+        self.due_date = date;
+        self.due_time = time;
+    }
+}
+
+/// A task the caller may see.
+pub fn get_task(db: &Connection, actor: &Actor, id: &str) -> Result<Task> {
+    match task_row(db, id)? {
+        Some((task, false)) => {
+            readable(db, actor, &task.space_id, "task")?;
+            Ok(task)
+        }
+        _ => Err(Error::NotFound("task")),
+    }
+}
+
+fn task_to_change(db: &Connection, actor: &Actor, id: &str) -> Result<Task> {
+    let task = get_task(db, actor, id)?;
+    writable(db, actor, &task.space_id, "task")?;
+    Ok(task)
+}
+
+/// Every task (not deleted) in the spaces a person is in, as devices get them when they connect.
+pub fn tasks_of(db: &Connection, user: &str) -> Result<Vec<Task>> {
+    db.execute(
+        "DELETE FROM tasks WHERE deleted = 1 AND updated_ms < ?",
+        [now_ms() - TOMBSTONE_MS],
+    )?;
+    let mut query = db.prepare(
+        "SELECT t.* FROM tasks t JOIN space_members m ON m.space_id = t.space_id \
+         WHERE m.user_id = ? AND t.deleted = 0 ORDER BY t.created_ms, t.rowid",
+    )?;
+    Ok(query.query_map([user], task_of)?.collect::<rusqlite::Result<_>>()?)
+}
+
+// Finding tasks
+
+#[derive(Clone, Debug, Default)]
+pub struct Query {
+    pub list_id: Option<String>,
+    /// `open` (the default), `done` or `all`.
+    pub status: Option<String>,
+    pub due_from: Option<String>,
+    pub due_to: Option<String>,
+    /// Only those planned for this day ("My day").
+    pub my_day: Option<String>,
+    /// In the title or the note, letter case aside.
+    pub text: Option<String>,
+    /// `created` (the default) or `due`.
+    pub sort: Option<String>,
+    pub limit: Option<usize>,
+    pub cursor: Option<String>,
+}
+
+pub struct Page {
+    pub tasks: Vec<Task>,
+    pub next_cursor: Option<String>,
+}
+
+fn sort_key(task: &Task, sort: &str) -> String {
+    match sort {
+        "due" => format!(
+            "{}|{}|{:020}|{}",
+            task.due_date.as_deref().unwrap_or("9999-99-99"),
+            task.due_time.as_deref().unwrap_or("99:99"),
+            task.created_ms,
+            task.id
+        ),
+        _ => format!("{:020}|{}", task.created_ms, task.id),
+    }
+}
+
+pub fn list_tasks(db: &Connection, actor: &Actor, clock: &Clock, query: &Query) -> Result<Page> {
+    let status = query.status.as_deref().unwrap_or("open");
+    if !["open", "done", "all"].contains(&status) {
+        return Err(invalid("status", "open, done or all"));
+    }
+    let sort = query.sort.as_deref().unwrap_or("created");
+    if !["created", "due"].contains(&sort) {
+        return Err(invalid("sort", "created or due"));
+    }
+    let date = |field: &str, value: &Option<String>| -> Result<Option<String>> {
+        value
+            .as_deref()
+            .map(|text| {
+                clock
+                    .parse_date(text)
+                    .ok_or_else(|| invalid(field, "a date as YYYY-MM-DD"))
+            })
+            .transpose()
+    };
+    let (due_from, due_to, my_day) = (
+        date("due_from", &query.due_from)?,
+        date("due_to", &query.due_to)?,
+        date("my_day", &query.my_day)?,
+    );
+    let limit = query.limit.unwrap_or(PAGE_DEFAULT);
+    if !(1..=PAGE_MAX).contains(&limit) {
+        return Err(invalid("limit", format!("from 1 to {PAGE_MAX}")));
+    }
+    let after = match &query.cursor {
+        Some(cursor) => {
+            let decoded = base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, cursor)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .and_then(|text| text.split_once('\n').map(|(a, b)| (a.to_string(), b.to_string())));
+            match decoded {
+                Some((cursor_sort, key)) if cursor_sort == sort => Some(key),
+                _ => return Err(invalid("cursor", "not a cursor from this listing")),
+            }
+        }
+        None => None,
+    };
+    if let Some(list) = &query.list_id {
+        let found = list_row(db, list)?.ok_or(Error::NotFound("list"))?;
+        readable(db, actor, &found.space_id, "list")?;
+    }
+    let text = query
+        .text
+        .as_deref()
+        .map(str::to_lowercase)
+        .filter(|text| !text.is_empty());
+    let mut found: Vec<(String, Task)> = tasks_of(db, &actor.user_id)?
+        .into_iter()
+        .filter(|task| query.list_id.as_ref().is_none_or(|list| *list == task.list_id))
+        .filter(|task| match status {
+            "open" => !task.done,
+            "done" => task.done,
+            _ => true,
+        })
+        .filter(|task| {
+            due_from
+                .as_ref()
+                .is_none_or(|from| task.due_date.as_ref().is_some_and(|due| due >= from))
+                && due_to
+                    .as_ref()
+                    .is_none_or(|to| task.due_date.as_ref().is_some_and(|due| due <= to))
+        })
+        .filter(|task| my_day.as_ref().is_none_or(|day| task.plan_day.as_ref() == Some(day)))
+        .filter(|task| {
+            text.as_ref()
+                .is_none_or(|text| task.title.to_lowercase().contains(text) || task.note.to_lowercase().contains(text))
+        })
+        .map(|task| (sort_key(&task, sort), task))
+        .filter(|(key, _)| after.as_ref().is_none_or(|after| key > after))
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    let next_cursor = (found.len() > limit).then(|| {
+        let key = &found[limit - 1].0;
+        base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            format!("{sort}\n{key}"),
+        )
+    });
+    found.truncate(limit);
+    Ok(Page {
+        tasks: found.into_iter().map(|(_, task)| task).collect(),
+        next_cursor,
+    })
+}
+
+// Changing tasks
+
+/// What a new task is given. Dates as `YYYY-MM-DD` (or `today`, `tomorrow`), a time as `HH:MM`, the reminder
+/// as a moment (see `Clock::parse_moment`).
+#[derive(Clone, Debug, Default)]
+pub struct NewTask {
+    pub title: String,
+    pub note: Option<String>,
+    pub list_id: Option<String>,
+    pub due_date: Option<String>,
+    pub due_time: Option<String>,
+    pub my_day: Option<String>,
+    pub reminder_at: Option<String>,
+}
+
+impl NewTask {
+    fn fingerprint(&self) -> String {
+        let text = json!([
+            self.title.trim(),
+            self.note,
+            self.list_id,
+            self.due_date,
+            self.due_time,
+            self.my_day,
+            self.reminder_at
+        ])
+        .to_string();
+        hex::encode(sha256(&SHA256, text.as_bytes()))
+    }
+}
+
+fn title(text: &str) -> Result<String> {
+    let title = py::clean(text, TITLE_MAX + 1);
+    if title.is_empty() {
+        return Err(invalid("title", "a title is needed"));
+    }
+    if title.chars().count() > TITLE_MAX {
+        return Err(invalid("title", format!("at most {TITLE_MAX} characters")));
+    }
+    Ok(title)
+}
+
+fn note(text: &str) -> Result<String> {
+    let note = text.trim().to_string();
+    if note.chars().count() > NOTE_MAX {
+        return Err(invalid("note", format!("at most {NOTE_MAX} characters")));
+    }
+    Ok(note)
+}
+
+fn reminder(clock: &Clock, text: &str) -> Result<i64> {
+    let at = clock.parse_moment(text).ok_or_else(|| {
+        invalid(
+            "reminder_at",
+            "a moment as 2026-12-23T09:00 (the hub's time zone) or 2026-12-23T09:00:00+02:00",
+        )
+    })?;
+    if at <= now_ms() {
+        return Err(invalid("reminder_at", "this moment has passed"));
+    }
+    Ok(at)
+}
+
+/// What the caller is told: the task, and whether it was made now or given back from an earlier same request.
+pub struct Created {
+    pub task: Task,
+    pub replayed: bool,
+}
+
+/// A new task. `key`: the caller's idempotency key; with none, the same request again within ten minutes (the
+/// same title, list, dates and note) gives back the first task.
+pub fn create_task(db: &Connection, actor: &Actor, clock: &Clock, new: &NewTask, key: Option<&str>) -> Result<Created> {
+    let fingerprint = new.fingerprint();
+    let (key, kept_for) = match key {
+        Some(key) if key.is_empty() || key.len() > 200 => {
+            return Err(invalid("idempotency_key", "from 1 to 200 characters"));
+        }
+        Some(key) => (format!("key:{key}"), KEY_KEPT_MS),
+        None => (format!("same:{fingerprint}"), SAME_CREATE_MS),
+    };
+    let now = now_ms();
+    db.execute("DELETE FROM idempotency WHERE created_ms < ?", [now - KEY_KEPT_MS])?;
+    let earlier: Option<(String, String, i64)> = db
+        .query_row(
+            "SELECT fingerprint, task_id, created_ms FROM idempotency WHERE principal = ? AND key = ?",
+            [&actor.principal, &key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if let Some((earlier_fingerprint, task_id, at)) = earlier {
+        if at >= now - kept_for {
+            if earlier_fingerprint != fingerprint {
+                return Err(Error::KeyReused);
+            }
+            if let Ok(task) = get_task(db, actor, &task_id) {
+                return Ok(Created { task, replayed: true });
+            }
+        }
+        db.execute(
+            "DELETE FROM idempotency WHERE principal = ? AND key = ?",
+            [&actor.principal, &key],
+        )?;
+    }
+
+    let title = title(&new.title)?;
+    let note = note(new.note.as_deref().unwrap_or_default())?;
+    let list = match &new.list_id {
+        Some(id) => list_row(db, id)?.ok_or(Error::NotFound("list"))?,
+        None => {
+            if !actor.write {
+                return Err(Error::Scope);
+            }
+            default_list(db, &actor.user_id)?
+        }
+    };
+    writable(db, actor, &list.space_id, "list")?;
+    let due_date = date_field(clock, "due_date", new.due_date.as_deref())?;
+    let due_time = time_field(new.due_time.as_deref())?;
+    if due_time.is_some() && due_date.is_none() {
+        return Err(invalid("due_time", "a due time needs a due date"));
+    }
+    let plan_day = date_field(clock, "my_day", new.my_day.as_deref())?;
+    let remind_at_ms = new
+        .reminder_at
+        .as_deref()
+        .map(|text| reminder(clock, text))
+        .transpose()?;
+    let mut task = Task {
+        id: crate::random::id(),
+        title,
+        note,
+        created_ms: now,
+        updated_ms: now,
+        list_id: list.id,
+        space_id: list.space_id,
+        created_by: actor.user_id.clone(),
+        plan_day,
+        remind_at_ms,
+        version: 1,
+        ..Task::default()
+    };
+    task.set_due(clock, due_date, due_time);
+    save(db, &task)?;
+    db.execute(
+        "INSERT INTO idempotency (principal, key, fingerprint, task_id, created_ms) VALUES (?, ?, ?, ?, ?) \
+         ON CONFLICT(principal, key) DO UPDATE SET fingerprint = excluded.fingerprint, task_id = excluded.task_id, \
+         created_ms = excluded.created_ms",
+        params![actor.principal, key, fingerprint, task.id, now],
+    )?;
+    Ok(Created { task, replayed: false })
+}
+
+fn date_field(clock: &Clock, field: &str, value: Option<&str>) -> Result<Option<String>> {
+    value
+        .map(|text| {
+            clock
+                .parse_date(text)
+                .ok_or_else(|| invalid(field, "a date as YYYY-MM-DD"))
+        })
+        .transpose()
+}
+
+fn time_field(value: Option<&str>) -> Result<Option<String>> {
+    value
+        .map(|text| valid_time(text).ok_or_else(|| invalid("due_time", "a time as HH:MM (24-hour clock)")))
+        .transpose()
+}
+
+/// A field of a change: left as it is, cleared, or set.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Change<T> {
+    #[default]
+    Keep,
+    Clear,
+    Set(T),
+}
+
+impl Change<String> {
+    /// From a JSON object's `key`: missing keeps, `null` clears, a string sets; anything else is invalid.
+    pub fn of(object: &Object, key: &str) -> Result<Change<String>> {
+        match object.get(key) {
+            None => Ok(Change::Keep),
+            Some(Value::Null) => Ok(Change::Clear),
+            Some(Value::String(text)) => Ok(Change::Set(text.clone())),
+            Some(_) => Err(invalid(key, "a string or null")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Patch {
+    pub title: Option<String>,
+    pub note: Change<String>,
+    pub list_id: Option<String>,
+    pub due_date: Change<String>,
+    pub due_time: Change<String>,
+    pub my_day: Change<String>,
+    pub reminder_at: Change<String>,
+}
+
+pub struct Changed {
+    pub task: Task,
+    /// It was already so: nothing was written, nobody is told.
+    pub same: bool,
+    /// Its list moved it to another space: the devices of the old one are told it is gone there.
+    pub left_space: Option<String>,
+}
+
+fn finish(db: &Connection, before: &Task, mut task: Task) -> Result<Changed> {
+    if task == *before {
+        return Ok(Changed {
+            task,
+            same: true,
+            left_space: None,
+        });
+    }
+    task.touched();
+    save(db, &task)?;
+    let left_space = (task.space_id != before.space_id).then(|| before.space_id.clone());
+    Ok(Changed {
+        task,
+        same: false,
+        left_space,
+    })
+}
+
+pub fn update_task(
+    db: &Connection,
+    actor: &Actor,
+    clock: &Clock,
+    id: &str,
+    patch: &Patch,
+    expected_version: Option<i64>,
+) -> Result<Changed> {
+    let before = task_to_change(db, actor, id)?;
+    if expected_version.is_some_and(|version| version != before.version) {
+        return Err(Error::Conflict(Box::new(before)));
+    }
+    let mut task = before.clone();
+    if let Some(text) = &patch.title {
+        task.title = title(text)?;
+    }
+    match &patch.note {
+        Change::Keep => {}
+        Change::Clear => task.note.clear(),
+        Change::Set(text) => task.note = note(text)?,
+    }
+    if let Some(list_id) = &patch.list_id {
+        let list = list_row(db, list_id)?.ok_or(Error::NotFound("list"))?;
+        writable(db, actor, &list.space_id, "list")?;
+        task.list_id = list.id;
+        task.space_id = list.space_id;
+    }
+    let date = match &patch.due_date {
+        Change::Keep => task.due_date.clone(),
+        Change::Clear => None,
+        Change::Set(text) => date_field(clock, "due_date", Some(text))?,
+    };
+    let time = match &patch.due_time {
+        Change::Keep if date.is_none() => None,
+        Change::Keep => task.due_time.clone(),
+        Change::Clear => None,
+        Change::Set(text) => time_field(Some(text))?,
+    };
+    if time.is_some() && date.is_none() {
+        return Err(invalid("due_time", "a due time needs a due date"));
+    }
+    if (date.clone(), time.clone()) != (task.due_date.clone(), task.due_time.clone()) {
+        task.set_due(clock, date, time);
+    }
+    match &patch.my_day {
+        Change::Keep => {}
+        Change::Clear => task.plan_day = None,
+        Change::Set(text) => task.plan_day = date_field(clock, "my_day", Some(text))?,
+    }
+    match &patch.reminder_at {
+        Change::Keep => {}
+        Change::Clear => clear_reminder(&mut task),
+        Change::Set(text) => set_reminder_at(&mut task, reminder(clock, text)?),
+    }
+    finish(db, &before, task)
+}
+
+fn clear_reminder(task: &mut Task) {
+    task.remind_at_ms = None;
+    task.remind_sent_ms = None;
+    task.remind_devices = None;
+}
+
+fn set_reminder_at(task: &mut Task, at: i64) {
+    if task.remind_at_ms != Some(at) {
+        task.remind_at_ms = Some(at);
+        task.remind_sent_ms = None;
+        task.remind_devices = None;
+    }
+}
+
+/// Marks it done or open again (already so: nothing changes).
+pub fn set_done(db: &Connection, actor: &Actor, id: &str, done: bool) -> Result<Changed> {
+    let before = task_to_change(db, actor, id)?;
+    let mut task = before.clone();
+    if task.done != done {
+        task.done = done;
+        task.done_at_ms = done.then(now_ms);
+    }
+    finish(db, &before, task)
+}
+
+/// Plans it for a day ("My day" on that date), or for none.
+pub fn set_my_day(db: &Connection, actor: &Actor, clock: &Clock, id: &str, day: Option<&str>) -> Result<Changed> {
+    let before = task_to_change(db, actor, id)?;
+    let mut task = before.clone();
+    task.plan_day = date_field(clock, "date", day)?;
+    finish(db, &before, task)
+}
+
+/// Sets its reminder to a moment, or takes it away.
+pub fn set_reminder(db: &Connection, actor: &Actor, clock: &Clock, id: &str, at: Option<&str>) -> Result<Changed> {
+    let before = task_to_change(db, actor, id)?;
+    let mut task = before.clone();
+    match at {
+        Some(text) => set_reminder_at(
+            &mut task,
+            reminder(clock, text).map_err(|_| {
+                invalid(
+                    "at",
+                    "a future moment as 2026-12-23T09:00 (the hub's time zone) or with an offset",
+                )
+            })?,
+        ),
+        None => clear_reminder(&mut task),
+    }
+    finish(db, &before, task)
+}
+
+/// The reminder went out to `devices` devices.
+pub fn reminded(db: &Connection, id: &str, at: i64, devices: usize) -> Result<()> {
+    db.execute(
+        "UPDATE tasks SET remind_sent_ms = ?, remind_devices = ? WHERE id = ? AND remind_at_ms IS NOT NULL",
+        params![at, devices as i64, id],
+    )?;
+    Ok(())
+}
+
+/// Open tasks to be reminded of after `after`, the soonest first.
+pub fn reminders_after(db: &Connection, after: i64) -> Result<Vec<(i64, Task)>> {
+    let mut query = db.prepare(
+        "SELECT * FROM tasks WHERE deleted = 0 AND done = 0 AND \
+         (remind_at_ms > ?1 OR (remind_at_ms IS NULL AND due_ms > ?1 AND (due_time IS NOT NULL OR due_date IS NULL)))",
+    )?;
+    let mut found: Vec<(i64, Task)> = query
+        .query_map([after], task_of)?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter_map(|task| {
+            // A due moment from before due dates (no due_date kept) reminds as it did.
+            let at = task
+                .remind_at()
+                .or(if task.due_date.is_none() { task.due_ms } else { None })?;
+            (at > after).then_some((at, task))
+        })
+        .collect();
+    found.sort_by_key(|(at, _)| *at);
+    Ok(found)
+}
+
+// The devices' sync (protocol 2's `task` put and delete)
+
+/// A put from a device of `user`: kept if it is newer than what is kept and the person may change it there.
+/// Fields it does not carry stay as they are (a device from before lists keeps a task's list, note and day).
+pub fn device_put(db: &Connection, user: &str, clock: &Clock, put: &Object) -> Result<Option<(Task, Option<String>)>> {
+    let id = py::cut(&py::text_of(put, "id", ""), 64);
+    let title = py::clean(&py::text_of(put, "title", ""), TITLE_MAX);
+    if id.is_empty() || title.is_empty() {
+        return Ok(None);
+    }
+    let now = now_ms();
+    let updated = py::int_or(put, "updated_ms", now).min(now + CLOCK_AHEAD_MS);
+    let actor = Actor {
+        user_id: user.into(),
+        write: true,
+        principal: String::new(),
+    };
+    let before = match task_row(db, &id)? {
+        Some((task, _)) => {
+            // Someone else's task (or one this person only views): not theirs to change, and not told why.
+            if role(db, user, &task.space_id)?.is_none_or(|role| !role.writes()) {
+                return Ok(None);
+            }
+            if task.updated_ms >= updated {
+                return Ok(None);
+            }
+            Some(task)
+        }
+        None => None,
+    };
+    let mut task = match &before {
+        Some(task) => task.clone(),
+        None => {
+            let list = default_list(db, user)?;
+            Task {
+                id: id.clone(),
+                created_ms: py::int_or(put, "created_ms", updated),
+                list_id: list.id,
+                space_id: list.space_id,
+                created_by: user.into(),
+                version: 0,
+                ..Task::default()
+            }
+        }
+    };
+    task.title = title;
+    if put.contains_key("done") {
+        task.done = py::truthy_of(put, "done");
+        task.done_at_ms = if task.done {
+            py::int(put.get("done_at_ms"))
+        } else {
+            None
+        };
+    }
+    if let Some(Value::String(note)) = put.get("note") {
+        task.note = py::cut(note.trim(), NOTE_MAX);
+    }
+    if let Some(Value::String(list_id)) = put.get("list_id")
+        && *list_id != task.list_id
+        && let Some(list) = list_row(db, list_id)?
+        && writable(db, &actor, &list.space_id, "list").is_ok()
+    {
+        task.list_id = list.id;
+        task.space_id = list.space_id;
+    }
+    if put.contains_key("due_date") {
+        // A device of the Tasks screen: the date and time as they are.
+        let date = put.get("due_date").and_then(Value::as_str).and_then(valid_date);
+        let time = date
+            .as_ref()
+            .and(put.get("due_time").and_then(Value::as_str).and_then(valid_time));
+        task.set_due(clock, date, time);
+    } else if put.contains_key("due_ms") {
+        // A device from before due dates: only its moment, kept as a date and time here unless it is the same.
+        let due = py::int(put.get("due_ms")).filter(|due| *due > 0);
+        if due != task.due_ms {
+            match due.and_then(|due| clock.split(due)) {
+                Some((date, time)) => {
+                    task.due_date = Some(date);
+                    task.due_time = Some(time);
+                    task.due_ms = due;
+                }
+                None => task.set_due(clock, None, None),
+            }
+        }
+    }
+    if put.contains_key("plan_day") {
+        task.plan_day = put.get("plan_day").and_then(Value::as_str).and_then(valid_date);
+    }
+    if put.contains_key("remind_at_ms") {
+        match py::int(put.get("remind_at_ms")).filter(|at| *at > 0) {
+            Some(at) => set_reminder_at(&mut task, at),
+            None => clear_reminder(&mut task),
+        }
+    }
+    task.version += 1;
+    task.updated_ms = updated;
+    save(db, &task)?;
+    let left = before
+        .filter(|before| before.space_id != task.space_id)
+        .map(|before| before.space_id);
+    Ok(Some((task, left)))
+}
+
+/// A delete from a device of `user`: the space the task was in, if it was deleted.
+pub fn device_delete(db: &Connection, user: &str, id: &str, updated: i64) -> Result<Option<String>> {
+    let updated = updated.min(now_ms() + CLOCK_AHEAD_MS);
+    let Some((task, _)) = task_row(db, id)? else {
+        return Ok(None);
+    };
+    if role(db, user, &task.space_id)?.is_none_or(|role| !role.writes()) || task.updated_ms >= updated {
+        return Ok(None);
+    }
+    db.execute(
+        "UPDATE tasks SET deleted = 1, updated_ms = ?, version = version + 1 WHERE id = ?",
+        params![updated, id],
+    )?;
+    Ok(Some(task.space_id))
+}
+
+// API tokens
+
+/// A token an API client or MCP client uses; it is shown this once and kept only as its SHA-256.
+pub fn add_token(
+    db: &Connection,
+    user: &str,
+    name: &str,
+    write: bool,
+    expires_ms: Option<i64>,
+) -> Result<(Value, String)> {
+    let name = py::clean(name, 60);
+    let name = if name.is_empty() { "API".to_string() } else { name };
+    let id = crate::random::id();
+    let token = format!("odt_{}", crate::random::token_urlsafe(32));
+    let scopes = if write {
+        format!("{READ} {WRITE}")
+    } else {
+        READ.to_string()
+    };
+    let now = now_ms();
+    db.execute(
+        "INSERT INTO api_tokens (id, user_id, name, token_hash, scopes, created_ms, expires_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        params![id, user, name, crate::store::digest(&token), scopes, now, expires_ms],
+    )?;
+    let shown = json!({"id": id, "user_id": user, "name": name, "scopes": scopes.split(' ').collect::<Vec<_>>(),
+                       "created_at": utc(now), "expires_at": expires_ms.map(utc)});
+    Ok((shown, token))
+}
+
+/// A token's id, person, scopes, expiry, revocation and last use.
+type TokenRow = (String, String, String, Option<i64>, Option<i64>, Option<i64>);
+
+/// The token's person, its id and whether it writes; `None` if unknown, revoked or expired.
+pub fn token_user(db: &Connection, token: &str) -> Result<Option<(String, String, bool)>> {
+    let found: Option<TokenRow> = db
+        .query_row(
+            "SELECT id, user_id, scopes, expires_ms, revoked_ms, last_used_ms FROM api_tokens WHERE token_hash = ?",
+            [crate::store::digest(token)],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let now = now_ms();
+    let Some((id, user, scopes, expires, revoked, last_used)) = found else {
+        return Ok(None);
+    };
+    if revoked.is_some() || expires.is_some_and(|expires| expires <= now) {
+        return Ok(None);
+    }
+    // Written at most once a minute, not on every request.
+    if last_used.is_none_or(|last| last < now - 60_000) {
+        db.execute("UPDATE api_tokens SET last_used_ms = ? WHERE id = ?", params![now, id])?;
+    }
+    let write = scopes.split(' ').any(|scope| scope == WRITE);
+    Ok(Some((id, user, write)))
+}
+
+pub fn tokens(db: &Connection, user: Option<&str>) -> Result<Vec<Value>> {
+    let mut query = db.prepare(
+        "SELECT id, user_id, name, scopes, created_ms, last_used_ms, expires_ms, revoked_ms FROM api_tokens \
+         WHERE ?1 IS NULL OR user_id = ?1 ORDER BY created_ms",
+    )?;
+    let rows = query.query_map([user], |row| {
+        Ok(json!({
+            "id": row.get::<_, String>(0)?,
+            "user_id": row.get::<_, String>(1)?,
+            "name": row.get::<_, String>(2)?,
+            "scopes": row.get::<_, String>(3)?.split(' ').map(str::to_string).collect::<Vec<_>>(),
+            "created_at": utc(row.get(4)?),
+            "last_used_at": row.get::<_, Option<i64>>(5)?.map(utc),
+            "expires_at": row.get::<_, Option<i64>>(6)?.map(utc),
+            "revoked_at": row.get::<_, Option<i64>>(7)?.map(utc),
+        }))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Revokes a token of `user` (any person's when `None`); whether there was one.
+pub fn revoke_token(db: &Connection, user: Option<&str>, id: &str) -> Result<bool> {
+    Ok(db.execute(
+        "UPDATE api_tokens SET revoked_ms = ? WHERE id = ? AND revoked_ms IS NULL AND (?3 IS NULL OR user_id = ?3)",
+        params![now_ms(), id, user],
+    )? > 0)
+}
+
+/// An object made of the pairs given (for the JSON answers).
+pub fn object(pairs: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
+    Value::Object(
+        pairs
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect::<Map<_, _>>(),
+    )
+}
+
+/// Due moments kept before due dates (devices of protocol 2 sent only `due_ms`): given their date and time here,
+/// once, as the hub starts. How many.
+pub fn backfill_due(db: &Connection, clock: &Clock) -> Result<usize> {
+    let mut query = db.prepare("SELECT id, due_ms FROM tasks WHERE due_ms > 0 AND due_date IS NULL")?;
+    let found: Vec<(String, i64)> = query
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, due) in &found {
+        if let Some((date, time)) = clock.split(*due) {
+            db.execute(
+                "UPDATE tasks SET due_date = ?, due_time = ? WHERE id = ?",
+                params![date, time, id],
+            )?;
+        }
+    }
+    Ok(found.len())
+}

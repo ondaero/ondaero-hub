@@ -6,6 +6,7 @@
 //! - `net`: listening, TLS with the hub's own certificate (`identity`); `discovery`: the local network.
 //! - `store`: the SQLite file; `joining`, `pomodoro`: what they say.
 
+pub mod api;
 pub mod config;
 pub mod discovery;
 pub mod http;
@@ -17,6 +18,7 @@ pub mod pomodoro;
 pub mod py;
 pub mod random;
 pub mod store;
+pub mod tasks;
 
 use std::sync::Arc;
 
@@ -43,10 +45,17 @@ pub async fn serve(config: config::Config) -> Result<(), String> {
             data_dir: Some(config.data_dir.clone()),
             setup_token: config.setup_token.clone(),
             phone_url: config.phone_url.clone(),
+            clock: tasks::Clock::new(&config.time_zone)?,
         },
     )
     .map_err(|error| format!("the database: {error}"))?;
     let router = http::router(Arc::clone(&hub));
+    if let Some(port) = config.api_port {
+        let listener = net::listen(Some(config.api_bind), port).map_err(failed("the API port"))?;
+        let api = api::Api::new(Arc::clone(&hub), &config.public_url, config.api_origins.clone());
+        tokio::spawn(net::serve(listener, None, api::router(api)));
+        tracing::info!("API and MCP on {}:{port} (as {})", config.api_bind, config.public_url);
+    }
 
     let tls = net::listen(config.bind, config.tls_port).map_err(failed("the TLS port"))?;
     let tls_config = identity.server_config().map_err(failed("TLS"))?;

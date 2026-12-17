@@ -21,6 +21,11 @@ pub fn token_hex(count: usize) -> String {
     hex::encode(bytes(count))
 }
 
+/// An id for a row: 16 hex digits (users, spaces, lists, tokens).
+pub fn id() -> String {
+    token_hex(8)
+}
+
 /// `secrets.randbelow(bound)`: uniform, without the bias of a plain remainder.
 pub fn below(bound: u32) -> u32 {
     assert!(bound > 0);
