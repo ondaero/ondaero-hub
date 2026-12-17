@@ -1198,4 +1198,19 @@ async fn team_space_and_list_from_mcp_are_visible_to_rest_members_only() {
     assert_eq!(hidden_comments.status, 404, "{}", hidden_comments.text());
     let hidden = call(&api, "GET", &path, &outsider, None, &[]).await;
     assert_eq!(hidden.status, 404, "{}", hidden.text());
+    // A viewer of the space sees the task but may not comment (403); someone who does not see it gets 404.
+    {
+        let st = hub.hub.lock();
+        let owner_actor = tasks::Actor {
+            user_id: st.store.first_user().unwrap(),
+            write: true,
+            principal: "test".into(),
+        };
+        tasks::set_member(st.store.connection(), &owner_actor, space_id, &member_id, "viewer").unwrap();
+    }
+    let body = Some(json!({"text": "Viewer comment"}));
+    let viewer = call(&api, "POST", &format!("{path}/comments"), &member, body.clone(), &[]).await;
+    assert_eq!(viewer.status, 403, "{}", viewer.text());
+    let stranger = call(&api, "POST", &format!("{path}/comments"), &outsider, body, &[]).await;
+    assert_eq!(stranger.status, 404, "{}", stranger.text());
 }

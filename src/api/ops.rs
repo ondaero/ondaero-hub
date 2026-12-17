@@ -203,9 +203,15 @@ pub fn add_comment(api: &Api, actor: &Actor, id: &str, args: &Object) -> Result<
         return Err(invalid("text", "comment text is empty or too long"));
     }
     let st = api.hub.lock();
+    let db = st.store.connection();
     let put = json!({"id": crate::random::id(), "task_id": id, "text": text});
-    let (comment, space) = tasks::comment_put(st.store.connection(), &actor.user_id, put.as_object().unwrap())?
-        .ok_or(tasks::Error::NotFound("writable task"))?;
+    let Some((comment, space)) = tasks::comment_put(db, &actor.user_id, put.as_object().unwrap())? else {
+        // A task the caller sees but only views is forbidden; one they do not see stays not found.
+        return Err(match tasks::comments_of(db, &actor.user_id, id)? {
+            Some(_) => tasks::Error::Forbidden("you only view this task's space".into()),
+            None => tasks::Error::NotFound("task"),
+        });
+    };
     api.hub
         .send_space(&st, &space, &json!({"t": "comment", "op": "put", "comment": comment}));
     Ok(comment)
