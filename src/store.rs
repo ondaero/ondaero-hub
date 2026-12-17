@@ -267,7 +267,7 @@ impl Store {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 8] = [
+const MIGRATIONS: [&str; 9] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -423,7 +423,13 @@ const MIGRATIONS: [&str; 8] = [
     // 8: board columns: a list's columns (a JSON array of `{id, name}`, in display order) and a task's column.
     // Its columns are added by `board_columns`, each only if it is not there yet.
     "",
+    // 9: people's e-mail (unique whatever its case) and invitations of new people. Added by `people_email`, each
+    // only if it is not there yet.
+    "",
 ];
+
+/// How many steps `MIGRATIONS` has: a migrated file's `PRAGMA user_version`.
+pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
 fn migrate(db: &Connection) -> Result<()> {
     let done = db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?;
@@ -434,6 +440,7 @@ fn migrate(db: &Connection) -> Result<()> {
             .and_then(|()| match number {
                 0 => first_owner(db),
                 7 => board_columns(db),
+                8 => people_email(db),
                 _ => Ok(()),
             })
             .and_then(|()| db.execute_batch(&format!("PRAGMA user_version = {}", number + 1)));
@@ -488,6 +495,31 @@ fn board_columns(db: &Connection) -> Result<()> {
         db.execute("ALTER TABLE tasks ADD COLUMN column_id TEXT", [])?;
     }
     Ok(())
+}
+
+/// Migration 9: `users.email` (none, or an address kept in lower case; two people never share one, whatever its
+/// case) and `person_invites`: an invitation of someone new, kept as the SHA-256 of the proof its code makes
+/// (`joining::proof`), never as the code. Each is added only if it is missing.
+fn people_email(db: &Connection) -> Result<()> {
+    if !columns(db, "users")?.iter().any(|name| name == "email") {
+        db.execute("ALTER TABLE users ADD COLUMN email TEXT", [])?;
+    }
+    db.execute_batch(
+        "
+        CREATE UNIQUE INDEX IF NOT EXISTS users_email ON users (lower(email)) WHERE email IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS person_invites (
+            id TEXT PRIMARY KEY,
+            proof_hash TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            email TEXT,
+            space_id TEXT,
+            role TEXT NOT NULL CHECK (role IN ('editor', 'viewer')),
+            invited_by TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_ms INTEGER NOT NULL,
+            expires_ms INTEGER NOT NULL
+        );
+        ",
+    )
 }
 
 /// Devices and tasks an older hub added to a file after the migrations (one ran on it again): the first person's,

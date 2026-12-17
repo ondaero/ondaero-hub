@@ -13,9 +13,9 @@ use tokio::sync::watch;
 
 use super::{Answer, AppState, Failure, Peer, authorized, body, json, query};
 use crate::hub::JOIN_WAIT;
-use crate::joining::{self, Invite, Join, Status};
+use crate::joining::{self, Grant, Invite, Join, Status};
 use crate::py;
-use crate::store::ROLES;
+use crate::store::{ROLES, digest};
 use crate::tasks;
 
 pub fn routes() -> Router<AppState> {
@@ -24,6 +24,8 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/register", post(register))
         .route("/v1/invites", post(invite_make))
         .route("/v1/join", post(join))
+        .route("/v1/setup", post(setup))
+        .route("/v1/email-code", post(email_code))
         .route("/v1/joins/{join_id}", get(join_status).post(join_answer))
         .route("/v1/devices", get(devices_list))
         .route("/v1/devices/{device_id}", patch(device_rename).delete(device_remove))
@@ -82,7 +84,7 @@ async fn invite_make(State(hub): State<AppState>, headers: HeaderMap, bytes: Byt
     let mine: Vec<Invite> = hub
         .live_invites(&mut st)
         .into_iter()
-        .filter(|invite| invite.by.as_deref() == Some(&device.id))
+        .filter(|invite| invite.grant == Grant::Asked(device.id.clone()))
         .collect();
     for old in mine.iter().take(mine.len().saturating_sub(4)) {
         st.invites.shift_remove(&old.code);
@@ -93,7 +95,7 @@ async fn invite_make(State(hub): State<AppState>, headers: HeaderMap, bytes: Byt
         code.clone(),
         Invite {
             code: code.clone(),
-            by: Some(device.id.clone()),
+            grant: Grant::Asked(device.id.clone()),
             role,
             until: Some(until),
         },
@@ -103,21 +105,39 @@ async fn invite_make(State(hub): State<AppState>, headers: HeaderMap, bytes: Byt
         "expires_in": joining::INVITE_SECONDS,
         "fingerprint": hub.config.fingerprint,
         "port": hub.config.tls_port,
-        "name": hub.config.name,
+        "name": hub.name(&st),
     })))
 }
 
-/// A new device proves it holds an invite code (`joining::proof`): let in at once by the first code, else asked.
-async fn join(State(hub): State<AppState>, peer: Option<Extension<Peer>>, bytes: Bytes) -> Answer {
-    let address = peer.map_or_else(
+/// The network address a request came from: wrong codes and e-mailed codes are counted by it.
+fn address_of(peer: Option<Extension<Peer>>) -> String {
+    peer.map_or_else(
         || "?".to_string(),
         |Extension(Peer(address))| address.ip().to_canonical().to_string(),
-    );
+    )
+}
+
+fn too_many() -> Failure {
+    Failure::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too many wrong codes, wait a few minutes",
+    )
+}
+
+/// How a proven code lets the device in.
+enum Way {
+    /// A code the hub holds: the setup code, an owner's invite, an e-mailed code.
+    Code(Invite),
+    /// A person invite: a new person, put in this space if any.
+    Invited(String, Option<String>),
+}
+
+/// A new device proves it holds a code (`joining::proof`). The setup code, an e-mailed code and a person invite let
+/// it in at once; an owner device's invite asks that device (and every owner) first.
+async fn join(State(hub): State<AppState>, peer: Option<Extension<Peer>>, bytes: Bytes) -> Answer {
+    let address = address_of(peer);
     if hub.lock().tries.blocked(&address) {
-        return Err(Failure::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many wrong codes, wait a few minutes",
-        ));
+        return Err(too_many());
     }
     let data = body(&bytes)?;
     let given = py::text_of(&data, "proof", "");
@@ -127,11 +147,31 @@ async fn join(State(hub): State<AppState>, peer: Option<Extension<Peer>>, bytes:
         .live_invites(&mut st)
         .into_iter()
         .find(|invite| joining::same(&joining::proof(&invite.code, fingerprint), &given));
-    let Some(invite) = invite else {
-        st.tries.failed(&address);
-        return Err(Failure::new(StatusCode::FORBIDDEN, "wrong or expired code"));
+    let way = match invite {
+        Some(invite) => {
+            st.invites.shift_remove(&invite.code);
+            Way::Code(invite)
+        }
+        None => match tasks::take_person_invite(st.store.connection(), &digest(&given)) {
+            Ok(Some((person, space))) => Way::Invited(person, space),
+            Ok(None) => {
+                st.tries.failed(&address);
+                return Err(Failure::new(StatusCode::FORBIDDEN, "wrong or expired code"));
+            }
+            Err(error) => return Err(Failure::from(crate::hub::db_error(error))),
+        },
     };
-    st.invites.shift_remove(&invite.code);
+    let role = match &way {
+        Way::Code(Invite {
+            grant: Grant::Person(person),
+            ..
+        }) => {
+            let owner = tasks::owns_hub(st.store.connection(), person).map_err(crate::hub::db_error)?;
+            if owner { "owner" } else { "member" }.to_string()
+        }
+        Way::Code(invite) => invite.role.clone(),
+        Way::Invited(..) => "member".to_string(),
+    };
     let now = Instant::now();
     st.joins.retain(|_, pending| pending.until > now);
     let name = py::clean(&py::text_of(&data, "name", ""), 40);
@@ -143,8 +183,14 @@ async fn join(State(hub): State<AppState>, peer: Option<Extension<Peer>>, bytes:
         platform: py::cut(&py::text_of(&data, "platform", ""), 60),
         app_version: py::cut(&py::text_of(&data, "app_version", ""), 20),
         check: format!("{:06}", crate::random::below(1_000_000)),
-        by: invite.by.clone(),
-        role: invite.role.clone(),
+        by: match &way {
+            Way::Code(Invite {
+                grant: Grant::Asked(by),
+                ..
+            }) => Some(by.clone()),
+            _ => None,
+        },
+        role,
         until: now + Duration::from_secs(joining::JOIN_SECONDS),
         status: Status::Pending,
         token: None,
@@ -158,12 +204,18 @@ async fn join(State(hub): State<AppState>, peer: Option<Extension<Peer>>, bytes:
         hub.join_request(&st, &pending),
     );
     st.joins.insert(join_id.clone(), pending);
-    match &invite.by {
-        None => {
+    let admitted = |st: &crate::hub::State| st.joins.get(&join_id).and_then(|pending| pending.device.clone());
+    match &way {
+        Way::Code(Invite {
+            grant: Grant::Setup, ..
+        }) => {
             hub.admit(&mut st, &join_id, None)?;
             tracing::info!("the first device joined ({kind})");
         }
-        Some(by) => {
+        Way::Code(Invite {
+            grant: Grant::Asked(by),
+            ..
+        }) => {
             let mut asked = hub.send(&st, &request, by, None, None);
             for owner in hub.owners(&st) {
                 if &owner != by {
@@ -171,6 +223,26 @@ async fn join(State(hub): State<AppState>, peer: Option<Extension<Peer>>, bytes:
                 }
             }
             tracing::info!("a device asks to join ({kind}), {asked} asked");
+        }
+        Way::Code(Invite {
+            grant: Grant::Person(person),
+            ..
+        }) => {
+            hub.admit(&mut st, &join_id, Some(person))?;
+            if let Some(device) = admitted(&st) {
+                hub.signed_in(&mut st, &device, "email");
+            }
+            tracing::info!("a device signed in with an e-mailed code ({kind})");
+        }
+        Way::Invited(person, space) => {
+            hub.admit(&mut st, &join_id, Some(person))?;
+            if let Some(space) = space {
+                hub.member_put(&st, space, person, true);
+            }
+            if let Some(device) = admitted(&st) {
+                hub.signed_in(&mut st, &device, "invite");
+            }
+            tracing::info!("an invited person's device joined ({kind})");
         }
     }
     let status = st
@@ -180,6 +252,149 @@ async fn join(State(hub): State<AppState>, peer: Option<Extension<Peer>>, bytes:
     Ok(json(
         &json!({"join": join_id, "check": check, "status": status, "expires_in": joining::JOIN_SECONDS}),
     ))
+}
+
+/// A field of the setup request: a string or nothing (`None`); anything else is 400.
+fn optional_text(data: &crate::py::Object, key: &str) -> Result<Option<String>, Failure> {
+    match data.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(Failure::new(StatusCode::BAD_REQUEST, key.to_string())),
+    }
+}
+
+/// The first device of a hub with no devices, with the setup code's proof: the hub's first person ("Owner") gets
+/// the name and e-mail given, the hub its name, and the device comes in as theirs, an owner. Its token is given
+/// once, here.
+async fn setup(State(hub): State<AppState>, peer: Option<Extension<Peer>>, bytes: Bytes) -> Answer {
+    let address = address_of(peer);
+    if hub.lock().tries.blocked(&address) {
+        return Err(too_many());
+    }
+    let data = body(&bytes)?;
+    let mut st = hub.lock();
+    if !st.devices.is_empty() {
+        return Err(Failure::new(StatusCode::CONFLICT, "this hub is already set up"));
+    }
+    let given = py::text_of(&data, "proof", "");
+    let fingerprint = &hub.config.fingerprint;
+    let proven = hub.live_invites(&mut st).into_iter().any(|invite| {
+        invite.grant == Grant::Setup && joining::same(&joining::proof(&invite.code, fingerprint), &given)
+    });
+    if !proven {
+        st.tries.failed(&address);
+        return Err(Failure::new(StatusCode::FORBIDDEN, "wrong or expired code"));
+    }
+    let owner_name = tasks::person_name(&optional_text(&data, "owner_name")?.unwrap_or_default())
+        .map_err(|_| Failure::new(StatusCode::BAD_REQUEST, "owner_name: from 1 to 40 characters"))?;
+    let owner_email = match optional_text(&data, "owner_email")?.as_deref().map(str::trim) {
+        None | Some("") => "".to_string(),
+        Some(email) => tasks::clean_email(email)
+            .ok_or_else(|| Failure::new(StatusCode::BAD_REQUEST, "owner_email: not an e-mail address"))?,
+    };
+    let hub_name = crate::hub::one_line(&py::clean(&optional_text(&data, "hub_name")?.unwrap_or_default(), 40));
+    let made = (|| -> tasks::Result<_> {
+        let db = st.store.connection();
+        let tx = db.unchecked_transaction()?;
+        let person = st.store.first_user()?;
+        tasks::set_profile(db, &person, Some(&owner_name), Some(&owner_email))?;
+        if !hub_name.is_empty() {
+            st.store.put("hub_name", &json!(hub_name))?;
+        }
+        let made = st.store.add_device(
+            &py::text_of(&data, "name", ""),
+            &py::text_of(&data, "kind", ""),
+            "owner",
+            &py::cut(&py::text_of(&data, "platform", ""), 60),
+            &py::cut(&py::text_of(&data, "app_version", ""), 20),
+            Some(&person),
+        )?;
+        st.store.put("first_code", &Value::Null)?;
+        st.store.put("first_code_ms", &Value::Null)?;
+        tx.commit()?;
+        Ok((person, made))
+    })();
+    let (person, (device, token)) = match made {
+        Ok(made) => made,
+        Err(tasks::Error::EmailTaken) => {
+            return Err(Failure::new(
+                StatusCode::CONFLICT,
+                "owner_email: someone on this hub has it",
+            ));
+        }
+        Err(error) => return Err(Failure::from(crate::hub::db_error(error))),
+    };
+    if !hub_name.is_empty() {
+        st.hub_name = Some(hub_name);
+    }
+    st.devices.insert(device.id.clone(), device.clone());
+    hub.first_invite(&mut st);
+    hub.device_changed(&st, &device.id);
+    tracing::info!("the hub was set up from a device ({})", device.kind);
+    let name = hub.name(&st);
+    Ok(json(&json!({
+        "token": token,
+        "device_id": device.id,
+        "person_id": person,
+        "role": "owner",
+        "name": name,
+        "device": device.public(false),
+        "server": {"name": name, "fingerprint": hub.config.fingerprint, "port": hub.config.tls_port},
+    })))
+}
+
+/// Asks for a sign-in code by e-mail. Always 202 (but 429 for one network address asking too often): nobody learns
+/// which addresses are on the hub. When the address is a person's, mail is set up and the address was not asked
+/// for three times in the hour, the hub mails them a code (`XXXX-XXXX`, fifteen minutes, once) for `/v1/join`.
+async fn email_code(State(hub): State<AppState>, peer: Option<Extension<Peer>>, bytes: Bytes) -> Answer {
+    let address = address_of(peer);
+    let data = body(&bytes)?;
+    let accepted = || {
+        let mut answer = json(&json!({"status": "accepted"}));
+        *answer.status_mut() = StatusCode::ACCEPTED;
+        Ok(answer)
+    };
+    let mut st = hub.lock();
+    if !st.email_ips.take(&address) {
+        return Err(Failure::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many codes asked for, wait an hour",
+        ));
+    }
+    if !hub.mail_available() {
+        return accepted();
+    }
+    let Some(email) = tasks::clean_email(&py::text_of(&data, "email", "")) else {
+        return accepted();
+    };
+    if !st.email_codes.take(&email) {
+        return accepted();
+    }
+    let Some(person) = tasks::person_by_email(st.store.connection(), &email).map_err(crate::hub::db_error)? else {
+        return accepted();
+    };
+    let code = joining::code_of(joining::EMAIL_CODE_LENGTH);
+    let shown = joining::shown(&code);
+    st.invites.insert(
+        code.clone(),
+        Invite {
+            code: code.clone(),
+            grant: Grant::Person(person),
+            role: "member".into(),
+            until: Some(Instant::now() + Duration::from_secs(joining::EMAIL_CODE_SECONDS)),
+        },
+    );
+    let hub_name = crate::hub::one_line(&hub.name(&st));
+    let text = format!(
+        "Your code for signing in to the Ondaero hub \"{hub_name}\":\n\n{shown}\n\n\
+         In the Ondaero app choose Join a hub, then Code by e-mail, and enter it. It works once, for 15 minutes.\n\n\
+         If you did not ask for it, ignore this e-mail: nobody can sign in without the code.\n"
+    );
+    if !hub.send_mail(&email, "Your Ondaero sign-in code", &text) {
+        st.invites.shift_remove(&code);
+        tracing::warn!("a sign-in code e-mail could not be queued");
+    }
+    accepted()
 }
 
 /// The new device asks how it went (waits up to `?wait=` seconds for an answer); the token is given once.
@@ -217,7 +432,7 @@ async fn join_status(State(hub): State<AppState>, Path(join_id): Path<String>, u
         "status": "approved",
         "token": pending.token,
         "device": device.public(false),
-        "server": {"name": hub.config.name, "fingerprint": hub.config.fingerprint, "port": hub.config.tls_port},
+        "server": {"name": hub.name(&st), "fingerprint": hub.config.fingerprint, "port": hub.config.tls_port},
     })))
 }
 

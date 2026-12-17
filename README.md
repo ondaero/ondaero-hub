@@ -8,15 +8,23 @@ one static program with nothing to install beside it.
 
 ## Install with Docker
 
+One command starts it:
+
 ```sh
-git clone https://github.com/ondaero/ondaero-hub && cd ondaero-hub
-docker compose up -d
-docker compose logs hub
+git clone https://github.com/ondaero/ondaero-hub && cd ondaero-hub && docker compose up -d
 ```
 
-The log shows a code like `ABCD-EFGH-JKLM`. On your first computer, open Ondaero and choose **Connect**. Ondaero
-finds the hub on your network. Pick it and enter the code. Every next device is added from a device you already
-have: it shows a QR code, and you confirm the new device there.
+Then open Ondaero on your computer → **Set up a new hub** → enter the setup code from `docker compose logs hub`:
+
+```
+Setup code for Ondaero: ABCD-EFGH-JKLM (valid 24 h). In the Ondaero app choose Set up a new hub.
+```
+
+Ondaero finds the hub on your network, or you enter its address. Give your name, an e-mail if you like, and a name for
+the hub. The code works once, for 24 hours; if it runs out before you use it, the hub makes a new one and logs it
+again (it is also in `./data/first-code.txt`). Every next device signs in with a code from a device you already
+have (you confirm it there), with a code by e-mail if the hub has mail set up, or with an invitation for a new
+person.
 
 The data (devices, tasks, the hub's certificate) is kept in `./data`. Back that folder up.
 
@@ -28,14 +36,17 @@ Build the program (below) or take it from a release, then on Debian, Ubuntu or R
 sudo install -m 755 ondaero-hub /usr/local/bin/
 sudo cp ondaero-hub.service /etc/systemd/system/
 sudo systemctl enable --now ondaero-hub
-journalctl -u ondaero-hub   # the code of your first device
+journalctl -u ondaero-hub   # the setup code
 ```
+
+Then open Ondaero on your computer → **Set up a new hub** → enter the setup code from the log, as with Docker.
 
 On the hub's computer, the program also manages what is in it:
 
 ```sh
 ondaero-hub devices                     # the devices, as JSON
 ondaero-hub users                       # the people; ondaero-hub user add NAME adds one
+ondaero-hub user rename ID NAME         # a person's name; user email ID EMAIL sets their e-mail ('' removes it)
 ondaero-hub token add --name X [--write] # a token for the tasks API and MCP (see below)
 ondaero-hub tokens                      # the tokens (never the tokens themselves); token revoke ID
 ondaero-hub signin-code [--write]       # a one-time code to connect an MCP client with OAuth
@@ -100,7 +111,7 @@ All optional, as environment variables:
 | `ONDAERO_HUB_API_BIND` | `127.0.0.1` | its address: keep it local and put an HTTPS proxy in front for anything else |
 | `ONDAERO_HUB_PUBLIC_URL` | `http://127.0.0.1:47803` | the address clients reach the API at (the proxy's `https://…`) |
 | `ONDAERO_HUB_API_ORIGINS` | none | web pages allowed to call MCP from a browser |
-| `ONDAERO_HUB_SMTP_HOST` | none | turns on workspace invitations by email ([docs/workspace-email.md](docs/workspace-email.md)); needs the plain port off (`ONDAERO_HUB_PLAIN`) |
+| `ONDAERO_HUB_SMTP_HOST` | none | turns on the hub's mail: sign-in codes by e-mail, invitations of new people, workspace invitations ([docs/workspace-email.md](docs/workspace-email.md)); needs the plain port off (`ONDAERO_HUB_PLAIN`) |
 | `ONDAERO_HUB_SMTP_FROM` | — | the sender, required with `SMTP_HOST` |
 | `ONDAERO_HUB_SMTP_PORT` | 587 or 465 | |
 | `ONDAERO_HUB_SMTP_SECURITY` | `starttls` | or `implicit` |
@@ -112,8 +123,11 @@ All optional, as environment variables:
 
 ## People, spaces and tasks
 
-A **person** has devices. A device belongs to the person the owner picked when letting it in; a hub from before
-0.8 keeps all its devices under its first person, `Owner`. A person's tasks are in **lists**, and lists are in
+A **person** has a name, an optional e-mail and devices. There are no passwords. A device belongs to the person
+the owner picked when letting it in, the person whose e-mailed code it used, or the new person whose invitation it
+used; a hub from before 0.8 keeps all its devices under its first person, `Owner`. A hub owner invites a new person
+from a device (name, e-mail, a workspace if any): the hub gives a code and a link, and mails them if mail is set
+up. A person's tasks are in **lists**, and lists are in
 **spaces**: each person has a space of their own, `Personal`, and a space can be shared with others as owners,
 editors or viewers. A device sees only its person's spaces.
 
@@ -133,7 +147,12 @@ cloud, and what has been checked.
 - Each device has its own token; the hub keeps only its hash. Removing a device ends its access at once.
 - Devices pin the hub's own certificate. Joining proves both sides saw the same certificate, so a hub in the
   middle cannot join or listen in.
-- A new device joins only with a one-time code and the yes of a device you already have.
+- A new device joins only with a one-time code and the yes of a device you already have, or with a one-time code
+  that names its person: the setup code of a hub with no devices (24 hours), a code e-mailed to that person (15
+  minutes), or an invitation of a new person (7 days). Codes are never sent: the device proves it holds one.
+- Asking for an e-mailed code always answers the same, so nobody learns which addresses are on the hub; it is
+  limited per address and per network address. Codes and tokens are never logged (the setup code is shown in the
+  log on purpose, while the hub has no devices).
 - API tokens read only unless made to write; every request is checked against the spaces of the token's
   person. The API listens on 127.0.0.1 unless told otherwise, and logs neither tokens nor what tasks say.
 - Traffic between devices goes through the hub over TLS. It is **not** end-to-end encrypted: whoever runs the hub

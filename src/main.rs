@@ -13,6 +13,8 @@ Usage: ondaero-hub                      run the hub (settings: ONDAERO_HUB_* in 
        ondaero-hub devices              list the devices in the hub's database, as JSON
        ondaero-hub users                list the people
        ondaero-hub user add NAME        a new person, with a space and a list of their own
+       ondaero-hub user rename ID NAME  a person's name (1 to 40 characters)
+       ondaero-hub user email ID EMAIL  a person's e-mail ('' removes it)
        ondaero-hub device person DEVICE PERSON
                                         the device is that person's from now on (restart the hub after it)
        ondaero-hub token add [--user ID] [--name NAME] [--write] [--days N]
@@ -59,6 +61,12 @@ fn main() -> ExitCode {
         ["user", "add", name] => with_store(&config, |store| {
             let (user, space, list) = tasks::add_user(store.connection(), name)?;
             Ok(json!({"user_id": user, "space_id": space, "list_id": list}))
+        }),
+        ["user", "rename", id, name] => with_store(&config, |store| {
+            tasks::set_profile(store.connection(), id, Some(name), None)
+        }),
+        ["user", "email", id, email] => with_store(&config, |store| {
+            tasks::set_profile(store.connection(), id, None, Some(email))
         }),
         ["device", "person", device, person] => with_store(&config, |store| {
             if tasks::user_name(store.connection(), person)?.is_none() {
@@ -172,6 +180,7 @@ fn with_store(
         tasks::Error::NotFound(what) => format!("no such {what}"),
         tasks::Error::Invalid { field, message } => format!("{field}: {message}"),
         tasks::Error::Db(error) => format!("the database: {error}"),
+        tasks::Error::EmailTaken => "email: another person on this hub has it".to_string(),
         other => format!("{other:?}"),
     })?;
     println!("{}", py::dumps(&value, false));

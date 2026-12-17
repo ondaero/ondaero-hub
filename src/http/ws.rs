@@ -42,21 +42,25 @@ async fn socket(
     let Some(device) = device else {
         return Failure::new(StatusCode::UNAUTHORIZED, "device token expected").into_response();
     };
+    let host = host_of(&headers);
     match upgrade {
         Ok(upgrade) => upgrade
             .max_message_size(MESSAGE_MAX)
-            .on_upgrade(move |socket| connected(hub, device.id, socket))
+            .on_upgrade(move |socket| connected(hub, device.id, host, socket))
             .into_response(),
         Err(rejection) => rejection.into_response(),
     }
 }
 
-async fn connected(hub: Arc<Hub>, device_id: String, socket: WebSocket) {
+async fn connected(hub: Arc<Hub>, device_id: String, host: Option<String>, socket: WebSocket) {
     let (peer, mut outgoing) = mpsc::unbounded_channel();
     let connection = hub.next_id();
     let kind = {
         let mut st = hub.lock();
         let first = !st.sockets.contains_key(&device_id);
+        if let Some(host) = host {
+            st.hosts.insert(device_id.clone(), host);
+        }
         let crate::hub::State { store, devices, .. } = &mut *st;
         let Some(device) = devices.get_mut(&device_id) else {
             return;
@@ -78,11 +82,13 @@ async fn connected(hub: Arc<Hub>, device_id: String, socket: WebSocket) {
                 "personal_plan": true,
                 "list_delete": true,
                 "board_columns": true,
+                "profile": true,
+                "person_invites": true,
                 "invite_email": hub.invite_email_available(),
                 "assistant_chat": hub.hosted_assistant_for(&user),
             },
             "protocol": PROTOCOL,
-            "server": {"name": hub.config.name, "version": VERSION},
+            "server": {"name": hub.name(&st), "version": VERSION},
             // A device that came over the plain line moves to TLS, pinning this (it is already trusted here).
             "tls": if hub.config.fingerprint.is_empty() { Value::Null }
                    else { json!({"port": hub.config.tls_port, "fingerprint": hub.config.fingerprint}) },
@@ -214,4 +220,22 @@ async fn connected(hub: Arc<Hub>, device_id: String, socket: WebSocket) {
         hub.device_changed(&st, &device_id);
     }
     tracing::info!("a device left ({kind})");
+}
+
+/// The host in the request's `Host` (without its port): where this device reaches the hub. Only letters, digits,
+/// `.`, `-`, `:` and the brackets of an IPv6 address.
+fn host_of(headers: &HeaderMap) -> Option<String> {
+    let host = headers.get(axum::http::header::HOST)?.to_str().ok()?.trim();
+    let host = if host.starts_with('[') {
+        &host[..=host.find(']')?]
+    } else {
+        match host.rsplit_once(':') {
+            Some((name, port)) if !name.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) => name,
+            _ => host,
+        }
+    };
+    let fine = !host.is_empty()
+        && host.len() <= 253
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b));
+    fine.then(|| host.to_string())
 }

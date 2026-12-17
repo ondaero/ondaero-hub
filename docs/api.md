@@ -30,8 +30,9 @@ front (Caddy, nginx, a Cloudflare Tunnel), keep `API_BIND=127.0.0.1`, and set `P
 
 ## The model
 
-- A **person** (user) has devices and tokens. A hub that existed before this API keeps all its devices and
-  tasks under its first person, `Owner`.
+- A **person** (user) has a name, an optional e-mail (unique on the hub), devices and tokens. A hub that existed
+  before this API keeps all its devices and tasks under its first person, `Owner` (renamed by whoever sets a new
+  hub up from an app).
 - A **space** holds lists. Its members are owners, editors or viewers. Owners and editors change what is in the
   space; viewers only read. Each person gets a space of their own, `Personal`, with a list in it, `Tasks`.
 - Deleting a list (`DELETE /lists/{id}`, MCP `delete_list(list_id)`) deletes every task in it, with their
@@ -83,6 +84,11 @@ front (Caddy, nginx, a Cloudflare Tunnel), keep `API_BIND=127.0.0.1`, and set `P
 - `DELETE` on the same path takes a person out: an owner does it, or the person leaves. A space always keeps an
   owner, and a person keeps their own space.
 - `GET /spaces` lists the caller, their spaces and the people in them. `GET /people` lists everyone on the hub.
+- `GET /me` tells who the caller is (`user: {id, name, email}`), the token's scopes and spaces. `PATCH /me` with
+  `{"name"?, "email"?}` changes the caller's own name (trimmed, 1 to 40 characters) or e-mail (lower-cased; `""`
+  removes it); it needs write. A name or address that does not pass is `422 invalid`, an e-mail of someone else's
+  `409 email_taken`. Their devices get `me`, and the spaces they are in a `member` put. An e-mail is shown only to
+  its person (`/me`, `/spaces`' `me`, MCP `list_people`'s `me`), never in the people of a space or `/people`.
 - A task can be assigned only to people who may change tasks in its space. Those newly assigned get a note on their
   devices (`code: "assigned"`), from whoever assigned them.
 - A reminder rings for the task's assignees. With none, it rings for whoever set it; for a reminder at the due
@@ -115,6 +121,7 @@ ondaero-hub token add --user <id> --days 30           # another person's, expiri
 ondaero-hub tokens                                    # list (never the tokens themselves)
 ondaero-hub token revoke <id>
 ondaero-hub users                                     # people; ondaero-hub user add NAME
+ondaero-hub user rename <id> NAME                     # a person's name; user email <id> EMAIL ('' removes it)
 ```
 
 A device can also make a token for its own person with `POST /api/v1/tokens`.
