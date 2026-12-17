@@ -127,6 +127,25 @@ pub fn remove_member(api: &Api, actor: &Actor, space: &str, person: &str) -> Res
     Ok(())
 }
 
+pub fn list_personal_plan(api: &Api, actor: &Actor) -> Result<Value> {
+    reading(api, |db, clock| {
+        let tasks: Vec<Value> = tasks::personal_plan(db, actor)?.into_iter()
+            .map(|(task_id, day)| json!({"task_id":task_id,"day":day})).collect();
+        Ok(json!({"tasks":tasks,"today":today(clock)}))
+    })
+}
+
+pub fn set_personal_plan(api: &Api, actor: &Actor, id: &str, args: &Object) -> Result<Value> {
+    only(args, &["day"])?;
+    if !args.contains_key("day") {
+        return Err(invalid("day", "is required (null removes the personal selection)"));
+    }
+    let day = text(args, "day")?;
+    let st = api.hub.lock();
+    tasks::set_personal_plan(st.store.connection(), actor, id, day.as_deref())?;
+    api.hub.send_users(&st, std::slice::from_ref(&actor.user_id), &json!({"t":"team_plan_changed","task_id":id,"day":day}));
+    Ok(json!({"task_id":id,"day":day}))
+}
 pub fn invite_list(api: &Api, actor: &Actor) -> Result<Value> {
     reading(api, |db, _| Ok(json!({"invites": tasks::space_invites(db, actor)?})))
 }

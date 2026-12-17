@@ -30,6 +30,8 @@ pub fn routes() -> Router<Arc<Api>> {
             "/api/v1/spaces/{space}/members/{person}",
             put(set_member).delete(remove_member),
         )
+        .route("/api/v1/personal-plan", get(list_personal_plan))
+        .route("/api/v1/personal-plan/{id}", put(set_personal_plan))
         .route("/api/v1/invites", get(invite_list).post(invite_create))
         .route("/api/v1/invites/{id}/accept", post(invite_accept))
         .route("/api/v1/invites/{id}", axum::routing::delete(invite_revoke))
@@ -194,6 +196,15 @@ async fn create_task(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> An
     Ok(with_etag(response, &value))
 }
 
+async fn list_personal_plan(State(api): Shared, headers: HeaderMap) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest)?;
+    Ok(reply(StatusCode::OK, &ops::list_personal_plan(&api, &actor).map_err(fail(&api))?))
+}
+
+async fn set_personal_plan(State(api): Shared, headers: HeaderMap, Path(id): Path<String>, bytes: Bytes) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest)?;
+    Ok(reply(StatusCode::OK, &ops::set_personal_plan(&api, &actor, &id, &body(&bytes)?).map_err(fail(&api))?))
+}
 async fn invite_list(State(api): Shared, headers: HeaderMap) -> Answer {
     let actor = actor(&api, &headers, Door::Rest)?;
     Ok(reply(StatusCode::OK, &ops::invite_list(&api, &actor).map_err(fail(&api))?))

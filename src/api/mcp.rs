@@ -330,6 +330,18 @@ fn tools() -> Vec<Value> {
             "annotations": read,
         }),
         json!({
+            "name": "list_personal_plan",
+            "description": "Read the signed-in person's own My Day task selections, including shared tasks they chose.",
+            "inputSchema": {"type":"object","properties":{},"additionalProperties":false},
+            "annotations": read,
+        }),
+        json!({
+            "name": "set_personal_plan",
+            "description": "Choose a date for a task in your own My Day only. Null removes it; the task and teammates' plans are not edited.",
+            "inputSchema": {"type":"object","properties":{"task_id":task_id,"day":nullable(DATE)},"required":["task_id","day"],"additionalProperties":false},
+            "annotations": write(true),
+        }),
+        json!({
             "name": "list_invites",
             "description": "List pending invites addressed to the signed-in person.",
             "inputSchema": {"type":"object","properties":{},"additionalProperties":false},
@@ -490,6 +502,12 @@ fn call(api: &Api, actor: &Actor, params: &Object) -> Result<Value, Failure> {
         "list_lists" => ops::only(&args, &[]).and_then(|()| ops::lists(api, actor)),
         "list_people" => ops::only(&args, &[]).and_then(|()| ops::spaces(api, actor)),
         "list_tasks" => ops::query_of(&args).and_then(|query| ops::list_tasks(api, actor, &query)),
+        "list_personal_plan" => ops::only(&args, &[]).and_then(|()| ops::list_personal_plan(api, actor)),
+        "set_personal_plan" => task_id(&args, &["day"]).and_then(|id| {
+            let mut fields = args.clone();
+            fields.remove("task_id");
+            ops::set_personal_plan(api, actor, &id, &fields)
+        }),
         "list_invites" => ops::only(&args, &[]).and_then(|()| ops::invite_list(api, actor)),
         "create_invite" => ops::invite_create(api, actor, &args),
         "accept_invite" | "revoke_invite" => (|| {

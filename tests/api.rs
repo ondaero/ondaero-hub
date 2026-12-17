@@ -761,6 +761,8 @@ async fn mcp_follows_the_transport_rules() {
             "list_lists",
             "list_tasks",
             "list_people",
+            "list_personal_plan",
+            "set_personal_plan",
             "list_invites",
             "create_invite",
             "accept_invite",
@@ -1091,6 +1093,22 @@ async fn team_space_and_list_from_mcp_are_visible_to_rest_members_only() {
     let visible = call(&api, "GET", &path, &owner, None, &[]).await;
     assert_eq!(visible.status, 200, "{}", visible.text());
     let id = made["task_id"].as_str().unwrap();
+    let (plan, error) = tool(&api, &member, "set_personal_plan", json!({"task_id":id,"day":"2026-12-25"})).await;
+    assert!(!error, "{plan}");
+    let own_plan = call(&api, "GET", "/api/v1/personal-plan", &member, None, &[]).await;
+    assert_eq!(own_plan.status, 200, "{}", own_plan.text());
+    assert_eq!(own_plan.json()["tasks"], json!([{"task_id":id,"day":"2026-12-25"}]));
+    let owner_plan = call(&api, "GET", "/api/v1/personal-plan", &owner, None, &[]).await;
+    assert_eq!(owner_plan.json()["tasks"], json!([]));
+    let (_, denied) = tool(&api, &outsider, "set_personal_plan", json!({"task_id":id,"day":"2026-12-25"})).await;
+    assert!(denied);
+    let (_, denied_read) = tool(&api, &read, "set_personal_plan", json!({"task_id":id,"day":"2026-12-25"})).await;
+    assert!(denied_read);
+    let cleared = call(&api,"PUT",&format!("/api/v1/personal-plan/{id}"),&member,Some(json!({"day":null})),&[]).await;
+    assert_eq!(cleared.status,200,"{}",cleared.text());
+    let (empty_plan,error) = tool(&api,&member,"list_personal_plan",json!({})).await;
+    assert!(!error);
+    assert_eq!(empty_plan["tasks"],json!([]));
     let (comment, error) = tool(&api, &member, "add_comment", json!({"task_id": id, "text": "Shared progress"})).await;
     assert!(!error, "{comment}");
     let (_, denied) = tool(&api, &read, "add_comment", json!({"task_id": id, "text": "Denied"})).await;

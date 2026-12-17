@@ -212,6 +212,8 @@
         }
       }
     },
+    "/personal-plan": {"get":{"operationId":"listPersonalPlan","summary":"List only the caller's visible personal My Day selections","responses":{"200":{"description":"Selections and hub date"}}}},
+    "/personal-plan/{id}": {"parameters":[{"$ref":"#/components/parameters/id"}],"put":{"operationId":"setPersonalPlan","summary":"Set or clear a selection in the caller's My Day","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"required":["day"],"properties":{"day":{"type":["string","null"],"format":"date"}}}}}},"responses":{"200":{"description":"Selection applied"},"403":{"description":"Write scope required"},"404":{"description":"Task not visible"}}}},
     "/invites": {
       "get": {"operationId":"listInvites","summary":"List current pending invitations addressed to the caller","responses":{"200":{"description":"Pending invitations"}}},
       "post": {"operationId":"createInvite","summary":"Invite a registered person as editor or viewer","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"required":["space_id","person_id","role"],"properties":{"space_id":{"type":"string"},"person_id":{"type":"string"},"role":{"enum":["viewer","editor"]}}}}}},"responses":{"201":{"description":"Invitation created, no membership yet"},"403":{"description":"Caller lacks write scope or owner permission"}}}
