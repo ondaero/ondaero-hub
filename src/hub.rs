@@ -393,6 +393,12 @@ impl Hub {
 
     // Who
 
+    /// Whether the device's person may act for the whole hub (see every person invite, invite without a space):
+    /// an owner device of a self-hosted hub. Nobody on a cloud hub.
+    pub fn hub_owner(&self, device: &Device) -> bool {
+        !self.is_cloud() && device.is_owner()
+    }
+
     /// The mesh a device is in: the hub's, or on a cloud hub its person's.
     pub fn mesh_of(&self, device: &Device) -> Mesh {
         if self.is_cloud() {
@@ -1172,10 +1178,14 @@ impl Hub {
                 tasks::revoke_space_invite(db, &actor, field("invite_id")?)?;
                 Ok(json!({}))
             }
+            "person_invite_create" if self.is_cloud() => {
+                // People join a cloud hub by signing up; they share through workspace invitations.
+                Err(tasks::Error::Forbidden("people sign up themselves".into()))
+            }
             "person_invite_create" => self.person_invite(st, device, &actor, message),
-            "person_invites_list" => Ok(json!(tasks::person_invites(db, &actor, device.is_owner())?)),
+            "person_invites_list" => Ok(json!(tasks::person_invites(db, &actor, self.hub_owner(device))?)),
             "person_invite_revoke" => {
-                tasks::revoke_person_invite(db, &actor, device.is_owner(), field("invite_id")?)?;
+                tasks::revoke_person_invite(db, &actor, self.hub_owner(device), field("invite_id")?)?;
                 Ok(json!({}))
             }
             _ => Err(tasks::invalid("op", "unsupported team operation")),
@@ -1212,7 +1222,7 @@ impl Hub {
         message: &Object,
     ) -> tasks::Result<Value> {
         let db = st.store.connection();
-        let new = tasks::new_person(db, actor, device.is_owner(), message)?;
+        let new = tasks::new_person(db, actor, self.hub_owner(device), message)?;
         let code = joining::new_code();
         let proof = joining::proof(&code, &self.config.fingerprint);
         let mut made = tasks::add_person_invite(db, actor, &new, &crate::store::digest(&proof))?;

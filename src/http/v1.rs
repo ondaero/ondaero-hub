@@ -172,7 +172,8 @@ async fn join(State(hub): State<AppState>, Address(address): Address, bytes: Byt
             grant: Grant::Person(person),
             ..
         }) => {
-            let owner = tasks::owns_hub(st.store.connection(), person).map_err(crate::hub::db_error)?;
+            let owner =
+                !hub.is_cloud() && tasks::owns_hub(st.store.connection(), person).map_err(crate::hub::db_error)?;
             if owner { "owner" } else { "member" }.to_string()
         }
         Way::Code(invite) => invite.role.clone(),
@@ -487,6 +488,13 @@ async fn join_answer(
     }
     let answer = body(&bytes)?;
     let allow = py::truthy_of(&answer, "allow");
+    if hub.is_cloud() && (answer.contains_key("new_person") || answer.contains_key("person_id")) {
+        // On a cloud hub a device is always its account's: nobody chooses another person, or makes one.
+        return Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            "a device comes in as its account's",
+        ));
+    }
     let mut st = hub.lock();
     // Whose device it will be: a person on the hub, a new one, or (by default) the approving owner's.
     let person = if !allow {

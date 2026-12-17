@@ -25,7 +25,7 @@ Usage: ondaero-hub                      run the hub (settings: ONDAERO_HUB_* in 
        ondaero-hub signin-code [--user ID] [--write]
                                         a one-time code (ten minutes) to connect an MCP client with OAuth
        ondaero-hub --version
-A person is the hub's first one unless --user names another (ondaero-hub users).";
+A person is the hub's first one unless --user names another (ondaero-hub users); a cloud hub needs --user.";
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -102,7 +102,7 @@ fn main() -> ExitCode {
         ["token", "add", rest @ ..] => {
             options(rest, &["--user", "--name", "--days"], &["--write"]).and_then(|options| {
                 with_store(&config, |store| {
-                    let user = user_of(store, &options)?;
+                    let user = user_of(store, &options, config.cloud.is_some())?;
                     let days = match options.get("--days") {
                         Some(days) => Some(
                             days.parse::<i64>()
@@ -128,7 +128,7 @@ fn main() -> ExitCode {
         }
         ["signin-code", rest @ ..] => options(rest, &["--user"], &["--write"]).and_then(|options| {
             with_store(&config, |store| {
-                let user = user_of(store, &options)?;
+                let user = user_of(store, &options, config.cloud.is_some())?;
                 let code =
                     ondaero_hub::api::oauth::signin_code(store.connection(), &user, options.contains_key("--write"))?;
                 Ok(json!({"code": code, "user_id": user, "expires_in": 600, "write": options.contains_key("--write")}))
@@ -167,12 +167,14 @@ fn options(words: &[&str], valued: &[&str], flags: &[&str]) -> Result<Options, S
     Ok(found)
 }
 
-fn user_of(store: &Store, options: &Options) -> Result<String, tasks::Error> {
+fn user_of(store: &Store, options: &Options, cloud: bool) -> Result<String, tasks::Error> {
     match options.get("--user") {
         Some(user) => {
             tasks::user_name(store.connection(), user)?.ok_or(tasks::Error::NotFound("user"))?;
             Ok(user.clone())
         }
+        // A cloud hub's first person is nobody's: the operator names the account.
+        None if cloud => Err(tasks::invalid("--user", "a cloud hub needs --user ID")),
         None => Ok(store.first_user()?),
     }
 }
@@ -182,7 +184,7 @@ fn with_store(
     config: &Config,
     work: impl FnOnce(&Store) -> Result<serde_json::Value, tasks::Error>,
 ) -> Result<(), String> {
-    let store = Store::open(&config.db).map_err(|error| format!("the database: {error}"))?;
+    let store = Store::open_in(&config.db, config.mode).map_err(|error| format!("the database: {error}"))?;
     let value = work(&store).map_err(|error| match error {
         tasks::Error::NotFound(what) => format!("no such {what}"),
         tasks::Error::Invalid { field, message } => format!("{field}: {message}"),

@@ -885,3 +885,78 @@ async fn with_no_device_to_say_yes_a_second_code_a_day_later_lets_it_in() {
         None
     );
 }
+
+// 7: no hub owner on a cloud hub
+
+#[tokio::test]
+async fn nobody_owns_a_cloud_hub() {
+    let hub = TestHub::start_cloud().await;
+    let inbox = mail_on(&hub);
+    let a = email_signin(&hub, &inbox, "a@example.test", json!({})).await.json();
+    let client = hub.client();
+    let token = a["token"].as_str().unwrap();
+    let (mut ws, welcome) = client.connect_ws(token).await;
+    assert_eq!(
+        welcome["you"]["role"], "owner",
+        "every device may manage its own account's devices"
+    );
+    assert_eq!(welcome["team_capabilities"]["person_invites"], false);
+    ws.send(json!({"t": "team", "op": "person_invite_create", "request_id": "1", "name": "Someone", "email": "x@example.test"}))
+        .await;
+    let refused = ws.next_of("team_result").await;
+    assert_eq!(
+        (refused["ok"].clone(), refused["error"].clone()),
+        (json!(false), json!("forbidden"))
+    );
+    // Another person's invite (made straight in the database) is neither listed nor revoked.
+    {
+        let st = hub.hub.lock();
+        let db = st.store.connection();
+        let other = ondaero_hub::tasks::add_user(db, "Other").unwrap().0;
+        db.execute(
+            "INSERT INTO person_invites (id, proof_hash, name, role, invited_by, created_ms, expires_ms) \
+             VALUES ('pi', 'h', 'X', 'editor', ?, 0, ?)",
+            rusqlite::params![other, ondaero_hub::store::now_ms() + 100_000],
+        )
+        .unwrap();
+    }
+    ws.send(json!({"t": "team", "op": "person_invites_list", "request_id": "2"}))
+        .await;
+    assert_eq!(ws.next_of("team_result").await["result"], json!([]));
+    ws.send(json!({"t": "team", "op": "person_invite_revoke", "request_id": "3", "invite_id": "pi"}))
+        .await;
+    assert_eq!(ws.next_of("team_result").await["error"], "not_found");
+    assert!(inbox.lock().unwrap().iter().all(|(to, _, _)| to != "x@example.test"));
+
+    // Letting a device in: always as the account's, never another person or a new one.
+    let other = common::account(&hub, "other@example.test");
+    for answer in [
+        json!({"allow": true, "person_id": other}),
+        json!({"allow": true, "new_person": "Mallory"}),
+    ] {
+        let waiting = email_signin(&hub, &inbox, "a@example.test", json!({})).await.json();
+        let join = waiting["join"].as_str().unwrap();
+        let refused = client.post(&format!("/v1/joins/{join}"), Some(token), answer).await;
+        assert_eq!(refused.status, 403);
+        let allowed = client
+            .post(&format!("/v1/joins/{join}"), Some(token), json!({"allow": true}))
+            .await;
+        assert_eq!(allowed.status, 200);
+        let status = client.get(&format!("/v1/joins/{join}"), None).await.json();
+        assert_eq!(status["person_id"], a["person_id"]);
+    }
+    let people: i64 = hub
+        .hub
+        .lock()
+        .store
+        .connection()
+        .query_row("SELECT COUNT(*) FROM users WHERE name = 'Mallory'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(people, 0);
+    // No setup and no setup code.
+    assert_eq!(client.post("/v1/setup", None, json!({})).await.status, 404);
+    assert!(hub.hub.first_invite(&mut hub.hub.lock()).is_none());
+    assert!(hub.dir.path().join("first-code.txt").metadata().is_err());
+}

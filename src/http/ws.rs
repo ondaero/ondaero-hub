@@ -84,7 +84,7 @@ async fn connected(hub: Arc<Hub>, device_id: String, host: Option<String>, socke
                 "list_delete": true,
                 "board_columns": true,
                 "profile": true,
-                "person_invites": true,
+                "person_invites": !hub.is_cloud(),
                 "invite_email": hub.invite_email_available(),
                 "assistant_chat": hub.hosted_assistant_for(&user),
             },
