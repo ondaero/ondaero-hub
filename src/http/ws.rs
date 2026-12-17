@@ -35,21 +35,54 @@ async fn socket(
     headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
+    let mut token = bearer(&headers);
+    // A browser cannot set `Authorization` on a WebSocket: on a cloud hub it may give its token as a subprotocol.
+    let offered = hub.is_cloud() && token.is_empty();
+    if offered {
+        token = protocol_token(&headers).unwrap_or_default();
+    }
     let device = {
         let st = hub.lock();
-        hub.device_of(&st, &bearer(&headers))
+        hub.device_of(&st, &token)
     };
     let Some(device) = device else {
         return Failure::new(StatusCode::UNAUTHORIZED, "device token expected").into_response();
     };
     let host = host_of(&headers);
     match upgrade {
-        Ok(upgrade) => upgrade
-            .max_message_size(MESSAGE_MAX)
-            .on_upgrade(move |socket| connected(hub, device.id, host, socket))
-            .into_response(),
+        Ok(upgrade) => if offered {
+            upgrade.protocols([SUBPROTOCOL])
+        } else {
+            upgrade
+        }
+        .max_message_size(MESSAGE_MAX)
+        .on_upgrade(move |socket| connected(hub, device.id, host, socket))
+        .into_response(),
         Err(rejection) => rejection.into_response(),
     }
+}
+
+/// The subprotocol a browser names its socket with (`Sec-WebSocket-Protocol: ondaero.v1, bearer.<token>`); the hub
+/// answers with it alone, never with the token.
+const SUBPROTOCOL: &str = "ondaero.v1";
+
+/// The token of `bearer.<token>` among the offered subprotocols, if `ondaero.v1` is one of them too.
+fn protocol_token(headers: &HeaderMap) -> Option<String> {
+    let offered: Vec<&str> = headers
+        .get_all("sec-websocket-protocol")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .collect();
+    if !offered.contains(&SUBPROTOCOL) {
+        return None;
+    }
+    offered
+        .iter()
+        .find_map(|protocol| protocol.strip_prefix("bearer."))
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
 }
 
 async fn connected(hub: Arc<Hub>, device_id: String, host: Option<String>, socket: WebSocket) {

@@ -362,6 +362,27 @@ impl Client {
         }
     }
 
+    /// A socket as a browser opens it: no `Authorization`, the token among `Sec-WebSocket-Protocol`. The socket
+    /// and the subprotocol the hub chose, or the refusal's status.
+    pub async fn ws_offering(&self, protocols: &str) -> Result<(Ws, Option<String>), u16> {
+        let stream = self.connect().await.expect("connected");
+        let mut request = "ws://hub/v1/ws".into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("Sec-WebSocket-Protocol", protocols.parse().unwrap());
+        match tokio_tungstenite::client_async(request, stream).await {
+            Ok((socket, response)) => {
+                let chosen = response
+                    .headers()
+                    .get("Sec-WebSocket-Protocol")
+                    .map(|value| value.to_str().unwrap().to_string());
+                Ok((Ws { socket }, chosen))
+            }
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => Err(response.status().as_u16()),
+            Err(error) => panic!("websocket: {error}"),
+        }
+    }
+
     /// Connected, with its welcome.
     pub async fn connect_ws(&self, token: &str) -> (Ws, Value) {
         let mut ws = self.ws(Some(token)).await.expect("a socket");

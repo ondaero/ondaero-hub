@@ -241,6 +241,13 @@ After each, the task's devices get it again with its `attachments`.
 `GET /v1/ws` — WebSocket with the token in the header. The hub pings every 25 s. Messages are JSON objects with
 `t`.
 
+A browser cannot set that header on a WebSocket. On a cloud hub it may give the token as a subprotocol instead:
+`new WebSocket(url, ["ondaero.v1", "bearer." + token])`, that is `Sec-WebSocket-Protocol: ondaero.v1,
+bearer.<token>` (in any order). The hub answers `Sec-WebSocket-Protocol: ondaero.v1`, never the token. Without
+`ondaero.v1`, or with a token it does not know, the upgrade is refused with 401 (`unauthorized`). A header
+`Authorization: Bearer <token>`, when given, is used instead. The hub logs neither. A self-hosted hub takes the
+token from the header only.
+
 ### From the hub
 
 | `t` | Fields | When |

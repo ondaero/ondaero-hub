@@ -2000,3 +2000,38 @@ fn a_self_hosted_hub_keeps_a_web_device_as_other() {
         .unwrap();
     assert_eq!(device.kind, "web");
 }
+
+#[tokio::test]
+async fn a_browser_gives_its_token_as_a_websocket_subprotocol() {
+    let hub = TestHub::start_cloud().await;
+    let world = world(&hub).await;
+    let client = hub.client();
+    let token = &world.a.tokens[0];
+    let (mut ws, chosen) = client
+        .ws_offering(&format!("ondaero.v1, bearer.{token}"))
+        .await
+        .expect("a socket");
+    assert_eq!(chosen.as_deref(), Some("ondaero.v1"), "never the token back");
+    let welcome = ws.next_of("welcome").await;
+    assert_eq!(welcome["you"]["id"], world.a.devices[0].as_str());
+    // Order does not matter; a wrong token, a missing `ondaero.v1` or no token is refused.
+    assert!(client.ws_offering(&format!("bearer.{token}, ondaero.v1")).await.is_ok());
+    for offered in [
+        "ondaero.v1, bearer.wrong".to_string(),
+        format!("bearer.{token}"),
+        "ondaero.v1".into(),
+        "ondaero.v1, bearer.".into(),
+    ] {
+        assert_eq!(client.ws_offering(&offered).await.err(), Some(401), "{offered}");
+    }
+    // The header still works.
+    client.connect_ws(&world.a.tokens[1]).await;
+}
+
+#[tokio::test]
+async fn a_self_hosted_hub_takes_no_token_from_a_subprotocol() {
+    let hub = TestHub::start(None).await;
+    let world = world(&hub).await;
+    let offered = format!("ondaero.v1, bearer.{}", world.a.tokens[0]);
+    assert_eq!(hub.client().ws_offering(&offered).await.err(), Some(401));
+}
