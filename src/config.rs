@@ -62,7 +62,7 @@ impl Cloud {
     /// A cloud hub at `public_url` with the default limits, sign-up open: for tests.
     pub fn new(public_url: &str) -> Cloud {
         Cloud {
-            public_url: public_url.trim_end_matches('/').to_string(),
+            public_url: normal_url(public_url).unwrap_or_else(|_| public_url.trim_end_matches('/').to_string()),
             signup_open: true,
             limits: Limits::default(),
             trusted_proxies: Vec::new(),
@@ -187,10 +187,16 @@ impl Config {
         } else {
             shown_host
         };
-        let public_url = setting("PUBLIC_URL", &format!("http://{shown_host}:{api_port}"))
+        let mut public_url = setting("PUBLIC_URL", &format!("http://{shown_host}:{api_port}"))
             .trim_end_matches('/')
             .to_string();
-        if !(public_url.starts_with("https://") || public_url.starts_with("http://")) {
+        // A cloud hub takes the scheme in any case (it is made lower case below).
+        let scheme = if mode == Mode::Cloud {
+            public_url.trim().to_ascii_lowercase()
+        } else {
+            public_url.clone()
+        };
+        if !(scheme.starts_with("https://") || scheme.starts_with("http://")) {
             return Err(format!(
                 "ONDAERO_HUB_PUBLIC_URL is not an http(s) address: {public_url}"
             ));
@@ -200,9 +206,8 @@ impl Config {
             Mode::Cloud => {
                 // What a cloud hub must have, and what it must not: the old shared token and its plain port would
                 // let anyone in as the first person.
-                if !public_url.starts_with("https://") || url::Url::parse(&public_url).is_err() {
-                    return Err("cloud mode needs ONDAERO_HUB_PUBLIC_URL, an https:// address".into());
-                }
+                // One spelling of the address, for `/v1/info` and for the codes' proofs alike.
+                public_url = normal_url(&public_url)?;
                 if setup_token.is_some() {
                     return Err("cloud mode does not start with a setup token file (ONDAERO_HUB_TOKEN_FILE)".into());
                 }
@@ -284,6 +289,27 @@ impl Config {
     }
 }
 
+/// A cloud hub's public address in one spelling: `https://` and the host in lower case, its default port (443) left out,
+/// nothing after the host but an optional `/`. `https://Hub.Example.com:443/` is `https://hub.example.com`.
+pub fn normal_url(given: &str) -> Result<String, String> {
+    let wrong = || format!("cloud mode needs ONDAERO_HUB_PUBLIC_URL, an https:// address with no path: {given}");
+    let url = url::Url::parse(given.trim()).map_err(|_| wrong())?;
+    if url.scheme() != "https"
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(wrong());
+    }
+    let host = url.host_str().filter(|host| !host.is_empty()).ok_or_else(wrong)?;
+    Ok(match url.port() {
+        Some(port) => format!("https://{host}:{port}"),
+        None => format!("https://{host}"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,6 +342,42 @@ mod tests {
         assert_eq!(config.discovery_port, Some(47802));
         assert_eq!(config.time_zone, "");
         assert!(parse(&[("MODE", "public")]).is_err());
+    }
+
+    #[test]
+    fn a_cloud_address_has_one_spelling() {
+        for given in [
+            "https://hub.ondaero.com",
+            "https://Hub.Ondaero.COM:443/",
+            "HTTPS://hub.ondaero.com/",
+            " https://hub.ondaero.com:443",
+        ] {
+            let mut pairs = CLOUD.to_vec();
+            pairs[1] = ("PUBLIC_URL", given);
+            let config = parse(&pairs).unwrap_or_else(|error| panic!("{given}: {error}"));
+            assert_eq!(config.public_url, "https://hub.ondaero.com", "{given}");
+            assert_eq!(config.cloud.unwrap().public_url, "https://hub.ondaero.com", "{given}");
+        }
+        assert_eq!(
+            normal_url("https://hub.ondaero.com:8443/").unwrap(),
+            "https://hub.ondaero.com:8443"
+        );
+        assert_eq!(normal_url("https://[FD00::1]:443").unwrap(), "https://[fd00::1]");
+        for wrong in [
+            "https://hub.ondaero.com/app",
+            "https://hub.ondaero.com/?x=1",
+            "https://hub.ondaero.com/#top",
+            "https://user@hub.ondaero.com",
+            "http://hub.ondaero.com",
+            "https://",
+        ] {
+            let mut pairs = CLOUD.to_vec();
+            pairs[1] = ("PUBLIC_URL", wrong);
+            assert!(parse(&pairs).is_err(), "{wrong}");
+        }
+        // A self-hosted hub keeps its address as it was given (less a trailing slash).
+        let config = parse(&[("PUBLIC_URL", "https://Hub.Example.test:443/")]).unwrap();
+        assert_eq!(config.public_url, "https://Hub.Example.test:443");
     }
 
     #[test]

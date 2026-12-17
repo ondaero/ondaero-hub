@@ -1188,6 +1188,7 @@ async fn a_cloud_hub_serves_no_mcp_or_oauth() {
     }
     let (_ws, welcome) = client.connect_ws(token).await;
     assert_eq!(welcome["team_capabilities"]["mcp"], false);
+    assert_eq!(welcome["team_capabilities"]["account"], true);
     // REST stays, with a device's token or an API token made from a device.
     let made = client
         .post(
@@ -1207,6 +1208,7 @@ async fn a_self_hosted_welcome_says_nothing_of_mcp() {
     let world = world(&hub).await;
     let (_ws, welcome) = hub.client().connect_ws(&world.a.tokens[0]).await;
     assert!(welcome["team_capabilities"].get("mcp").is_none());
+    assert!(welcome["team_capabilities"].get("account").is_none());
     assert_eq!(welcome["team_capabilities"]["person_invites"], true);
 }
 
@@ -2136,4 +2138,16 @@ async fn the_documented_sign_in_contract_holds() {
         .post("/v1/account/delete", Some(&token), json!({"proof": "00"}))
         .await;
     assert_eq!(wrong.json()["error"]["code"], "wrong_code");
+}
+
+#[tokio::test]
+async fn the_public_address_has_one_spelling_for_info_and_proofs() {
+    let hub = TestHub::start_cloud_with(ondaero_hub::config::Cloud::new("https://Hub.Example.TEST:443/")).await;
+    let inbox = mail_on(&hub);
+    let client = hub.client();
+    assert_eq!(client.get("/v1/info", None).await.json()["url"], common::CLOUD_URL);
+    // A proof made with `/v1/info`'s url (common::CLOUD_URL) works.
+    let made = email_signin(&hub, &inbox, "n@example.test", json!({})).await;
+    assert_eq!(made.status, 200, "{}", made.text());
+    assert_eq!(made.json()["server"]["url"], common::CLOUD_URL);
 }

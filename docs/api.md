@@ -69,8 +69,9 @@ limit, answer errors as `{"error": {"code": "<code>", "message": "<text for peop
 
 **The proof.** A code never travels after it is typed: requests carry `proof = hex(HMAC-SHA256(key = code,
 message = "ondaero-join:" + url))`, where the code is as typed in upper case with everything but letters and
-digits dropped (six digits here) and `url` is `GET /v1/info`'s `url`, the hub's public address with no trailing
-slash (such as `https://hub.example.com`).
+digits dropped (six digits here) and `url` is `GET /v1/info`'s `url`: the hub's public address in its one
+spelling, scheme and host in lower case, no default port, no trailing slash (such as `https://hub.example.com`).
+Use it as given rather than the page's own origin.
 
 #### Signing in
 

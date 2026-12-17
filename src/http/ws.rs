@@ -145,6 +145,8 @@ async fn connected(hub: Arc<Hub>, device_id: String, host: Option<String>, socke
             // No MCP or OAuth for assistants on a cloud hub (a self-hosted one says nothing: its API listener may
             // or may not be on).
             welcome["team_capabilities"]["mcp"] = json!(false);
+            // An account hub (cloud): a device is its account's, signs in by e-mail, may delete the account.
+            welcome["team_capabilities"]["account"] = json!(true);
         }
         let _ = peer.send(Outgoing::Text(py::dumps(&welcome, true)));
         // Asks to join made while this owner was away.
