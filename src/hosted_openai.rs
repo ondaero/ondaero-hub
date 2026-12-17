@@ -20,6 +20,8 @@ const PATH: &str = "/v1/chat/completions";
 const MODEL: &str = "gpt-4.1-mini";
 const OUTPUT_LIMIT: usize = 32 * 1024;
 const TEXT_LIMIT: usize = 4000;
+/// The person the hosted assistant answers, by the environment variable that sets it: the first one set wins.
+const PERSON_SETTINGS: [&str; 2] = ["ONDAERO_HUB_ASSISTANT_OPENAI_PERSON", "ONDAERO_ASSISTANT_OPENAI_PERSON"];
 
 pub(crate) struct Hosted {
     person: String,
@@ -29,7 +31,8 @@ pub(crate) struct Hosted {
 
 impl Hosted {
     pub(crate) fn from_systemd(plain: bool) -> Result<Option<Self>, &'static str> {
-        let Some(person) = std::env::var_os("ONDAERO_ASSISTANT_OPENAI_PERSON") else {
+        // `ONDAERO_ASSISTANT_OPENAI_PERSON` was its first name and still works.
+        let Some(person) = PERSON_SETTINGS.iter().find_map(std::env::var_os) else {
             return Ok(None);
         };
         if plain {
