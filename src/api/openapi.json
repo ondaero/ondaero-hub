@@ -147,7 +147,7 @@
     "/spaces/{space}/members/{person}": {
       "parameters": [{"name": "space", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "person", "in": "path", "required": true, "schema": {"type": "string"}}],
       "put": {
-        "summary": "Puts a person in the space, or changes their role (owners only)",
+        "summary": "Puts a person in the space, or changes their role (owners only). Only someone who already shares a space with the caller; anyone else, like an unknown id, is 404",
         "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["role"], "properties": {"role": {"type": "string", "enum": ["owner", "editor", "viewer"]}}}}}},
         "responses": {"200": {"description": "{space_id, person_id, name, role}"}, "403": {"$ref": "#/components/responses/Problem"}, "404": {"$ref": "#/components/responses/Problem"}, "422": {"$ref": "#/components/responses/Problem"}}
       },

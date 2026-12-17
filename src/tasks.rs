@@ -451,14 +451,29 @@ fn owners(db: &Connection, space: &str) -> Result<i64> {
     )?)
 }
 
-/// Puts a person in a space with a role, or changes their role there: whether they are new to it.
+/// Whether `person` is in some space with `user`: the people `user` may put in a space or invite by id. Anyone
+/// else, and an id of no one, are refused alike (`NotFound("person")`), so ids cannot be probed.
+fn shares_a_space(db: &Connection, user: &str, person: &str) -> Result<bool> {
+    Ok(db
+        .query_row(
+            "SELECT 1 FROM space_members a JOIN space_members b ON b.space_id = a.space_id
+              WHERE a.user_id = ? AND b.user_id = ? LIMIT 1",
+            params![user, person],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// Puts a person in a space with a role, or changes their role there: whether they are new to it. Only someone
+/// who already shares a space with `actor` (a member of this one included); anyone else is not found.
 pub fn set_member(db: &Connection, actor: &Actor, space: &str, person: &str, role_name: &str) -> Result<bool> {
     owns(db, actor, space)?;
     let role = match role_name {
         "owner" | "editor" | "viewer" => role_name,
         _ => return Err(invalid("role", "owner, editor or viewer")),
     };
-    if user_name(db, person)?.is_none() {
+    if !shares_a_space(db, &actor.user_id, person)? {
         return Err(Error::NotFound("person"));
     }
     let before = self::role(db, person, space)?;
@@ -496,18 +511,8 @@ pub fn create_space_invite(
     if !matches!(role_name, "editor" | "viewer") {
         return Err(invalid("role", "editor or viewer"));
     }
-    // Only people who already share a space with the inviter: anyone else (or no one by that id) gets the same
-    // refusal, so ids cannot be probed and no one unknown to the inviter is sent invites. Others come by email.
-    let shares_a_space = db
-        .query_row(
-            "SELECT 1 FROM space_members a JOIN space_members b ON b.space_id = a.space_id
-              WHERE a.user_id = ? AND b.user_id = ? LIMIT 1",
-            params![actor.user_id, person],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    if !shares_a_space {
+    // No one unknown to the inviter is sent invites (others come by email), and ids cannot be probed.
+    if !shares_a_space(db, &actor.user_id, person)? {
         return Err(Error::NotFound("person"));
     }
     if role(db, person, space)?.is_some() {

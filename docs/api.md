@@ -67,7 +67,8 @@ front (Caddy, nginx, a Cloudflare Tunnel), keep `API_BIND=127.0.0.1`, and set `P
 
 - `POST /spaces` makes a space to share: the caller owns it, and it gets a first list.
 - `PUT /spaces/{space}/members/{person}` with `{"role"}` puts a person in, or changes their role. Only owners do
-  this.
+  this, and only for someone who already shares a space with them (a member of this one included): anyone else
+  is `404`, the same as an id of no one. Others are invited by email from a device.
 - `DELETE` on the same path takes a person out: an owner does it, or the person leaves. A space always keeps an
   owner, and a person keeps their own space.
 - `GET /spaces` lists the caller, their spaces and the people in them. `GET /people` lists everyone on the hub.

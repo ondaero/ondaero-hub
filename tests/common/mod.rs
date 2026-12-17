@@ -383,3 +383,21 @@ pub fn legacy_task(task: &Value) -> Value {
     ];
     FIELDS.iter().map(|key| (key.to_string(), task[*key].clone())).collect()
 }
+
+/// Puts `a` and `b` in a space of their own, "Household" (straight into the database, as an earlier hub would
+/// have), so either may put the other in a space or invite them by id.
+pub fn share_a_space(db: &rusqlite::Connection, a: &str, b: &str) {
+    let space = format!("household-{a}-{b}");
+    db.execute(
+        "INSERT INTO spaces (id, name, created_ms) VALUES (?, 'Household', 0)",
+        [&space],
+    )
+    .unwrap();
+    for person in [a, b] {
+        db.execute(
+            "INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, 'editor')",
+            [&space, person],
+        )
+        .unwrap();
+    }
+}

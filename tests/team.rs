@@ -33,17 +33,17 @@ fn person(hub: &TestHub, name: &str) -> String {
     tasks::add_user(st.store.connection(), name).unwrap().0
 }
 
-/// Puts `person` in a space of the hub's first person, so the first person may invite them by id.
+/// A new person who already shares a space ("Household") with the hub's first person.
+fn teammate(hub: &TestHub, name: &str) -> String {
+    let id = person(hub, name);
+    share_a_space(hub, &id);
+    id
+}
+
+/// Puts `person` in a space with the hub's first person, who may then put them in a space or invite them by id.
 fn share_a_space(hub: &TestHub, person: &str) {
     let st = hub.hub.lock();
-    let db = st.store.connection();
-    let owner = tasks::Actor {
-        user_id: st.store.first_user().unwrap(),
-        write: true,
-        principal: "test".into(),
-    };
-    let (space, _) = tasks::create_space(db, &owner, "Common").unwrap();
-    tasks::set_member(db, &owner, &space, person, "viewer").unwrap();
+    common::share_a_space(st.store.connection(), &st.store.first_user().unwrap(), person);
 }
 fn token(hub: &TestHub, person: Option<&str>) -> String {
     let st = hub.hub.lock();
@@ -142,12 +142,13 @@ async fn people_share_a_space_assign_and_leave() {
     let hub = TestHub::start(Some(SETUP)).await;
     let api = hub.api();
     let owner = token(&hub, None);
-    let bob = person(&hub, "Bob");
-    let carol = person(&hub, "Carol");
+    let bob = teammate(&hub, "Bob");
+    let carol = teammate(&hub, "Carol");
     let (mut owner_pc, _, _) = device_of(&hub, "Owner's PC", None).await;
     let (mut bob_phone, bob_welcome, _) = device_of(&hub, "Bob's phone", Some(&bob)).await;
     assert_eq!(bob_welcome["me"]["name"], "Bob");
-    assert_eq!(bob_welcome["spaces"].as_array().unwrap().len(), 1);
+    // His own space, and the one he already shares with the owner.
+    assert_eq!(bob_welcome["spaces"].as_array().unwrap().len(), 2);
 
     let made = call(
         &api,
@@ -160,6 +161,18 @@ async fn people_share_a_space_assign_and_leave() {
     assert_eq!(made.status, 201, "{}", made.text());
     let space = made.json()["id"].as_str().unwrap().to_string();
     let list = made.json()["list"]["id"].as_str().unwrap().to_string();
+    // Someone who shares no space with the owner, and an id of no one, are refused alike.
+    let stranger = person(&hub, "Stranger");
+    let mut refusals = Vec::new();
+    for who in [stranger.as_str(), "no-such-person"] {
+        let path = format!("/api/v1/spaces/{space}/members/{who}");
+        let refused = call(&api, "PUT", &path, &owner, Some(json!({"role": "editor"}))).await;
+        assert_eq!(refused.status, 404, "{}", refused.text());
+        let mut body = refused.json();
+        body.as_object_mut().unwrap().remove("request_id");
+        refusals.push(body);
+    }
+    assert_eq!(refusals[0], refusals[1]);
     // Bob comes in as an editor: his devices get the space, its people and its list.
     let path = format!("/api/v1/spaces/{space}/members/{bob}");
     let put = call(&api, "PUT", &path, &owner, Some(json!({"role": "editor"}))).await;
@@ -276,7 +289,7 @@ async fn a_reminder_rings_for_the_assignee() {
     let hub = TestHub::start(Some(SETUP)).await;
     let api = hub.api();
     let owner = token(&hub, None);
-    let bob = person(&hub, "Bob");
+    let bob = teammate(&hub, "Bob");
     let (mut owner_pc, _, _) = device_of(&hub, "Owner's PC", None).await;
     let (mut bob_phone, _, _) = device_of(&hub, "Bob's phone", Some(&bob)).await;
     let space = call(&api, "POST", "/api/v1/spaces", &owner, Some(json!({"name": "Team"})))
@@ -335,7 +348,7 @@ async fn files_go_on_a_task_for_those_who_may_change_it() {
     let hub = TestHub::start(Some(SETUP)).await;
     let api = hub.api();
     let owner = token(&hub, None);
-    let viewer = person(&hub, "Viewer");
+    let viewer = teammate(&hub, "Viewer");
     let stranger = person(&hub, "Stranger");
     let (mut pc, _, pc_token) = device_of(&hub, "PC", None).await;
     let (_, _, viewer_token) = device_of(&hub, "Viewer's phone", Some(&viewer)).await;
@@ -423,7 +436,7 @@ async fn comments_are_told_to_the_space_and_kept() {
     let hub = TestHub::start(Some(SETUP)).await;
     let api = hub.api();
     let owner = token(&hub, None);
-    let bob = person(&hub, "Bob");
+    let bob = teammate(&hub, "Bob");
     let (mut pc, _, _) = device_of(&hub, "PC", None).await;
     let (mut phone, _, _) = device_of(&hub, "Bob's phone", Some(&bob)).await;
     let space = call(&api, "POST", "/api/v1/spaces", &owner, Some(json!({"name": "Team"})))
@@ -558,7 +571,7 @@ async fn team_invites_use_the_authenticated_device_user() {
 #[tokio::test]
 async fn personal_plan_stays_private_on_shared_tasks_and_survives_reconnect() {
     let hub = TestHub::start(Some(SETUP)).await;
-    let bob = person(&hub, "Bob");
+    let bob = teammate(&hub, "Bob");
     let outsider = person(&hub, "Outsider");
     let (mut alice_device, _, alice_token) = device_of(&hub, "Alice", None).await;
     let (mut bob_device, _, _) = device_of(&hub, "Bob", Some(&bob)).await;

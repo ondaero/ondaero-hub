@@ -28,8 +28,19 @@ fn invites_are_scoped_expiring_revocable_and_single_use() {
             Err(Error::NotFound("person"))
         ));
     }
-    let (common, _) = tasks::create_space(db, &owner, "Common").unwrap();
-    tasks::set_member(db, &owner, &common, &invitee.user_id, "viewer").unwrap();
+    // A space they already share (as an earlier hub could have made).
+    db.execute(
+        "INSERT INTO spaces (id, name, created_ms) VALUES ('common', 'Common', 0)",
+        [],
+    )
+    .unwrap();
+    for person in [&owner.user_id, &invitee.user_id] {
+        db.execute(
+            "INSERT INTO space_members (space_id, user_id, role) VALUES ('common', ?, 'editor')",
+            [person],
+        )
+        .unwrap();
+    }
     assert!(tasks::create_space_invite(db, &owner, &space, &invitee.user_id, "owner").is_err());
     assert!(tasks::create_space_invite(db, &outsider, &space, &invitee.user_id, "editor").is_err());
     let invite = tasks::create_space_invite(db, &owner, &space, &invitee.user_id, "viewer").unwrap();

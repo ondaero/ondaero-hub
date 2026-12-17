@@ -10,17 +10,10 @@ use common::{Client, Reply, SETUP, TestHub};
 use ondaero_hub::tasks;
 use serde_json::{Value, json};
 
-/// Puts `person` in a space of the hub's first person, so the first person may invite them by id.
+/// Puts `person` in a space with the hub's first person, who may then put them in a space or invite them by id.
 fn share_a_space(hub: &TestHub, person: &str) {
     let st = hub.hub.lock();
-    let db = st.store.connection();
-    let owner = tasks::Actor {
-        user_id: st.store.first_user().unwrap(),
-        write: true,
-        principal: "test".into(),
-    };
-    let (space, _) = tasks::create_space(db, &owner, "Common").unwrap();
-    tasks::set_member(db, &owner, &space, person, "viewer").unwrap();
+    common::share_a_space(st.store.connection(), &st.store.first_user().unwrap(), person);
 }
 
 /// An API token of the hub's first person.
