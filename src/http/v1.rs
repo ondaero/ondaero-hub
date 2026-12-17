@@ -376,10 +376,12 @@ async fn email_code(State(hub): State<AppState>, Address(address): Address, byte
     };
     let mut st = hub.lock();
     if !st.email_ips.take(&address) {
-        return Err(Failure::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many codes asked for, wait an hour",
-        ));
+        let text = "too many codes asked for, wait an hour";
+        return Err(if hub.is_cloud() {
+            Failure::coded(StatusCode::TOO_MANY_REQUESTS, "rate_limited", text)
+        } else {
+            Failure::new(StatusCode::TOO_MANY_REQUESTS, text)
+        });
     }
     if !hub.mail_available() {
         return accepted();
@@ -521,8 +523,9 @@ async fn join_answer(
     if let (Some(cloud), Some(person)) = (hub.cloud(), &person)
         && hub.devices_of(&st, person) >= cloud.limits.devices
     {
-        return Err(Failure::new(
+        return Err(Failure::coded(
             StatusCode::CONFLICT,
+            "device_limit",
             "this account has as many devices as it may: remove one first",
         ));
     }
@@ -655,11 +658,11 @@ fn cloud_email_code(hub: &AppState, st: &mut crate::hub::State, email: &str) -> 
     let Some(cloud) = hub.cloud() else {
         return accepted();
     };
-    if !st.email_codes.take(email) || !st.mailed.per_address_day.take(email) {
-        return accepted();
-    }
     let person = tasks::person_by_email(st.store.connection(), email).map_err(crate::hub::db_error)?;
     if person.is_none() && !cloud.signup_open {
+        return Err(signup_closed());
+    }
+    if !st.email_codes.take(email) || !st.mailed.per_address_day.take(email) {
         return accepted();
     }
     if person.as_deref().is_some_and(|person| {
@@ -677,8 +680,9 @@ fn cloud_email_code(hub: &AppState, st: &mut crate::hub::State, email: &str) -> 
             st.mailed.cap_logged = Some(now);
             tracing::warn!("the hub sent its most code mails for this hour; more are refused for now");
         }
-        return Err(Failure::new(
+        return Err(Failure::coded(
             StatusCode::SERVICE_UNAVAILABLE,
+            "mail_busy",
             "the hub sends no more codes for now, try again later",
         ));
     }
@@ -709,6 +713,19 @@ fn cloud_email_code(hub: &AppState, st: &mut crate::hub::State, email: &str) -> 
     accepted()
 }
 
+/// A cloud hub with sign-up closed, asked for an address that has no account.
+fn signup_closed() -> Failure {
+    Failure::coded(
+        StatusCode::FORBIDDEN,
+        "signup_closed",
+        "sign-up is closed: only existing accounts may sign in",
+    )
+}
+
+fn wrong_code() -> Failure {
+    Failure::coded(StatusCode::FORBIDDEN, "wrong_code", "wrong or expired code")
+}
+
 /// What a cloud hub tells a device about itself as it comes in.
 fn cloud_server(hub: &AppState, st: &crate::hub::State) -> Value {
     json!({"name": hub.name(st), "url": hub.cloud().map(|cloud| cloud.public_url.clone())})
@@ -732,15 +749,29 @@ async fn email_signin(State(hub): State<AppState>, Address(address): Address, by
     let data = body(&bytes)?;
     let mut st = hub.lock();
     if st.mailed.wrong.full(&address) {
-        return Err(too_many());
+        return Err(Failure::coded(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many wrong codes, wait a few minutes",
+        ));
     }
     let wrong = |st: &mut crate::hub::State| {
         st.mailed.wrong.take(&address);
-        Err(Failure::new(StatusCode::FORBIDDEN, "wrong or expired code"))
+        Err(wrong_code())
     };
     let Some(email) = tasks::clean_email(&py::text_of(&data, "email", "")) else {
         return wrong(&mut st);
     };
+    // While sign-up is closed an address with no account is told so, whatever the proof (it got no code); each
+    // such answer counts as a wrong try of the client.
+    if !cloud.signup_open
+        && tasks::person_by_email(st.store.connection(), &email)
+            .map_err(crate::hub::db_error)?
+            .is_none()
+    {
+        st.mailed.wrong.take(&address);
+        return Err(signup_closed());
+    }
     let given = py::text_of(&data, "proof", "");
     if st.mailed.prove(&email, &given, &hub.binding()) != Some(joining::Purpose::SignIn) {
         return wrong(&mut st);
@@ -754,17 +785,22 @@ async fn email_signin(State(hub): State<AppState>, Address(address): Address, by
     let (person, created) = match person {
         Some(person) => {
             if tasks::disabled(st.store.connection(), &person).map_err(crate::hub::db_error)? {
-                return Err(Failure::new(StatusCode::FORBIDDEN, "this account is disabled"));
+                return Err(Failure::coded(
+                    StatusCode::FORBIDDEN,
+                    "account_disabled",
+                    "this account is disabled",
+                ));
             }
             (person, false)
         }
         None => {
             if !cloud.signup_open {
-                return Err(Failure::new(StatusCode::FORBIDDEN, "sign-up is closed"));
+                return Err(signup_closed());
             }
             if !st.mailed.accounts.take(&address) {
-                return Err(Failure::new(
+                return Err(Failure::coded(
                     StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
                     "too many new accounts from here, try again tomorrow",
                 ));
             }
@@ -784,8 +820,9 @@ async fn email_signin(State(hub): State<AppState>, Address(address): Address, by
     }
     let devices = hub.devices_of(&st, &person);
     if devices >= cloud.limits.devices {
-        return Err(Failure::new(
+        return Err(Failure::coded(
             StatusCode::CONFLICT,
+            "device_limit",
             "this account has as many devices as it may: remove one in Settings, Devices",
         ));
     }
@@ -875,11 +912,16 @@ async fn account_delete_code(State(hub): State<AppState>, headers: HeaderMap) ->
     let mut st = hub.lock();
     let me = tasks::me_wire(st.store.connection(), &device.user_id).map_err(crate::hub::db_error)?;
     let Some(address) = me["email"].as_str().map(str::to_string) else {
-        return Err(Failure::new(StatusCode::CONFLICT, "the account has no e-mail"));
+        return Err(Failure::coded(
+            StatusCode::CONFLICT,
+            "no_email",
+            "the account has no e-mail",
+        ));
     };
     if !st.email_codes.take(&address) || !st.mailed.mails.take("hub") {
-        return Err(Failure::new(
+        return Err(Failure::coded(
             StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
             "too many codes asked for, wait an hour",
         ));
     }
@@ -893,8 +935,9 @@ async fn account_delete_code(State(hub): State<AppState>, headers: HeaderMap) ->
     );
     if !hub.send_mail(&address, "Delete your Ondaero account", &text) {
         st.mailed.forget(&key);
-        return Err(Failure::new(
+        return Err(Failure::coded(
             StatusCode::SERVICE_UNAVAILABLE,
+            "mail_busy",
             "the code could not be sent",
         ));
     }
@@ -912,7 +955,7 @@ async fn account_delete(State(hub): State<AppState>, headers: HeaderMap, bytes: 
     let mut st = hub.lock();
     let key = format!("delete:{}", device.user_id);
     if st.mailed.prove(&key, &given, &hub.binding()) != Some(joining::Purpose::Delete) {
-        return Err(Failure::new(StatusCode::FORBIDDEN, "wrong or expired code"));
+        return Err(wrong_code());
     }
     if !hub.delete_account(&mut st, &device.user_id)? {
         return Err(Failure::status(StatusCode::NOT_FOUND));

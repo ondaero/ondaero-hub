@@ -126,19 +126,26 @@ an `owner` of its own account. `/v1/register`, `/v1/setup` and the protocol 1 re
 
 ### Signing up and signing in
 
-`POST /v1/email-code` `{"email"}` always answers **202** `{"status": "accepted"}`. The hub mails a code of six
-digits, good for 10 minutes and five wrong tries: "Your Ondaero sign-in code" to an account's address,
-"Create your Ondaero account" to a new one (none while sign-up is closed, and none to a disabled account). At most
-three codes an hour and ten a day go to one address; one client (its address as the proxy says it, IPv6 by /64)
-may ask ten times an hour, then 429; the hub mails at most 1000 an hour in all, then 503.
+`POST /v1/email-code` `{"email"}` answers **202** `{"status": "accepted"}`. The hub mails a code of six digits,
+good for 10 minutes and five wrong tries: "Your Ondaero sign-in code" to an account's address, "Create your
+Ondaero account" to a new one (none to a disabled account). At most three codes an hour and ten a day go to one
+address (more asks are 202 with nothing sent); one client (its address as the proxy says it, IPv6 by /64) may ask
+ten times an hour, then 429 `rate_limited`; the hub mails at most 1000 an hour in all, then 503 `mail_busy`.
+While sign-up is closed, an address with no account gets **403** `signup_closed` and no mail; an account's
+address signs in as ever.
+
+On a cloud hub the errors of these requests (and of `/v1/account/*`) are JSON with a stable code, `{"error":
+{"code", "message"}}`: `signup_closed`, `wrong_code`, `rate_limited`, `mail_busy`, `account_disabled`,
+`device_limit`, `no_email`. Other errors (a body that is not JSON, 401, 404) are plain text, as everywhere.
 
 `POST /v1/email-signin` `{"email", "proof", "name", "kind", "platform", "app_version", "tz"?, "person_name"?,
 "recover"?}`: `proof` is `joining::proof` of the code (as for `/v1/join`), `name` the device's name, `tz` its IANA
-time zone, `person_name` the name of a new account. A wrong or expired proof is **403**; twenty wrong ones from a
-client in 10 minutes and it gets 429. Then:
+time zone, `person_name` the name of a new account. While sign-up is closed, an address with no account is
+**403** `signup_closed` whatever the proof. A wrong or expired proof is **403** `wrong_code`; twenty of these
+from a client in 10 minutes and it gets 429 `rate_limited`. A disabled account is 403 `account_disabled`. Then:
 
-- a new address makes the account (**403** `sign-up is closed` while it is; at most five new accounts a day from
-  one client, then 429), and the device comes in at once;
+- a new address makes the account (at most five new accounts a day from one client, then 429 `rate_limited`),
+  and the device comes in at once;
 - an account with no devices: the device comes in at once;
 - an account with devices: one of them says yes. The answer is `{"status": "pending", "join", "check",
   "expires_in", "person_id", "created": false, "recover_after_ms"}`; the account's devices (only its own) get
@@ -149,7 +156,7 @@ client in 10 minutes and it gets 429. Then:
 
 Coming in answers **200** `{"status": "approved", "token", "device_id", "person_id", "created", "device",
 "server": {"name", "url"}}`; `created` is whether the account was made now. An account has at most 10 devices
-(409 then). Every new device is told to the account's other devices (`device_signed_in`, `via` `email`,
+(409 `device_limit` then). Every new device is told to the account's other devices (`device_signed_in`, `via` `email`,
 `approved` or `recovery`) and mailed to its address ("New sign-in to your Ondaero account", with the device's
 kind and platform).
 

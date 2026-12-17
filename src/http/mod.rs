@@ -90,23 +90,45 @@ pub struct Peer(pub SocketAddr);
 pub struct Failure {
     pub status: StatusCode,
     pub text: Option<String>,
+    /// A cloud hub's sign-in answers name the error for programs: `{"error": {"code", "message"}}` as JSON then.
+    pub code: Option<&'static str>,
 }
 
 impl Failure {
     pub fn status(status: StatusCode) -> Failure {
-        Failure { status, text: None }
+        Failure {
+            status,
+            text: None,
+            code: None,
+        }
     }
 
     pub fn new(status: StatusCode, text: impl Into<String>) -> Failure {
         Failure {
             status,
             text: Some(text.into()),
+            code: None,
+        }
+    }
+
+    /// An error with a stable `code` (`signup_closed`, `wrong_code`, …), answered as JSON.
+    pub fn coded(status: StatusCode, code: &'static str, text: impl Into<String>) -> Failure {
+        Failure {
+            status,
+            text: Some(text.into()),
+            code: Some(code),
         }
     }
 }
 
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
+        if let Some(code) = self.code {
+            let mut response =
+                json(&serde_json::json!({"error": {"code": code, "message": self.text.unwrap_or_default()}}));
+            *response.status_mut() = self.status;
+            return response;
+        }
         let text = self.text.unwrap_or_else(|| {
             format!(
                 "{}: {}",

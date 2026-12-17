@@ -833,24 +833,36 @@ async fn five_new_accounts_a_day_from_one_client() {
 }
 
 #[tokio::test]
-async fn sign_up_closed_mails_only_accounts() {
+async fn sign_up_closed_says_so_and_lets_accounts_in() {
     let mut cloud = ondaero_hub::config::Cloud::new(common::CLOUD_URL);
     cloud.signup_open = false;
     let hub = TestHub::start_cloud_with(cloud).await;
     let inbox = mail_on(&hub);
     let client = hub.client();
     assert_eq!(client.get("/v1/info", None).await.json()["signup"], false);
+    let closed =
+        json!({"error": {"code": "signup_closed", "message": "sign-up is closed: only existing accounts may sign in"}});
     let unknown = client
-        .post("/v1/email-code", None, json!({"email": "nobody@example.test"}))
+        .post("/v1/email-code", None, json!({"email": "Nobody@example.test"}))
         .await;
+    assert_eq!((unknown.status, unknown.json()), (403, closed.clone()));
+    let proof = ondaero_hub::joining::proof("123456", common::CLOUD_URL);
+    let body = json!({"email": "nobody@example.test", "proof": proof, "name": "B", "kind": "web"});
+    let signin = client.post("/v1/email-signin", None, body).await;
+    assert_eq!((signin.status, signin.json()), (403, closed));
+    assert!(inbox.lock().unwrap().is_empty());
+    // An account comes in as ever.
     common::account(&hub, "member@example.test");
-    let known = client
-        .post("/v1/email-code", None, json!({"email": "member@example.test"}))
-        .await;
-    assert_eq!((unknown.status, unknown.body), (known.status, known.body));
-    let inbox = inbox.lock().unwrap();
-    assert_eq!(inbox.len(), 1);
-    assert_eq!(inbox[0].0, "member@example.test");
+    let member = email_signin(&hub, &inbox, "member@example.test", json!({})).await;
+    assert_eq!(member.status, 200, "{}", member.text());
+    assert_eq!(member.json()["status"], "approved");
+    // A wrong code is `wrong_code`.
+    let body = json!({"email": "member@example.test", "proof": proof, "name": "B", "kind": "web"});
+    let wrong = client.post("/v1/email-signin", None, body).await;
+    assert_eq!(
+        (wrong.status, wrong.json()["error"]["code"].clone()),
+        (403, json!("wrong_code"))
+    );
 }
 
 #[tokio::test]
@@ -863,9 +875,10 @@ async fn an_account_has_at_most_its_devices() {
         email_signin(&hub, &inbox, "full@example.test", json!({})).await.status,
         200
     );
+    let full = email_signin(&hub, &inbox, "full@example.test", json!({})).await;
     assert_eq!(
-        email_signin(&hub, &inbox, "full@example.test", json!({})).await.status,
-        409
+        (full.status, full.json()["error"]["code"].clone()),
+        (409, json!("device_limit"))
     );
 }
 
