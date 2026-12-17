@@ -1165,3 +1165,102 @@ async fn a_self_hosted_welcome_says_nothing_of_mcp() {
     assert!(welcome["team_capabilities"].get("mcp").is_none());
     assert_eq!(welcome["team_capabilities"]["person_invites"], true);
 }
+
+// 11: the operator's listener
+
+const ADMIN_TOKEN: &str = "operator-token-0123456789abcdef";
+
+async fn admin_port(hub: &TestHub) -> u16 {
+    let listener = ondaero_hub::admin::listen(0).unwrap();
+    let address = listener.local_addr().unwrap();
+    assert!(address.ip().is_loopback(), "only this machine reaches it");
+    tokio::spawn(ondaero_hub::net::serve(
+        listener,
+        None,
+        ondaero_hub::admin::router(std::sync::Arc::clone(&hub.hub), ADMIN_TOKEN),
+    ));
+    address.port()
+}
+
+async fn admin(port: u16, words: &[&str]) -> (u16, Value) {
+    let (method, path, body) = ondaero_hub::admin::request_of(words).expect("a command");
+    let (status, text) = ondaero_hub::admin::call(port, ADMIN_TOKEN, method, &path, body)
+        .await
+        .unwrap();
+    (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn the_operator_listener_needs_its_token() {
+    let hub = TestHub::start_cloud().await;
+    let port = admin_port(&hub).await;
+    for token in ["", "wrong", "operator-token-0123456789abcdeX"] {
+        let (status, _) = ondaero_hub::admin::call(port, token, "GET", "/admin/stats", None)
+            .await
+            .unwrap();
+        assert_eq!(status, 401, "{token:?}");
+    }
+    let (status, _) = ondaero_hub::admin::call(port, "x", "GET", "/admin/nothing", None)
+        .await
+        .unwrap();
+    assert_eq!(status, 401);
+    // Not on the public port.
+    assert_eq!(hub.client().get("/admin/stats", Some(ADMIN_TOKEN)).await.status, 404);
+}
+
+#[tokio::test]
+async fn the_operator_finds_shows_disables_and_removes() {
+    let hub = TestHub::start_cloud().await;
+    let inbox = mail_on(&hub);
+    let port = admin_port(&hub).await;
+    let world = world(&hub).await;
+    let client = hub.client();
+    let (mut a1, _) = client.connect_ws(&world.a.tokens[0]).await;
+    let (mut b1, _) = client.connect_ws(&world.b.tokens[0]).await;
+
+    let (status, stats) = admin(port, &["stats"]).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        (stats["accounts"].clone(), stats["devices"].clone()),
+        (json!(3), json!(5))
+    );
+    assert_eq!(stats["sockets"], 2);
+    let (status, found) = admin(port, &["account", "find", "A@example.test"]).await;
+    assert_eq!((status, found["id"].clone()), (200, json!(world.a.person)));
+    assert_eq!(admin(port, &["account", "find", "nobody@example.test"]).await.0, 404);
+    let (_, shown) = admin(port, &["account", "show", &world.a.person]).await;
+    assert_eq!(
+        (shown["devices"].clone(), shown["devices_online"].clone()),
+        (json!(2), json!(1))
+    );
+    assert!(!shown.to_string().contains("a@example.test"), "counts, not who");
+
+    // Disabled: A's sockets close, its tokens stop, and it cannot sign in; B goes on.
+    let (status, _) = admin(port, &["account", "disable", &world.a.person]).await;
+    assert_eq!(status, 200);
+    assert_eq!(a1.closed().await, Some(4003));
+    assert_eq!(client.ws(Some(&world.a.tokens[1])).await.err(), Some(401));
+    assert_eq!(client.get("/api/v1/me", Some(&world.a.tokens[1])).await.status, 401);
+    client
+        .post("/v1/email-code", None, json!({"email": "a@example.test"}))
+        .await;
+    assert!(inbox.lock().unwrap().iter().all(|(to, _, _)| to != "a@example.test"));
+    assert!(
+        b1.drain(200)
+            .await
+            .iter()
+            .all(|message| message["t"] != "device_removed")
+    );
+    assert_eq!(admin(port, &["stats"]).await.1["disabled"], 1);
+    let (status, _) = admin(port, &["account", "enable", &world.a.person]).await;
+    assert_eq!(status, 200);
+    let (_a2, _) = client.connect_ws(&world.a.tokens[1]).await;
+
+    // A device taken away: its socket closes, its account's devices hear of it, its token stops.
+    let (status, _) = admin(port, &["device", "remove", &world.b.devices[0]]).await;
+    assert_eq!(status, 200);
+    assert_eq!(b1.closed().await, Some(4001));
+    assert_eq!(client.ws(Some(&world.b.tokens[0])).await.err(), Some(401));
+    assert_eq!(admin(port, &["device", "remove", &world.b.devices[0]]).await.0, 404);
+    assert_eq!(admin(port, &["account", "show", "nobody"]).await.0, 404);
+}

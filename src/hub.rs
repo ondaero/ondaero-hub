@@ -215,6 +215,8 @@ pub struct State {
     pub legacy_lines: IndexMap<String, String>,
     pub ringing: Option<(String, Instant)>,
     pub sent: u64,
+    /// A cloud hub's people the operator blocked: their devices and tokens do not work.
+    pub disabled: HashSet<String>,
 }
 
 impl State {
@@ -233,6 +235,9 @@ pub struct Hub {
     ids: AtomicU64,
     invite_mail: std::sync::OnceLock<Arc<tasks::InviteMailSink>>,
     mail: std::sync::OnceLock<Arc<MailSink>>,
+    /// Mails handed to the queue and mails it refused (full, or no mail set up), for the operator.
+    pub mails_queued: AtomicU64,
+    pub mails_refused: AtomicU64,
     hosted_assistant: std::sync::OnceLock<crate::hosted_openai::Hosted>,
 }
 
@@ -286,6 +291,16 @@ impl Hub {
         if config.cloud.is_none() {
             meshes.insert(Mesh::Hub, MeshState::load(&store, &Mesh::Hub));
         }
+        let disabled: HashSet<String> = if config.cloud.is_some() {
+            let mut query = store
+                .connection()
+                .prepare("SELECT id FROM users WHERE disabled_ms IS NOT NULL")?;
+            query
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        } else {
+            HashSet::new()
+        };
         let devices = store
             .devices()?
             .into_iter()
@@ -317,6 +332,7 @@ impl Hub {
             legacy_lines: IndexMap::new(),
             ringing: None,
             sent: 0,
+            disabled,
         };
         let hub = Arc::new(Hub {
             config,
@@ -324,6 +340,8 @@ impl Hub {
             ids: AtomicU64::new(1),
             invite_mail: std::sync::OnceLock::new(),
             mail: std::sync::OnceLock::new(),
+            mails_queued: AtomicU64::new(0),
+            mails_refused: AtomicU64::new(0),
             hosted_assistant: Default::default(),
         });
         hub.first_invite(&mut hub.lock());
@@ -355,7 +373,10 @@ impl Hub {
 
     /// Hands an e-mail to the queue: whether it was taken.
     pub fn send_mail(&self, to: &str, subject: &str, text: &str) -> bool {
-        self.mail.get().is_some_and(|mail| mail(to, subject, text))
+        let taken = self.mail.get().is_some_and(|mail| mail(to, subject, text));
+        let counter = if taken { &self.mails_queued } else { &self.mails_refused };
+        counter.fetch_add(1, Ordering::Relaxed);
+        taken
     }
 
     /// Cloud mode's settings, if the hub runs in it.
@@ -439,6 +460,9 @@ impl Hub {
             return None;
         }
         let device = logged(st.store.device_by_token(token))?;
+        if st.disabled.contains(&device.user_id) {
+            return None;
+        }
         Some(st.devices.get(&device.id).cloned().unwrap_or(device))
     }
 
@@ -1874,6 +1898,65 @@ impl Hub {
         }
         request["people"] = json!(logged(tasks::people(st.store.connection()).map_err(db_error)));
         request
+    }
+
+    /// A device taken away (its token stops working at once): its sockets close with `code`, and its mesh hears of
+    /// it. Whether it was there.
+    pub fn remove_device(
+        &self,
+        st: &mut State,
+        device_id: &str,
+        code: u16,
+        reason: &'static str,
+    ) -> rusqlite::Result<bool> {
+        let mesh = self.mesh_of_id(st, device_id);
+        if !st.store.remove_device(device_id)? {
+            return Ok(false);
+        }
+        st.devices.shift_remove(device_id);
+        st.media.shift_remove(device_id);
+        for peer in st.sockets.shift_remove(device_id).unwrap_or_default().values() {
+            let _ = peer.send(Outgoing::Close(code, reason));
+        }
+        self.send(
+            st,
+            &mesh,
+            &json!({"t": "device_removed", "id": device_id}),
+            "all",
+            None,
+            None,
+        );
+        Ok(true)
+    }
+
+    /// The operator blocks a cloud account (or lets it back): its devices' sockets close (4003 `disabled`), and
+    /// its devices and tokens do not work while it is blocked. Whether there is such a person.
+    pub fn set_disabled(&self, st: &mut State, person: &str, disabled: bool) -> rusqlite::Result<bool> {
+        let at = disabled.then(now_ms);
+        let changed = st.store.connection().execute(
+            "UPDATE users SET disabled_ms = ? WHERE id = ?",
+            rusqlite::params![at, person],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        if !disabled {
+            st.disabled.remove(person);
+            return Ok(true);
+        }
+        st.disabled.insert(person.to_string());
+        let devices: Vec<String> = st
+            .devices
+            .values()
+            .filter(|device| device.user_id == person)
+            .map(|device| device.id.clone())
+            .collect();
+        for device in devices {
+            for peer in st.sockets.shift_remove(&device).unwrap_or_default().values() {
+                let _ = peer.send(Outgoing::Close(4003, "disabled"));
+            }
+        }
+        Ok(true)
     }
 
     /// Open sockets closed and first-hub listeners ended, so a restart takes a moment.

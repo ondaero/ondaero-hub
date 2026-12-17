@@ -96,7 +96,9 @@ pub fn actor(api: &Api, headers: &HeaderMap, door: Door) -> Result<Actor, Proble
     let st = api.hub.lock();
     let db = st.store.connection();
     if token.starts_with("odt_") {
-        if let Some((id, user, write)) = tasks::token_user(db, &token).map_err(|error| Problem::of(api, error))? {
+        if let Some((id, user, write)) = tasks::token_user(db, &token).map_err(|error| Problem::of(api, error))?
+            && !st.disabled.contains(&user)
+        {
             return Ok(Actor {
                 user_id: user,
                 write,

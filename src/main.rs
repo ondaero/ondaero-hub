@@ -24,6 +24,9 @@ Usage: ondaero-hub                      run the hub (settings: ONDAERO_HUB_* in 
        ondaero-hub token revoke ID      revoke a token
        ondaero-hub signin-code [--user ID] [--write]
                                         a one-time code (ten minutes) to connect an MCP client with OAuth
+       ondaero-hub admin stats | account find EMAIL | account show|disable|enable ID | device remove ID
+                                        a cloud hub's operator commands, through the running hub
+                                        (ONDAERO_HUB_ADMIN_TOKEN, ONDAERO_HUB_ADMIN_PORT)
        ondaero-hub --version
 A person is the hub's first one unless --user names another (ondaero-hub users); a cloud hub needs --user.";
 
@@ -56,6 +59,7 @@ fn main() -> ExitCode {
                 .map_err(|error| error.to_string())
                 .and_then(|runtime| runtime.block_on(ondaero_hub::serve(config)))
         }
+        ["admin", rest @ ..] => admin(&config, rest),
         ["--version" | "-V"] => {
             println!("ondaero-hub {}", ondaero_hub::VERSION);
             Ok(())
@@ -147,6 +151,29 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `ondaero-hub admin …`: a request to the running cloud hub's operator listener, with ONDAERO_HUB_ADMIN_TOKEN.
+fn admin(config: &Config, words: &[&str]) -> Result<(), String> {
+    let cloud = config
+        .cloud
+        .as_ref()
+        .ok_or("admin is for a cloud hub (ONDAERO_HUB_MODE=cloud)")?;
+    let token = cloud
+        .admin_token
+        .as_deref()
+        .ok_or("ONDAERO_HUB_ADMIN_TOKEN is not set")?;
+    let port = cloud
+        .admin_port
+        .ok_or("ONDAERO_HUB_ADMIN_PORT is 0: the operator listener is off")?;
+    let (method, path, body) = ondaero_hub::admin::request_of(words).ok_or_else(|| USAGE.to_string())?;
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    let (status, text) = runtime.block_on(ondaero_hub::admin::call(port, token, method, &path, body))?;
+    if status >= 400 {
+        return Err(format!("{status}: {}", text.trim()));
+    }
+    println!("{}", text.trim());
+    Ok(())
 }
 
 type Options = std::collections::HashMap<String, String>;

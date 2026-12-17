@@ -6,6 +6,7 @@
 //! - `net`: listening, TLS with the hub's own certificate (`identity`); `discovery`: the local network.
 //! - `store`: the SQLite file; `joining`, `pomodoro`: what they say.
 
+pub mod admin;
 pub mod api;
 pub mod config;
 pub mod discovery;
@@ -148,6 +149,14 @@ async fn serve_cloud(config: config::Config, store: store::Store) -> Result<(), 
     let router = cloud_router(Arc::clone(&hub), &cloud.public_url);
     tokio::spawn(net::serve_with(listener, None, router, Some(proxies)));
     tracing::info!("cloud hub on port {} (as {})", config.http_port, cloud.public_url);
+    match (cloud.admin_port, &cloud.admin_token) {
+        (Some(port), Some(token)) => {
+            let listener = admin::listen(port).map_err(|error| format!("the operator port: {error}"))?;
+            tokio::spawn(net::serve(listener, None, admin::router(Arc::clone(&hub), token)));
+            tracing::info!("operator listener on 127.0.0.1:{port}");
+        }
+        _ => tracing::info!("no operator listener (ONDAERO_HUB_ADMIN_TOKEN is not set)"),
+    }
     hub.start();
     tokio::spawn(http::clean_every_hour(Some(config.data_dir.clone())));
     stopped().await;

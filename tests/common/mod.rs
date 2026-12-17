@@ -546,3 +546,14 @@ pub async fn email_signin(hub: &TestHub, inbox: &Inbox, email: &str, extra: Valu
     }
     client.post("/v1/email-signin", None, body).await
 }
+
+impl Ws {
+    /// The close code the hub ends the socket with, passing over messages before it.
+    pub async fn closed(&mut self) -> Option<u16> {
+        loop {
+            if let Received::Closed(code) = self.receive().await {
+                return code;
+            }
+        }
+    }
+}

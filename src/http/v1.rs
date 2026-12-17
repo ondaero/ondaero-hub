@@ -632,22 +632,9 @@ async fn device_remove(State(hub): State<AppState>, Path(device_id): Path<String
             "the last owner cannot be removed while other devices are in",
         ));
     }
-    if !st.store.remove_device(&device_id)? {
+    if !hub.remove_device(&mut st, &device_id, 4001, "removed")? {
         return Err(Failure::status(StatusCode::NOT_FOUND));
     }
-    st.devices.shift_remove(&device_id);
-    st.media.shift_remove(&device_id);
-    for peer in st.sockets.shift_remove(&device_id).unwrap_or_default().values() {
-        let _ = peer.send(crate::hub::Outgoing::Close(4001, "removed"));
-    }
-    hub.send(
-        &st,
-        &mesh,
-        &json!({"t": "device_removed", "id": device_id}),
-        "all",
-        None,
-        None,
-    );
     tracing::info!("a device was removed");
     Ok(json(&json!({"removed": device_id})))
 }
