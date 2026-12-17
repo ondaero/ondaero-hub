@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
-use crate::joining::{Invite, Join, Status, Tries};
+use crate::joining::{Grant, Invite, Join, Status, Tries, Window};
 use crate::pomodoro::{Phase, Pomodoro, Transition};
 use crate::py::{self, Object};
 use crate::store::{Device, Store, now_ms};
@@ -71,6 +71,10 @@ pub enum Outgoing {
 
 pub type Peer = mpsc::UnboundedSender<Outgoing>;
 
+/// Hands an e-mail (to, subject, text) to a private, non-blocking delivery queue: whether it was taken (not that it
+/// was delivered). The text may hold a code: never log it.
+pub type MailSink = dyn Fn(&str, &str, &str) -> bool + Send + Sync;
+
 pub struct LegacyListener {
     pub id: u64,
     pub name: String,
@@ -98,6 +102,13 @@ pub struct State {
     pub invites: IndexMap<String, Invite>,
     pub joins: HashMap<String, Join>,
     pub tries: Tries,
+    /// E-mailed sign-in codes asked for, per address and per network address.
+    pub email_codes: Window,
+    pub email_ips: Window,
+    /// The name given at setup (kv `hub_name`), over the configured one.
+    pub hub_name: Option<String>,
+    /// The host each device last reached the hub at (its socket's `Host`), for the links of its invites.
+    pub hosts: HashMap<String, String>,
     pub timer: Pomodoro,
     timer_task: Option<AbortHandle>,
     remind_task: Option<AbortHandle>,
@@ -115,6 +126,7 @@ pub struct Hub {
     state: Mutex<State>,
     ids: AtomicU64,
     invite_mail: std::sync::OnceLock<Arc<tasks::InviteMailSink>>,
+    mail: std::sync::OnceLock<Arc<MailSink>>,
     hosted_assistant: std::sync::OnceLock<crate::hosted_openai::Hosted>,
 }
 
@@ -176,6 +188,10 @@ impl Hub {
             .map(|device| (device.id.clone(), device))
             .collect();
         let timer = Pomodoro::load(&object(store.get("timer")?));
+        let hub_name = match store.get("hub_name")? {
+            Value::String(name) if !name.trim().is_empty() => Some(name),
+            _ => None,
+        };
         let state = State {
             store,
             settings,
@@ -187,6 +203,10 @@ impl Hub {
             invites: IndexMap::new(),
             joins: HashMap::new(),
             tries: Tries::default(),
+            email_codes: Window::new(joining::EMAIL_CODES_PER_ADDRESS, joining::EMAIL_CODES_SECONDS),
+            email_ips: Window::new(joining::EMAIL_CODES_PER_IP, joining::EMAIL_CODES_SECONDS),
+            hub_name,
+            hosts: HashMap::new(),
             timer,
             timer_task: None,
             remind_task: None,
@@ -202,6 +222,7 @@ impl Hub {
             state: Mutex::new(state),
             ids: AtomicU64::new(1),
             invite_mail: std::sync::OnceLock::new(),
+            mail: std::sync::OnceLock::new(),
             hosted_assistant: Default::default(),
         });
         hub.first_invite(&mut hub.lock());
@@ -219,6 +240,26 @@ impl Hub {
 
     pub fn invite_email_available(&self) -> bool {
         self.invite_mail.get().is_some()
+    }
+
+    /// Installs the hub's own mail (person invites, sign-in codes) once. Without it there is no sign-in by e-mail.
+    pub fn set_mail_sink(&self, sink: Arc<MailSink>) -> bool {
+        self.mail.set(sink).is_ok()
+    }
+
+    /// Mail is set up: a device may sign in with a code by e-mail (`email_signin`).
+    pub fn mail_available(&self) -> bool {
+        self.mail.get().is_some()
+    }
+
+    /// Hands an e-mail to the queue: whether it was taken.
+    pub fn send_mail(&self, to: &str, subject: &str, text: &str) -> bool {
+        self.mail.get().is_some_and(|mail| mail(to, subject, text))
+    }
+
+    /// The hub's name: the one given at setup, else the configured one.
+    pub fn name(&self, st: &State) -> String {
+        st.hub_name.clone().unwrap_or_else(|| self.config.name.clone())
     }
 
     pub fn next_id(&self) -> u64 {
@@ -256,43 +297,66 @@ impl Hub {
             "ondaero": 1,
             "protocol": PROTOCOL,
             "version": VERSION,
-            "name": self.config.name,
+            "name": self.name(st),
             "port": self.config.tls_port,
             "fingerprint": self.config.fingerprint,
             "setup": st.devices.is_empty(),
+            "email_signin": self.mail_available(),
         })
     }
 
-    /// The code of an empty hub's first device, kept across restarts until it is used; `None` once one is in.
+    /// The setup code of a hub with no devices (the first device's): kept across restarts, good once and for 24
+    /// hours from when it was made, and made again when that has passed while the hub still has no devices. `None`
+    /// once a device is in.
     pub fn first_invite(&self, st: &mut State) -> Option<String> {
         if !st.devices.is_empty() {
-            logged(st.store.put("first_code", &Value::Null));
-            st.invites.retain(|_, invite| invite.by.is_some());
+            if !logged(st.store.get("first_code")).is_null() {
+                logged(st.store.put("first_code", &Value::Null));
+                logged(st.store.put("first_code_ms", &Value::Null));
+            }
+            st.invites.retain(|_, invite| invite.grant != Grant::Setup);
             return None;
         }
-        let code = match logged(st.store.get("first_code")) {
-            Value::String(code) if !code.is_empty() => code,
+        let now = now_ms();
+        let made = py::int(Some(&logged(st.store.get("first_code_ms"))));
+        let (code, made) = match (logged(st.store.get("first_code")), made) {
+            (Value::String(code), Some(made))
+                if !code.is_empty()
+                    && made <= now + crate::store::CLOCK_AHEAD_MS
+                    && now < made + joining::SETUP_CODE_MS =>
+            {
+                (code, made)
+            }
+            // None yet, run out, or one of a hub from before the 24 hours (when it was made is not known).
             _ => {
                 let code = joining::new_code();
                 logged(st.store.put("first_code", &json!(code)));
-                code
+                logged(st.store.put("first_code_ms", &json!(now)));
+                (code, now)
             }
         };
+        st.invites
+            .retain(|kept, invite| invite.grant != Grant::Setup || *kept == code);
+        let left = (made + joining::SETUP_CODE_MS - now).clamp(0, joining::SETUP_CODE_MS) as u64;
         st.invites.insert(
             code.clone(),
             Invite {
                 code: code.clone(),
-                by: None,
+                grant: Grant::Setup,
                 role: "owner".into(),
-                until: None,
+                until: Some(Instant::now() + Duration::from_millis(left)),
             },
         );
         Some(code)
     }
 
+    /// The codes that still work. A hub with no devices whose setup code ran out gets a new one.
     pub fn live_invites(&self, st: &mut State) -> Vec<Invite> {
         let now = Instant::now();
         st.invites.retain(|_, invite| invite.live(now));
+        if st.devices.is_empty() && !st.invites.values().any(|invite| invite.grant == Grant::Setup) {
+            self.first_invite(st);
+        }
         st.invites.values().cloned().collect()
     }
 
@@ -734,6 +798,10 @@ impl Hub {
                     self.team(&st, &device, &message);
                     None
                 }
+                "profile" => {
+                    self.profile(&st, &device, &message);
+                    None
+                }
                 "comment" => {
                     self.comment(&st, &device, &message);
                     None
@@ -879,6 +947,12 @@ impl Hub {
                 tasks::revoke_space_invite(db, &actor, field("invite_id")?)?;
                 Ok(json!({}))
             }
+            "person_invite_create" => self.person_invite(st, device, &actor, message),
+            "person_invites_list" => Ok(json!(tasks::person_invites(db, &actor, device.is_owner())?)),
+            "person_invite_revoke" => {
+                tasks::revoke_person_invite(db, &actor, device.is_owner(), field("invite_id")?)?;
+                Ok(json!({}))
+            }
             _ => Err(tasks::invalid("op", "unsupported team operation")),
         })();
         let reply = match result {
@@ -887,6 +961,7 @@ impl Hub {
                 let code = match error {
                     tasks::Error::NotFound(_) => "not_found",
                     tasks::Error::Scope | tasks::Error::Forbidden(_) => "forbidden",
+                    tasks::Error::EmailTaken => "email_taken",
                     tasks::Error::Invalid { field, .. } => match field.as_str() {
                         "mail_unavailable" => "mail_unavailable",
                         "mail_failed" => "mail_failed",
@@ -899,6 +974,128 @@ impl Hub {
             }
         };
         self.send_device(st, &device.id, &reply);
+    }
+
+    /// `person_invite_create`: an invitation of someone new, `{id, code, link, expires_ms, emailed}`. The code is
+    /// kept only as the hash of the proof it makes, and goes only to the asking device (and to the invitee's
+    /// e-mail, if given and mail is set up).
+    fn person_invite(
+        &self,
+        st: &State,
+        device: &Device,
+        actor: &tasks::Actor,
+        message: &Object,
+    ) -> tasks::Result<Value> {
+        let db = st.store.connection();
+        let new = tasks::new_person(db, actor, device.is_owner(), message)?;
+        let code = joining::new_code();
+        let proof = joining::proof(&code, &self.config.fingerprint);
+        let mut made = tasks::add_person_invite(db, actor, &new, &crate::store::digest(&proof))?;
+        let (shown, link) = (joining::shown(&code), self.join_link(st, &device.id, &code));
+        let emailed = match &new.email {
+            Some(email) if self.mail_available() => {
+                let inviter = one_line(&tasks::user_name(db, &actor.user_id)?.unwrap_or_default());
+                let inviter = if inviter.is_empty() {
+                    "Someone".to_string()
+                } else {
+                    inviter
+                };
+                let text = format!(
+                    "{inviter} invited you to Ondaero, on the hub \"{hub}\".\n\n\
+                     1. Install Ondaero on your computer or phone.\n\
+                     2. Choose Join a hub, then I was invited.\n\
+                     3. Enter this code: {shown}\n\n\
+                     Or open this link on that device:\n{link}\n\n\
+                     The code works once, for 7 days. If you did not expect this, ignore this e-mail.\n",
+                    hub = one_line(&self.name(st)),
+                );
+                let sent = self.send_mail(email, &format!("{inviter} invited you to Ondaero"), &text);
+                if !sent {
+                    tracing::warn!("a person invite e-mail could not be queued");
+                }
+                sent
+            }
+            _ => false,
+        };
+        made["code"] = json!(shown);
+        made["link"] = json!(link);
+        made["emailed"] = json!(emailed);
+        Ok(made)
+    }
+
+    /// `ondaero://join?v=2&c=<code>&fp=<fp>&a=<hosts>&p=<port>&n=<hub name>`, with the host the inviting device
+    /// reaches the hub at.
+    pub fn join_link(&self, st: &State, device_id: &str, code: &str) -> String {
+        let hosts = st.hosts.get(device_id).cloned().unwrap_or_default();
+        format!(
+            "ondaero://join?v=2&c={}&fp={}&a={}&p={}&n={}",
+            joining::normal(code),
+            self.config.fingerprint,
+            py::quote(&hosts),
+            self.config.tls_port,
+            py::quote(&self.name(st)),
+        )
+    }
+
+    /// `{"t":"profile"}`: the device's person changes their own name or e-mail; answered with `profile_result`.
+    fn profile(&self, st: &State, device: &Device, message: &Object) {
+        let text = |key: &str| match message.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text.as_str())),
+            Some(_) => Err(tasks::invalid(key, "a string")),
+        };
+        let result = text("name").and_then(|name| {
+            let email = text("email")?;
+            tasks::set_profile(st.store.connection(), &device.user_id, name, email)
+        });
+        let changed = result.is_ok();
+        let mut reply = match result {
+            Ok(me) => json!({"t": "profile_result", "ok": true, "me": me}),
+            Err(error) => {
+                let code = match error {
+                    tasks::Error::EmailTaken => "email_taken",
+                    tasks::Error::Invalid { .. } => "invalid",
+                    tasks::Error::Db(error) => {
+                        tracing::error!("database: {error}");
+                        "internal"
+                    }
+                    _ => "internal",
+                };
+                json!({"t": "profile_result", "ok": false, "error": code})
+            }
+        };
+        if let Some(request_id) = message.get("request_id").and_then(Value::as_str) {
+            reply["request_id"] = json!(py::cut(request_id, 128));
+        }
+        self.send_device(st, &device.id, &reply);
+        // The answer first, then what every device of the person (this one too) and the spaces hear.
+        if changed {
+            self.profile_changed(st, &device.user_id);
+        }
+    }
+
+    /// A person's name or e-mail changed: their devices get `me`, and the spaces they are in a `member` put.
+    pub fn profile_changed(&self, st: &State, person: &str) {
+        let db = st.store.connection();
+        let mut me = logged(tasks::me_wire(db, person).map_err(db_error));
+        if !me.is_object() {
+            return;
+        }
+        me["t"] = json!("me");
+        self.send_users(st, &[person.to_string()], &me);
+        for (space, _, _) in logged(tasks::spaces(db, person).map_err(db_error)) {
+            if let Some(member) = logged(tasks::member_wire(db, &space, person).map_err(db_error)) {
+                self.send_space(st, &space, &json!({"t": "member", "op": "put", "member": member}));
+            }
+        }
+    }
+
+    /// A device came in at once with a person's code (`via`: `email` or `invite`): every owner device is told.
+    pub fn signed_in(&self, st: &mut State, device: &Device, via: &str) {
+        let name = logged(tasks::user_name(st.store.connection(), &device.user_id).map_err(db_error));
+        let told = json!({"t": "device_signed_in", "device": device.public(false), "person_id": device.user_id,
+                          "person_name": name, "via": via});
+        self.to_owners(st, &told);
     }
 
     fn command(self: &Arc<Self>, st: &mut State, device: &Device, message: &Object) -> Option<(String, usize)> {
@@ -1357,6 +1554,15 @@ impl Hub {
             st.sent
         )
     }
+}
+
+/// Text for a mail's subject or a line of it: control characters (a line break, say) become spaces.
+pub fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 fn addressed(device: &Device, to: &str, sender: Option<&str>) -> bool {

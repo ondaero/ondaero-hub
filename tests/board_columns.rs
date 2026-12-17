@@ -121,7 +121,7 @@ fn a_database_with_data_gets_board_columns() {
         let store = Store::open(&path).unwrap();
         let db = store.connection();
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 8, "{fixture}");
+        assert_eq!(version, ondaero_hub::store::SCHEMA_VERSION, "{fixture}");
         let user = store.first_user().unwrap();
         let lists = tasks::lists_of(db, &user).unwrap();
         assert!(!lists.is_empty());
@@ -141,7 +141,7 @@ fn a_database_with_data_gets_board_columns() {
         let store = Store::open(&path).unwrap();
         let db = store.connection();
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, ondaero_hub::store::SCHEMA_VERSION);
         let lists = tasks::lists_of(db, &user).unwrap();
         assert!(lists.iter().all(|list| list.columns
             == vec![tasks::Column {

@@ -22,7 +22,7 @@ pub fn routes() -> Router<Arc<Api>> {
     Router::new()
         .route("/api/v1", get(index))
         .route("/api/v1/openapi.json", get(openapi))
-        .route("/api/v1/me", get(me))
+        .route("/api/v1/me", get(me).patch(update_me))
         .route("/api/v1/lists", get(lists).post(create_list))
         .route(
             "/api/v1/lists/{id}",
@@ -100,6 +100,15 @@ fn with_etag(mut response: Response, value: &Value) -> Response {
 async fn me(State(api): Shared, headers: HeaderMap) -> Answer {
     let actor = actor(&api, &headers, Door::Rest)?;
     Ok(reply(StatusCode::OK, &ops::me(&api, &actor).map_err(fail(&api))?))
+}
+
+async fn update_me(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest)?;
+    let args = body(&bytes)?;
+    Ok(reply(
+        StatusCode::OK,
+        &ops::update_me(&api, &actor, &args).map_err(fail(&api))?,
+    ))
 }
 
 async fn lists(State(api): Shared, headers: HeaderMap) -> Answer {

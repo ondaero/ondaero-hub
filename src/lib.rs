@@ -68,7 +68,7 @@ pub async fn serve(config: config::Config) -> Result<(), String> {
         identity.fingerprint
     );
     if let Err(reason) = mail::install(&hub, config.plain_port.is_some()) {
-        tracing::warn!("workspace invite mail disabled: {reason}");
+        tracing::warn!("mail disabled: {reason}");
     }
     if let Some(port) = config.plain_port {
         let plain = net::listen(config.bind, port).map_err(failed("the plain port"))?;
@@ -87,18 +87,7 @@ pub async fn serve(config: config::Config) -> Result<(), String> {
     hub.start();
     tokio::spawn(http::clean_every_hour(Some(config.data_dir.clone())));
 
-    let code = hub.first_invite(&mut hub.lock());
-    if let Some(code) = code {
-        let shown = joining::shown(&code);
-        let path = config.data_dir.join("first-code.txt");
-        if let Err(error) = identity::write_private(&path, format!("{shown}\n").as_bytes()) {
-            tracing::warn!("{}: {error}", path.display());
-        }
-        tracing::warn!(
-            "No devices yet. In Ondaero on your first computer choose Connect, pick {} and enter the code {shown}",
-            config.name
-        );
-    }
+    tokio::spawn(setup_codes(Arc::clone(&hub), config.data_dir.join("first-code.txt")));
 
     stopped().await;
     tracing::info!("stopping");
@@ -125,3 +114,30 @@ async fn stopped() {
 }
 
 mod hosted_openai;
+
+/// While the hub has no devices: its setup code, in the log and in `first-code.txt`, again each time a new one is
+/// made (the last ran out after 24 hours). The file goes once a device is in.
+async fn setup_codes(hub: Arc<hub::Hub>, path: std::path::PathBuf) {
+    let mut shown_last: Option<Option<String>> = None;
+    loop {
+        let code = hub.first_invite(&mut hub.lock());
+        if shown_last.as_ref() != Some(&code) {
+            match &code {
+                Some(code) => {
+                    let shown = joining::shown(code);
+                    if let Err(error) = identity::write_private(&path, format!("{shown}\n").as_bytes()) {
+                        tracing::warn!("{}: {error}", path.display());
+                    }
+                    tracing::warn!(
+                        "Setup code for Ondaero: {shown} (valid 24 h). In the Ondaero app choose Set up a new hub."
+                    );
+                }
+                None => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            shown_last = Some(code);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    }
+}

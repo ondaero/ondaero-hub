@@ -424,12 +424,29 @@ pub fn me(api: &Api, actor: &Actor) -> Result<Value> {
             vec![tasks::READ]
         };
         Ok(json!({
-            "user": {"id": actor.user_id, "name": tasks::user_name(db, &actor.user_id)?},
+            "user": {"id": actor.user_id, "name": tasks::user_name(db, &actor.user_id)?,
+                     "email": tasks::me_wire(db, &actor.user_id)?["email"]},
             "scopes": scopes,
             "spaces": spaces,
             "today": today(clock),
         }))
     })
+}
+
+/// The caller changes their own name or e-mail (`PATCH /api/v1/me`; an e-mail of `""` removes it): `me` as it is
+/// now. Their devices hear of it.
+pub fn update_me(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
+    only(args, &["name", "email"])?;
+    if !actor.write {
+        return Err(Error::Scope);
+    }
+    let (name, email) = (text(args, "name")?, text(args, "email")?);
+    {
+        let st = api.hub.lock();
+        tasks::set_profile(st.store.connection(), &actor.user_id, name.as_deref(), email.as_deref())?;
+        api.hub.profile_changed(&st, &actor.user_id);
+    }
+    me(api, actor)
 }
 
 /// A token for the caller's own person (`write` only if the caller itself writes).

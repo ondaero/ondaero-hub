@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+//! The hub's mail through the host's SMTP (`ONDAERO_HUB_SMTP_*`), off unless set: workspace invitations
+//! (docs/workspace-email.md), invitations of new people and sign-in codes. Messages go to a small queue and are
+//! sent in the background; nothing logs an address, a code or a message.
 use crate::hub::Hub;
 use lettre::{
     AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor, message::Mailbox,
@@ -48,18 +51,29 @@ pub fn install(hub: &Hub, plain: bool) -> Result<(), &'static str> {
     let timeout = Duration::from_secs(15);
     let transport = config.timeout(Some(timeout)).build();
     let (tx, mut rx) = mpsc::channel::<Message>(32);
-    if !hub.set_invite_mail_sink(Arc::new(move |address,code| {
-        let Ok(to)=address.parse() else { return false; };
-        let Ok(message)=Message::builder().to(to).from(from.clone()).subject("Ondaero workspace invitation")
-          .body(format!("Open Team in your paired Ondaero app and enter the one-time workspace invitation code:\n\n{code}\n\nIt expires in 7 days. Do not forward it. If unexpected, ignore this email.")) else { return false; };
+    // A message to the queue: whether it was taken.
+    let queue = Arc::new(move |to: &str, subject: &str, text: String| {
+        let Ok(to) = to.parse() else { return false };
+        let Ok(message) = Message::builder().to(to).from(from.clone()).subject(subject).body(text) else {
+            return false;
+        };
         tx.try_send(message).is_ok()
-    })) { return Err("SMTP invite provider already configured"); }
+    });
+    let invites = Arc::clone(&queue);
+    if !hub.set_invite_mail_sink(Arc::new(move |address, code| {
+        invites(address, "Ondaero workspace invitation", format!("Open Team in your paired Ondaero app and enter the one-time workspace invitation code:\n\n{code}\n\nIt expires in 7 days. Do not forward it. If unexpected, ignore this email."))
+    })) {
+        return Err("SMTP invite provider already configured");
+    }
+    if !hub.set_mail_sink(Arc::new(move |to, subject, text| queue(to, subject, text.to_string()))) {
+        return Err("SMTP mail already configured");
+    }
     tokio::spawn(async move {
         while let Some(message) = rx.recv().await {
             match tokio::time::timeout(timeout, transport.send(message)).await {
                 Ok(Ok(_)) => (),
-                Ok(Err(_)) => tracing::warn!("workspace invite email rejected by SMTP transport"),
-                Err(_) => tracing::warn!("workspace invite email transport timed out"),
+                Ok(Err(_)) => tracing::warn!("an e-mail was rejected by the SMTP transport"),
+                Err(_) => tracing::warn!("the SMTP transport timed out"),
             }
         }
     });

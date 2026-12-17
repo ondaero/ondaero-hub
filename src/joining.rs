@@ -25,9 +25,25 @@ pub const JOIN_SECONDS: u64 = 300;
 pub const TRIES: usize = 10;
 pub const TRIES_SECONDS: u64 = 600;
 
+/// A code mailed for signing in (`XXXX-XXXX` as shown): eight letters.
+pub const EMAIL_CODE_LENGTH: usize = 8;
+/// An e-mailed sign-in code lasts this long.
+pub const EMAIL_CODE_SECONDS: u64 = 15 * 60;
+/// The setup code of a hub with no devices lasts this long from when it was made.
+pub const SETUP_CODE_MS: i64 = 24 * 3600 * 1000;
+/// E-mailed codes asked for one address in an hour, and from one network address.
+pub const EMAIL_CODES_PER_ADDRESS: usize = 3;
+pub const EMAIL_CODES_PER_IP: usize = 10;
+pub const EMAIL_CODES_SECONDS: u64 = 3600;
+
 pub fn new_code() -> String {
+    code_of(CODE_LENGTH)
+}
+
+/// `length` letters of `ALPHABET`.
+pub fn code_of(length: usize) -> String {
     // 32 letters: a byte's low five bits pick one without bias.
-    crate::random::bytes(CODE_LENGTH)
+    crate::random::bytes(length)
         .iter()
         .map(|byte| ALPHABET[usize::from(byte & 31)] as char)
         .collect()
@@ -61,13 +77,23 @@ pub fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && std::hint::black_box(differ) == 0
 }
 
+/// What a code lets its holder do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Grant {
+    /// The setup code of a hub with no devices: its first device comes in at once, an owner, as the first person.
+    Setup,
+    /// An owner device's invite: that device (or another owner) says yes.
+    Asked(String),
+    /// A code e-mailed to a person: their new device comes in at once, as theirs.
+    Person(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct Invite {
     pub code: String,
-    /// The device that asked for it (it says yes), or `None` for the hub's own first code.
-    pub by: Option<String>,
+    pub grant: Grant,
     pub role: String,
-    /// `None`: until it is used (the first code).
+    /// `None`: until it is used.
     pub until: Option<Instant>,
 }
 
@@ -124,6 +150,40 @@ impl Join {
             "check": self.check,
             "expires_in": crate::py::round(left).max(0),
         })
+    }
+}
+
+/// At most `limit` times for one key within `seconds`: e-mailed codes per address and per network address.
+pub struct Window {
+    seen: HashMap<String, Vec<Instant>>,
+    limit: usize,
+    seconds: u64,
+}
+
+impl Window {
+    pub fn new(limit: usize, seconds: u64) -> Window {
+        Window {
+            seen: HashMap::new(),
+            limit,
+            seconds,
+        }
+    }
+
+    /// Counts one more for `key`: `false` (and not counted) if it already had its `limit`.
+    pub fn take(&mut self, key: &str) -> bool {
+        let window = Duration::from_secs(self.seconds);
+        let now = Instant::now();
+        if self.seen.len() > 10_000 {
+            self.seen
+                .retain(|_, times| times.iter().any(|at| now.duration_since(*at) < window));
+        }
+        let times = self.seen.entry(key.to_string()).or_default();
+        times.retain(|at| now.duration_since(*at) < window);
+        if times.len() >= self.limit {
+            return false;
+        }
+        times.push(now);
+        true
     }
 }
 

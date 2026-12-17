@@ -134,7 +134,12 @@
   },
   "paths": {
     "/me": {
-      "get": {"summary": "Who the token is, its scopes, spaces and today's date", "responses": {"200": {"description": "The caller"}, "401": {"$ref": "#/components/responses/Problem"}}}
+      "get": {"summary": "Who the token is (user: {id, name, email}), its scopes, spaces and today's date", "responses": {"200": {"description": "The caller"}, "401": {"$ref": "#/components/responses/Problem"}}},
+      "patch": {
+        "summary": "Changes the caller's own name (1 to 40 characters) or e-mail (\"\" removes it) (tasks:write); their devices hear of it",
+        "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"name": {"type": "string"}, "email": {"type": "string"}}}}}},
+        "responses": {"200": {"description": "The caller, as GET /me"}, "403": {"$ref": "#/components/responses/Problem"}, "409": {"$ref": "#/components/responses/Problem"}, "422": {"$ref": "#/components/responses/Problem"}}
+      }
     },
     "/people": {
       "get": {"summary": "Everyone on this hub (to put in a space)", "responses": {"200": {"description": "{people: [{id, name}]}"}}}

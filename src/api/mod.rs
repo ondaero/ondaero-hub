@@ -181,6 +181,15 @@ impl Problem {
                 problem.body["error"]["current"] = current.api(&api.hub.config.clock);
                 problem
             }
+            tasks::Error::EmailTaken => {
+                let mut problem = Problem::new(
+                    StatusCode::CONFLICT,
+                    "email_taken",
+                    "another person on this hub has this e-mail",
+                );
+                problem.body["error"]["field"] = json!("email");
+                problem
+            }
             tasks::Error::DefaultList => Problem::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "default_list",

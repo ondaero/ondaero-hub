@@ -233,6 +233,8 @@ pub enum Error {
     KeyReused,
     /// A person's default list (`Tasks`, in their own space) is never deleted.
     DefaultList,
+    /// The e-mail is another person's.
+    EmailTaken,
     Db(rusqlite::Error),
 }
 
@@ -365,10 +367,10 @@ pub fn add_user(db: &Connection, name: &str) -> Result<(String, String, String)>
 }
 
 pub fn users(db: &Connection) -> Result<Vec<Value>> {
-    let mut query = db.prepare("SELECT id, name, created_ms FROM users ORDER BY created_ms, rowid")?;
+    let mut query = db.prepare("SELECT id, name, created_ms, email FROM users ORDER BY created_ms, rowid")?;
     let rows = query.query_map([], |row| {
         Ok(json!({"id": row.get::<_, String>(0)?, "name": row.get::<_, String>(1)?,
-                  "created_ms": row.get::<_, i64>(2)?}))
+                  "created_ms": row.get::<_, i64>(2)?, "email": row.get::<_, Option<String>>(3)?}))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -403,7 +405,7 @@ pub fn team_of(db: &Connection, user: &str) -> Result<Value> {
         }
     }
     Ok(json!({
-        "me": {"person_id": user, "name": user_name(db, user)?.unwrap_or_default()},
+        "me": me_wire(db, user)?,
         "spaces": spaces.iter().map(|(id, name, role)| json!({"id": id, "name": name, "role": role.name()}))
             .collect::<Vec<_>>(),
         "members": members,
@@ -752,6 +754,257 @@ pub fn people(db: &Connection) -> Result<Vec<Value>> {
         Ok(json!({"id": row.get::<_, String>(0)?, "name": row.get::<_, String>(1)?}))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+// A person's own profile: name and e-mail
+
+/// The longest name a person may give themselves.
+pub const PERSON_NAME_MAX: usize = 40;
+
+/// A person's name as they give it: trimmed, 1 to 40 characters, no control characters.
+pub fn person_name(text: &str) -> Result<String> {
+    let name = text.trim();
+    let count = name.chars().count();
+    if count == 0 || count > PERSON_NAME_MAX || name.chars().any(char::is_control) {
+        return Err(invalid("name", "from 1 to 40 characters"));
+    }
+    Ok(name.to_string())
+}
+
+/// An e-mail address that passes a basic check, all in lower case; `None` if it does not.
+pub fn clean_email(text: &str) -> Option<String> {
+    invite_mail_address(text).map(|address| address.to_lowercase())
+}
+
+/// Who a person is, to themselves: `{person_id, name, email}` (the welcome's `me`).
+pub fn me_wire(db: &Connection, person: &str) -> Result<Value> {
+    let (name, email) = db
+        .query_row("SELECT name, email FROM users WHERE id = ?", [person], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .optional()?
+        .unwrap_or_default();
+    Ok(json!({"person_id": person, "name": name, "email": email}))
+}
+
+/// The person whose e-mail this is (any case).
+pub fn person_by_email(db: &Connection, email: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT id FROM users WHERE lower(email) = lower(?) LIMIT 1",
+            [email],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Changes a person's name and e-mail (`None`: as it is; an e-mail of `""` removes it): who they are now. A name
+/// or an address that does not pass is `invalid`; an address of someone else's is `EmailTaken`.
+pub fn set_profile(db: &Connection, person: &str, name: Option<&str>, email: Option<&str>) -> Result<Value> {
+    let name = name.map(person_name).transpose()?;
+    let email = match email.map(str::trim) {
+        None => None,
+        Some("") => Some(None),
+        Some(text) => Some(Some(
+            clean_email(text).ok_or_else(|| invalid("email", "not an e-mail address"))?,
+        )),
+    };
+    if user_name(db, person)?.is_none() {
+        return Err(Error::NotFound("person"));
+    }
+    if let Some(Some(email)) = &email
+        && person_by_email(db, email)?.is_some_and(|other| other != person)
+    {
+        return Err(Error::EmailTaken);
+    }
+    // The e-mail first: it is the one that may be refused, and then nothing has changed (no transaction of its own,
+    // so it may run in a caller's).
+    if let Some(email) = &email {
+        db.execute("UPDATE users SET email = ? WHERE id = ?", params![email, person])
+            .map_err(taken)?;
+    }
+    if let Some(name) = &name {
+        db.execute("UPDATE users SET name = ? WHERE id = ?", params![name, person])?;
+    }
+    me_wire(db, person)
+}
+
+/// A unique index refusing the row: the e-mail is someone else's.
+fn taken(error: rusqlite::Error) -> Error {
+    match error.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::ConstraintViolation) => Error::EmailTaken,
+        _ => Error::Db(error),
+    }
+}
+
+/// Whether the person owns the hub: its first person ("Owner"), or anyone with an owner device.
+pub fn owns_hub(db: &Connection, person: &str) -> Result<bool> {
+    Ok(db
+        .query_row(
+            "SELECT 1 WHERE ? = (SELECT id FROM users ORDER BY created_ms, rowid LIMIT 1) \
+             OR EXISTS (SELECT 1 FROM devices WHERE user_id = ?1 AND role = 'owner')",
+            [person],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+// Invitations of new people: a code that brings a new person's first device in at once
+
+/// A person invite lasts this long.
+pub const PERSON_INVITE_MS: i64 = 7 * 24 * 3600 * 1000;
+
+/// A pending person invite, as hub owners list it (never its code).
+fn person_invite_wire(row: &Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": row.get::<_, String>("id")?,
+        "name": row.get::<_, String>("name")?,
+        "email": row.get::<_, Option<String>>("email")?,
+        "space_id": row.get::<_, Option<String>>("space_id")?,
+        "space_name": row.get::<_, Option<String>>("space_name")?,
+        "role": row.get::<_, String>("role")?,
+        "invited_by": row.get::<_, String>("invited_by")?,
+        "expires_ms": row.get::<_, i64>("expires_ms")?,
+    }))
+}
+
+/// Who a new person will be, as an invite names them.
+pub struct NewPerson {
+    pub name: String,
+    pub email: Option<String>,
+    pub space: Option<String>,
+    pub role: String,
+}
+
+/// Checks a person invite's fields as they came (`name`, `email`?, `space_id`?, `role`?) and whether `actor` may
+/// make it: a hub owner's device, or (with `space_id`) the space's owner.
+pub fn new_person(db: &Connection, actor: &Actor, hub_owner: bool, fields: &Object) -> Result<NewPerson> {
+    let text = |key: &str| match fields.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.as_str())),
+        Some(_) => Err(invalid(key, "a string")),
+    };
+    let name = person_name(text("name")?.unwrap_or(""))?;
+    let email = match text("email")?.map(str::trim) {
+        None | Some("") => None,
+        Some(email) => Some(clean_email(email).ok_or_else(|| invalid("email", "not an e-mail address"))?),
+    };
+    let space = text("space_id")?.filter(|space| !space.is_empty()).map(str::to_string);
+    let role = text("role")?.unwrap_or("editor").to_string();
+    if !matches!(role.as_str(), "editor" | "viewer") {
+        return Err(invalid("role", "editor or viewer"));
+    }
+    match &space {
+        Some(space) => owns(db, actor, space)?,
+        None if !hub_owner => return Err(Error::Forbidden("only a hub owner invites people".into())),
+        None => {}
+    }
+    if let Some(email) = &email
+        && person_by_email(db, email)?.is_some()
+    {
+        return Err(Error::EmailTaken);
+    }
+    Ok(NewPerson {
+        name,
+        email,
+        space,
+        role,
+    })
+}
+
+/// Keeps a person invite, found later by the SHA-256 of its proof: `{id, expires_ms}`.
+pub fn add_person_invite(db: &Connection, actor: &Actor, new: &NewPerson, proof_hash: &str) -> Result<Value> {
+    let now = now_ms();
+    db.execute("DELETE FROM person_invites WHERE expires_ms <= ?", [now])?;
+    let id = crate::random::id();
+    let expires_ms = now + PERSON_INVITE_MS;
+    db.execute(
+        "INSERT INTO person_invites (id, proof_hash, name, email, space_id, role, invited_by, created_ms, expires_ms) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params![
+            id,
+            proof_hash,
+            new.name,
+            new.email,
+            new.space,
+            new.role,
+            actor.user_id,
+            now,
+            expires_ms
+        ],
+    )?;
+    Ok(json!({"id": id, "expires_ms": expires_ms}))
+}
+
+/// The pending person invites: all of them to a hub owner, else those the person made.
+pub fn person_invites(db: &Connection, actor: &Actor, hub_owner: bool) -> Result<Vec<Value>> {
+    let mut query = db.prepare(
+        "SELECT i.*, s.name AS space_name FROM person_invites i LEFT JOIN spaces s ON s.id = i.space_id \
+         WHERE i.expires_ms > ? AND (? OR i.invited_by = ?) ORDER BY i.created_ms, i.id",
+    )?;
+    Ok(query
+        .query_map(params![now_ms(), hub_owner, actor.user_id], person_invite_wire)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Revokes a person invite: a hub owner any, anyone else only their own (others are not found).
+pub fn revoke_person_invite(db: &Connection, actor: &Actor, hub_owner: bool, id: &str) -> Result<()> {
+    let gone = db.execute(
+        "DELETE FROM person_invites WHERE id = ? AND (? OR invited_by = ?)",
+        params![id, hub_owner, actor.user_id],
+    )?;
+    if gone == 0 {
+        return Err(Error::NotFound("invite"));
+    }
+    Ok(())
+}
+
+/// Uses up the live person invite whose proof hashes to `proof_hash`: the new person (with a space and a list of
+/// their own, and their e-mail unless someone took it meanwhile), and the space it puts them in, if its inviter
+/// still owns it. `None`: no such invite.
+pub fn take_person_invite(db: &Connection, proof_hash: &str) -> Result<Option<(String, Option<String>)>> {
+    let tx = db.unchecked_transaction()?;
+    let found = tx
+        .query_row(
+            "SELECT id, name, email, space_id, role, invited_by FROM person_invites \
+             WHERE proof_hash = ? AND expires_ms > ?",
+            params![proof_hash, now_ms()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, name, email, space, role, by)) = found else {
+        return Ok(None);
+    };
+    tx.execute("DELETE FROM person_invites WHERE id = ?", [&id])?;
+    let (person, _, _) = add_user(&tx, &name)?;
+    if let Some(email) = &email
+        && person_by_email(&tx, email)?.is_none()
+    {
+        tx.execute("UPDATE users SET email = ? WHERE id = ?", params![email, person])?;
+    }
+    let space = match space {
+        Some(space) if self::role(&tx, &by, &space)? == Some(Role::Owner) => {
+            tx.execute(
+                "INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, ?) \
+                 ON CONFLICT(space_id, user_id) DO NOTHING",
+                params![space, person, role],
+            )?;
+            Some(space)
+        }
+        _ => None,
+    };
+    tx.commit()?;
+    Ok(Some((person, space)))
 }
 
 // Lists
