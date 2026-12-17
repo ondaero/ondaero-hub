@@ -613,6 +613,10 @@ impl Hub {
                     self.task(&mut st, &device, &message);
                     None
                 }
+                "team" => {
+                    self.team(&st, &device, &message);
+                    None
+                }
                 "comment" => {
                     self.comment(&st, &device, &message);
                     None
@@ -665,6 +669,66 @@ impl Hub {
     }
 
     /// A command from `device` to others; `Some((name, sent))` when the first hub's phone is still to be asked.
+    fn team(&self, st: &State, device: &Device, message: &Object) {
+        let Some(request_id) = message
+            .get("request_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && id.len() <= 128)
+        else {
+            return;
+        };
+        let op = message.get("op").and_then(Value::as_str).unwrap_or("");
+        let actor = tasks::device_actor(&device.user_id);
+        let db = st.store.connection();
+        let field = |key| {
+            message
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty() && id.len() <= 400)
+                .ok_or_else(|| tasks::invalid(key, "a non-empty string is needed"))
+        };
+        let result: tasks::Result<Value> = (|| match op {
+            "space_create" => {
+                let (space, list) = tasks::create_space(db, &actor, field("name")?)?;
+                self.member_put(st, &space, &actor.user_id, true);
+                Ok(json!({"space_id": space, "list": list.wire()}))
+            }
+            "invite_create" => {
+                let person = field("person_id")?;
+                let invite = tasks::create_space_invite(db, &actor, field("space_id")?, person, field("role")?)?;
+                self.send_users(st, &[person.to_string()], &json!({"t":"team_invites_changed"}));
+                Ok(invite)
+            }
+            "invites_list" => Ok(json!(tasks::space_invites(db, &actor)?)),
+            "invite_accept" => {
+                let (space, joined) = tasks::accept_space_invite(db, &actor, field("invite_id")?)?;
+                if joined {
+                    self.member_put(st, &space, &actor.user_id, true);
+                }
+                self.send_users(st, &[actor.user_id.clone()], &json!({"t":"team_invites_changed"}));
+                Ok(json!({"space_id": space, "joined": joined}))
+            }
+            "invite_revoke" => {
+                tasks::revoke_space_invite(db, &actor, field("invite_id")?)?;
+                Ok(json!({}))
+            }
+            _ => Err(tasks::invalid("op", "unsupported team operation")),
+        })();
+        let reply = match result {
+            Ok(result) => json!({"t":"team_result","request_id":request_id,"op":op,"ok":true,"result":result}),
+            Err(error) => {
+                let code = match error {
+                    tasks::Error::NotFound(_) => "not_found",
+                    tasks::Error::Scope | tasks::Error::Forbidden(_) => "forbidden",
+                    tasks::Error::Invalid { .. } => "invalid",
+                    _ => "internal",
+                };
+                json!({"t":"team_result","request_id":request_id,"op":op,"ok":false,"error":code})
+            }
+        };
+        self.send_device(st, &device.id, &reply);
+    }
+
     fn command(self: &Arc<Self>, st: &mut State, device: &Device, message: &Object) -> Option<(String, usize)> {
         let name = py::text_of(message, "name", "");
         let args = match message.get("args") {

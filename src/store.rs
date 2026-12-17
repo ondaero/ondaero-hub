@@ -267,7 +267,7 @@ impl Store {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 3] = [
+const MIGRATIONS: [&str; 4] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -372,6 +372,19 @@ const MIGRATIONS: [&str; 3] = [
         deleted INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX comments_task ON comments (task_id);
+    ",
+    // 4: invitations are addressed to an existing Hub person.
+    "
+    CREATE TABLE space_invites (
+        id TEXT PRIMARY KEY,
+        space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+        person_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        invited_by TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK(role IN ('editor','viewer')),
+        expires_ms INTEGER NOT NULL,
+        UNIQUE(space_id, person_id)
+    );
+    CREATE INDEX space_invites_person ON space_invites(person_id);
     ",
 ];
 

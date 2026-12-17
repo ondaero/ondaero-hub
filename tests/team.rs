@@ -491,3 +491,31 @@ async fn comments_are_told_to_the_space_and_kept() {
         (json!([]), json!("not_found"))
     );
 }
+
+
+#[tokio::test]
+async fn team_invites_use_the_authenticated_device_user() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let teammate = person(&hub, "Teammate");
+    let outsider = person(&hub, "Outsider");
+    let (mut pc, _, _) = device_of(&hub, "PC", None).await;
+    let (mut phone, _, _) = device_of(&hub, "Phone", Some(&teammate)).await;
+    let (mut other, _, _) = device_of(&hub, "Other", Some(&outsider)).await;
+    pc.send(json!({"t":"team","op":"space_create","request_id":"c","name":"Project"})).await;
+    let created = pc.next_of("team_result").await;
+    assert_eq!(created["request_id"], "c");
+    assert_eq!(created["ok"], true);
+    let space = &created["result"]["space_id"];
+    pc.send(json!({"t":"team","op":"invite_create","request_id":"i","space_id":space,
+                   "person_id":teammate,"role":"editor"})).await;
+    let invited = pc.next_of("team_result").await;
+    assert_eq!(invited["ok"], true);
+    let id = &invited["result"]["id"];
+    other.send(json!({"t":"team","op":"invite_accept","request_id":"f","invite_id":id})).await;
+    assert_eq!(other.next_of("team_result").await["error"],"not_found");
+    phone.send(json!({"t":"team","op":"invites_list","request_id":"l"})).await;
+    let listed = phone.next_of("team_result").await;
+    assert_eq!(&listed["result"][0]["id"],id);
+    phone.send(json!({"t":"team","op":"invite_accept","request_id":"a","invite_id":id})).await;
+    assert_eq!(phone.next_of("team_result").await["result"]["joined"],true);
+}

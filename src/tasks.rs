@@ -473,6 +473,101 @@ pub fn set_member(db: &Connection, actor: &Actor, space: &str, person: &str, rol
     Ok(before.is_none())
 }
 
+const SPACE_INVITE_MS: i64 = 7 * 24 * 3600 * 1000;
+
+fn space_invite_wire(row: &Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": row.get::<_, String>(0)?, "space_id": row.get::<_, String>(1)?,
+        "person_id": row.get::<_, String>(2)?, "invited_by": row.get::<_, String>(3)?,
+        "role": row.get::<_, String>(4)?, "expires_ms": row.get::<_, i64>(5)?,
+        "space_name": row.get::<_, String>(6)?,
+    }))
+}
+
+/// Invite a registered person, without changing membership until they accept.
+pub fn create_space_invite(
+    db: &Connection,
+    actor: &Actor,
+    space: &str,
+    person: &str,
+    role_name: &str,
+) -> Result<Value> {
+    owns(db, actor, space)?;
+    if !matches!(role_name, "editor" | "viewer") {
+        return Err(invalid("role", "editor or viewer"));
+    }
+    if user_name(db, person)?.is_none() {
+        return Err(Error::NotFound("person"));
+    }
+    if role(db, person, space)?.is_some() {
+        return Err(invalid("person_id", "already a space member"));
+    }
+    let id = crate::random::id();
+    let expires_ms = now_ms() + SPACE_INVITE_MS;
+    db.execute(
+        "INSERT INTO space_invites (id, space_id, person_id, invited_by, role, expires_ms)
+         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(space_id, person_id) DO UPDATE SET
+         id=excluded.id, invited_by=excluded.invited_by, role=excluded.role, expires_ms=excluded.expires_ms",
+        params![id, space, person, actor.user_id, role_name, expires_ms],
+    )?;
+    Ok(db.query_row(
+        "SELECT i.id, i.space_id, i.person_id, i.invited_by, i.role, i.expires_ms, s.name
+           FROM space_invites i JOIN spaces s ON s.id=i.space_id WHERE i.id=?",
+        [id],
+        space_invite_wire,
+    )?)
+}
+
+/// Only invitations addressed to this person, issued by a current owner.
+pub fn space_invites(db: &Connection, actor: &Actor) -> Result<Vec<Value>> {
+    let mut query = db.prepare(
+        "SELECT i.id, i.space_id, i.person_id, i.invited_by, i.role, i.expires_ms, s.name
+         FROM space_invites i JOIN spaces s ON s.id=i.space_id
+         JOIN space_members m ON m.space_id=i.space_id AND m.user_id=i.invited_by AND m.role='owner'
+         WHERE i.person_id=? AND i.expires_ms>? ORDER BY i.expires_ms, i.id",
+    )?;
+    Ok(query
+        .query_map(params![actor.user_id, now_ms()], space_invite_wire)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Consume a live invitation atomically; never overwrite a role assigned since issuance.
+pub fn accept_space_invite(db: &Connection, actor: &Actor, id: &str) -> Result<(String, bool)> {
+    if !actor.write {
+        return Err(Error::Scope);
+    }
+    let tx = db.unchecked_transaction()?;
+    let (space, new_role): (String, String) = tx
+        .query_row(
+            "SELECT i.space_id, i.role FROM space_invites i JOIN space_members m
+         ON m.space_id=i.space_id AND m.user_id=i.invited_by AND m.role='owner'
+         WHERE i.id=? AND i.person_id=? AND i.expires_ms>?",
+            params![id, actor.user_id, now_ms()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or(Error::NotFound("invite"))?;
+    let new = tx.execute(
+        "INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, ?)
+         ON CONFLICT(space_id, user_id) DO NOTHING",
+        params![space, actor.user_id, new_role],
+    )? > 0;
+    tx.execute("DELETE FROM space_invites WHERE id=?", [id])?;
+    tx.commit()?;
+    Ok((space, new))
+}
+
+/// Revoke a pending invitation as a current owner.
+pub fn revoke_space_invite(db: &Connection, actor: &Actor, id: &str) -> Result<()> {
+    let space: String = db
+        .query_row("SELECT space_id FROM space_invites WHERE id=?", [id], |row| row.get(0))
+        .optional()?
+        .ok_or(Error::NotFound("invite"))?;
+    owns(db, actor, &space)?;
+    db.execute("DELETE FROM space_invites WHERE id=?", [id])?;
+    Ok(())
+}
+
 /// Takes a person out of a space (an owner does it, or they leave): the tasks that had them assigned, as they
 /// are now.
 pub fn remove_member(db: &Connection, actor: &Actor, space: &str, person: &str) -> Result<Vec<Task>> {
@@ -1849,7 +1944,13 @@ pub fn device_list_put(db: &Connection, user: &str, put: &Object) -> Result<Opti
         .optional()?;
     if let Some((mut list, gone)) = kept {
         // Someone else's list, one only viewed, a deleted one, or an older change: dropped, and not told why.
-        if gone || !writes(&list.space_id)? || list.updated_ms >= updated {
+        if gone
+            || !writes(&list.space_id)?
+            || list.updated_ms >= updated
+            || put
+                .get("space_id")
+                .is_some_and(|space| space.as_str() != Some(list.space_id.as_str()))
+        {
             return Ok(None);
         }
         list.name = name;
@@ -1861,9 +1962,10 @@ pub fn device_list_put(db: &Connection, user: &str, put: &Object) -> Result<Opti
         )?;
         return Ok(Some(list));
     }
-    let space = match put.get("space_id").and_then(Value::as_str) {
-        Some(space) if writes(space)? => space.to_string(),
-        _ => default_list(db, user)?.space_id,
+    let space = match put.get("space_id") {
+        Some(Value::String(space)) if writes(space)? => space.clone(),
+        Some(_) => return Ok(None),
+        None => default_list(db, user)?.space_id,
     };
     let position = match position {
         Some(position) => position,
@@ -1967,7 +2069,7 @@ pub fn remove_attachment(db: &Connection, user: &str, id: &str) -> Result<Change
 }
 
 /// A device acts for its person, reading and writing.
-fn device_actor(user: &str) -> Actor {
+pub(crate) fn device_actor(user: &str) -> Actor {
     Actor {
         user_id: user.into(),
         write: true,
