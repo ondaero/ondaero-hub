@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 ";
 pub const KINDS: [&str; 4] = ["phone", "windows", "gnome", "other"];
+/// A browser, signed in to a cloud hub from the web app (a self-hosted hub keeps it as `other`).
+pub const WEB: &str = "web";
 /// An owner invites, lets in and removes devices; a member uses what is shared and may leave.
 pub const ROLES: [&str; 2] = ["owner", "member"];
 /// A change stamped further ahead than this is taken as now: a clock running fast must not lock a task forever.
@@ -95,6 +97,8 @@ impl Device {
 
 pub struct Store {
     db: Connection,
+    /// A cloud hub's: its devices may be browsers (kind `web`).
+    cloud: bool,
 }
 
 pub type Result<T> = rusqlite::Result<T>;
@@ -130,7 +134,10 @@ impl Store {
         if mode == crate::config::Mode::SelfHost {
             adopt(&db)?;
         }
-        Ok(Store { db })
+        Ok(Store {
+            db,
+            cloud: mode == crate::config::Mode::Cloud,
+        })
     }
 
     /// The connection, for the parts that keep their own tables here (`tasks`, `api`).
@@ -154,7 +161,12 @@ impl Store {
         let device = Device {
             id: hex::encode(crate::random::bytes(6)),
             name: if name.is_empty() { "Device".into() } else { name },
-            kind: if KINDS.contains(&kind) { kind } else { "other" }.into(),
+            kind: if KINDS.contains(&kind) || (self.cloud && kind == WEB) {
+                kind
+            } else {
+                "other"
+            }
+            .into(),
             role: if ROLES.contains(&role) { role } else { "member" }.into(),
             platform: py::clean(platform, 60),
             app_version: py::clean(app_version, 20),

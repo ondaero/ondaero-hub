@@ -195,7 +195,7 @@ role if the inviter still owns it. Owners get `device_signed_in` with `"via": "i
 `person_invites_list` (`[{id, name, email, space_id, space_name, role, invited_by, expires_ms}]`, never the code)
 and `person_invite_revoke` `{"invite_id"}`: a hub owner's device sees and revokes all, anyone else their own.
 
-`kind`: `phone`, `windows`, `gnome`, `other`. `platform`: free text such as `Android 16` or `Windows 11 24H2`.
+`kind`: `phone`, `windows`, `gnome`, `other`, and on a cloud hub `web` (a browser; a self-hosted hub keeps it as `other`). `platform`: free text such as `Android 16` or `Windows 11 24H2`.
 
 ## Devices and roles
 

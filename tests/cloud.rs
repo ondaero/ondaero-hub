@@ -1922,3 +1922,81 @@ async fn no_route_reaches_another_account() {
         200
     );
 }
+
+// The web app: a browser is a device of kind `web`
+
+#[tokio::test]
+async fn a_browser_signs_in_as_a_web_device_and_waits_for_a_yes_like_any() {
+    let hub = TestHub::start_cloud().await;
+    let inbox = mail_on(&hub);
+    let first = email_signin(
+        &hub,
+        &inbox,
+        "w@example.test",
+        json!({"kind": "web", "name": "Firefox on Linux"}),
+    )
+    .await;
+    assert_eq!(first.status, 200, "{}", first.text());
+    let first = first.json();
+    assert_eq!(
+        (first["status"].clone(), first["device"]["kind"].clone()),
+        (json!("approved"), json!("web"))
+    );
+    let client = hub.client();
+    let token = first["token"].as_str().unwrap().to_string();
+    let (mut ws, _) = client.connect_ws(&token).await;
+    let waiting = email_signin(
+        &hub,
+        &inbox,
+        "w@example.test",
+        json!({"kind": "web", "name": "Chrome on Windows"}),
+    )
+    .await;
+    let waiting = waiting.json();
+    assert_eq!(
+        waiting["status"], "pending",
+        "a new browser of an account with devices waits too"
+    );
+    let request = ws.next_of("join_request").await;
+    assert_eq!(request["kind"], "web", "{request}");
+    let join = waiting["join"].as_str().unwrap();
+    let allowed = client
+        .post(&format!("/v1/joins/{join}"), Some(&token), json!({"allow": true}))
+        .await;
+    assert_eq!(allowed.status, 200, "{}", allowed.text());
+    let devices = client.get("/v1/devices", Some(&token)).await.json();
+    let listed: Vec<(String, String)> = devices["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|device| {
+            (
+                device["name"].as_str().unwrap().into(),
+                device["kind"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    assert!(
+        listed.contains(&("Chrome on Windows".into(), "web".into())),
+        "{listed:?}"
+    );
+    assert!(
+        listed.contains(&("Firefox on Linux".into(), "web".into())),
+        "{listed:?}"
+    );
+}
+
+#[test]
+fn a_self_hosted_hub_keeps_a_web_device_as_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ondaero_hub::store::Store::open(&dir.path().join("sync.db")).unwrap();
+    let (device, _) = store.add_device("Browser", "web", "owner", "", "", None).unwrap();
+    assert_eq!(device.kind, "other");
+    let store =
+        ondaero_hub::store::Store::open_in(&dir.path().join("cloud.db"), ondaero_hub::config::Mode::Cloud).unwrap();
+    let person = ondaero_hub::tasks::add_user(store.connection(), "W").unwrap().0;
+    let (device, _) = store
+        .add_device("Browser", "web", "owner", "", "", Some(&person))
+        .unwrap();
+    assert_eq!(device.kind, "web");
+}
