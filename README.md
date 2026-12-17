@@ -121,6 +121,35 @@ All optional, as environment variables:
 
 `ISLE_HUB_*`, the names from before Ondaero, still work. The SMTP and assistant settings are read only under `ONDAERO_HUB_*`.
 
+### A cloud hub
+
+`ONDAERO_HUB_MODE=cloud` runs the hub as a public service: accounts by e-mail, each seeing only its own devices
+and spaces ([docs/protocol.md](docs/protocol.md#a-cloud-hub)). It is meant for a hosting platform: plain HTTP on
+one port behind the platform's HTTPS proxy, mail required, no discovery, no setup code, no hub owner, no MCP or
+OAuth yet. A database keeps the mode it was first started in (`kv` `hub_mode`): a self-hosted hub's database
+with devices does not start as a cloud one unless `ondaero-hub --force-mode` is given once.
+
+| Variable | Default | |
+|---|---|---|
+| `ONDAERO_HUB_MODE` | `selfhost` | `cloud` for a cloud hub |
+| `ONDAERO_HUB_PUBLIC_URL` | — | required: the hub's `https://` address |
+| `ONDAERO_HUB_HTTP_PORT` | `8080` | the one plain port: devices, the socket and REST |
+| `ONDAERO_HUB_SMTP_HOST`, `…_FROM`, … | — | required: codes go by e-mail. `ONDAERO_HUB_SMTP_PASSWORD` may hold the password instead of `…_PASSWORD_FILE` |
+| `ONDAERO_HUB_SIGNUP` | `closed` | `open` lets new addresses make accounts |
+| `ONDAERO_HUB_TRUSTED_PROXIES` | none | the proxy's addresses (CIDRs, comma-separated): `X-Forwarded-For` is believed only from them, for the limits per client |
+| `ONDAERO_HUB_ACCOUNT_STORAGE` | `1073741824` | bytes of files and attachments per account |
+| `ONDAERO_HUB_FILE_MAX` | `26214400` | bytes of one file |
+| `ONDAERO_HUB_ACCOUNT_DEVICES` | `10` | devices per account |
+| `ONDAERO_HUB_ADMIN_TOKEN` | none | at least 24 characters: turns on the operator's listener |
+| `ONDAERO_HUB_ADMIN_PORT` | `47809` | the operator's listener, on 127.0.0.1 only; `0` turns it off |
+| `ONDAERO_HUB_TZ` | `UTC` | |
+
+`ONDAERO_HUB_TOKEN_FILE` and `ONDAERO_HUB_PLAIN` (protocol 1) are refused in cloud mode. The operator works
+through the running hub with the same `ONDAERO_HUB_ADMIN_TOKEN` in the environment: `ondaero-hub admin stats`,
+`admin account find EMAIL`, `admin account show|disable|enable|delete|export ID`, `admin device remove ID`. They
+answer with ids and counts (an export with the account's data, for the account); the log never holds codes,
+tokens or what people wrote.
+
 ## People, spaces and tasks
 
 A **person** has a name, an optional e-mail and devices. There are no passwords. A device belongs to the person

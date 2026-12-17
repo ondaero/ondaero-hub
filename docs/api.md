@@ -28,6 +28,22 @@ It speaks plain HTTP. For anything other than this computer, put a reverse proxy
 front (Caddy, nginx, a Cloudflare Tunnel), keep `API_BIND=127.0.0.1`, and set `PUBLIC_URL` to the proxy's
 `https://` address. Do not open the plain port to a network.
 
+### On a cloud hub
+
+A cloud hub (`ONDAERO_HUB_MODE=cloud`, see `docs/protocol.md`) serves REST on its one public port, next to the
+devices' requests, at `ONDAERO_HUB_PUBLIC_URL`; there is no separate API listener. It serves **no MCP and no
+OAuth** for now: `/mcp`, `/oauth/*` and `/.well-known/oauth-*` are 404 there, and `ondaero-hub signin-code`
+refuses a cloud database. API tokens made on a device (`POST /api/v1/tokens`) work as anywhere.
+
+What an account reaches is its own: `GET /api/v1/people` lists only the caller and the people they share a space
+with; a task, list, space, invite, token or attachment of another account answers as an unknown one.
+`PATCH /api/v1/me` `{"email"}` answers the caller with `"pending": "email"` and mails a code to the new address;
+`{"email_code"}` with that code makes it theirs (422 `email` if someone else has it by then).
+
+`GET /api/v1/me/export`, with a device's token only (403 for an API token): everything the caller can read,
+`{me, exported_ms, spaces, lists, tasks, comments, plan, attachments: [{id, task_id, name, size, url}]}`; each
+attachment is fetched at its `url` with the same token.
+
 ## The model
 
 - A **person** (user) has a name, an optional e-mail (unique on the hub), devices and tokens. A hub that existed

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Cloud mode (`ONDAERO_HUB_MODE=cloud`), a hub run as a public service: accounts by six-digit e-mail codes (sign-up
+  closed unless `ONDAERO_HUB_SIGNUP=open`); a new device of an account needs the code and a yes from one of the
+  account's devices (or a second code a day later); every sign-in is mailed. Each account sees only its own
+  devices, settings, timer and focus log, and only the people it shares a space with. Plain HTTP on one port
+  behind trusted proxies, no discovery, setup, hub owner, MCP or OAuth. Verified e-mail changes, per-account
+  storage (1 GB, 25 MB a file, 10 devices), account deletion and export, and an operator listener on 127.0.0.1
+  with `ondaero-hub admin`. Migration 10. A database keeps its mode (`--force-mode` to change it). A
+  self-hosted hub works as before. See the README and `docs/protocol.md`.
 - Teams on the device socket: `team` operations (spaces, invites by person and by email, a person's own My day)
   answered with `team_result`, and `team_plan_changed` and `team_invites_changed`. `welcome.team_capabilities`
   tells a device what this hub offers it (`team`, `personal_plan`, `invite_email`, `assistant_chat`).
