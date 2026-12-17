@@ -640,7 +640,12 @@ async fn another_account_never_hears_a_join_request() {
     let (mut a_ws, _) = client.connect_ws(a["token"].as_str().unwrap()).await;
     let waiting = email_signin(&hub, &inbox, "a@example.test", json!({})).await.json();
     let join = waiting["join"].as_str().unwrap();
-    a_ws.next_of("join_request").await;
+    let request = a_ws.next_of("join_request").await;
+    assert_eq!(
+        request["people"],
+        json!([{"id": a["person_id"], "name": "a"}]),
+        "only the account itself"
+    );
     assert!(
         b_ws.drain(300)
             .await
@@ -959,4 +964,87 @@ async fn nobody_owns_a_cloud_hub() {
     assert_eq!(client.post("/v1/setup", None, json!({})).await.status, 404);
     assert!(hub.hub.first_invite(&mut hub.hub.lock()).is_none());
     assert!(hub.dir.path().join("first-code.txt").metadata().is_err());
+}
+
+// 8: people seen and e-mail changes
+
+#[tokio::test]
+async fn people_and_email_changes_are_scoped() {
+    let hub = TestHub::start_cloud().await;
+    let inbox = mail_on(&hub);
+    let world = world(&hub).await;
+    let client = hub.client();
+    let people = client.get("/api/v1/people", Some(&world.a.tokens[0])).await;
+    assert_eq!(people.status, 200, "{}", people.text());
+    let people = people.json()["people"].to_string();
+    assert!(people.contains(&world.a.person) && people.contains(&world.c.person));
+    assert!(!people.contains(&world.b.person));
+
+    let (mut ws, _) = client.connect_ws(&world.a.tokens[0]).await;
+    // B's address: the same answer as any, and A's e-mail stays as it is.
+    ws.send(json!({"t": "profile", "email": "B@example.test", "request_id": "1"}))
+        .await;
+    let reply = ws.next_of("profile_result").await;
+    assert_eq!(
+        (reply["ok"].clone(), reply["pending"].clone()),
+        (json!(true), json!("email"))
+    );
+    assert_eq!(reply["me"]["email"], "a@example.test");
+    ws.send(json!({"t": "profile", "email": "fresh@example.test", "request_id": "2"}))
+        .await;
+    let fresh = ws.next_of("profile_result").await;
+    let strip = |mut value: Value| {
+        value.as_object_mut().unwrap().remove("request_id");
+        value
+    };
+    assert_eq!(strip(reply), strip(fresh));
+    // Even had A B's mailbox, the address is not A's to take.
+    let b_code = last_code(&inbox, "b@example.test");
+    ws.send(json!({"t": "profile", "email_code": b_code, "request_id": "3"}))
+        .await;
+    let refused = ws.next_of("profile_result").await;
+    assert_eq!(
+        (refused["ok"].clone(), refused["error"].clone()),
+        (json!(false), json!("invalid"))
+    );
+    // The new address's code, from its mailbox: a wrong one first.
+    ws.send(json!({"t": "profile", "email_code": "000000x"})).await;
+    assert_eq!(ws.next_of("profile_result").await["error"], "invalid");
+    let code = last_code(&inbox, "fresh@example.test");
+    ws.send(json!({"t": "profile", "email_code": code})).await;
+    let changed = ws.next_of("profile_result").await;
+    assert_eq!(changed["ok"], true, "{changed}");
+    assert_eq!(changed["me"]["email"], "fresh@example.test");
+    // Never removed.
+    ws.send(json!({"t": "profile", "email": ""})).await;
+    assert_eq!(ws.next_of("profile_result").await["error"], "invalid");
+
+    // The same over REST.
+    let patch = |body: Value| {
+        let client = client.clone();
+        let token = world.a.tokens[0].clone();
+        async move {
+            client
+                .request("PATCH", "/api/v1/me", Some(&token), Some(body.to_string().into_bytes()))
+                .await
+        }
+    };
+    let asked = patch(json!({"email": "rest@example.test", "name": "Ann"})).await;
+    assert_eq!(asked.status, 200, "{}", asked.text());
+    let asked = asked.json();
+    assert_eq!(
+        (asked["pending"].clone(), asked["user"]["email"].clone()),
+        (json!("email"), json!("fresh@example.test"))
+    );
+    assert_eq!(asked["user"]["name"], "Ann");
+    let code = last_code(&inbox, "rest@example.test");
+    let confirmed = patch(json!({"email_code": code})).await.json();
+    assert_eq!(confirmed["user"]["email"], "rest@example.test");
+    assert!(confirmed.get("pending").is_none());
+    let taken = patch(json!({"email": "c@example.test"})).await;
+    assert_eq!(taken.json()["pending"], "email", "no email_taken before the code");
+    let code = last_code(&inbox, "c@example.test");
+    let refused = patch(json!({"email_code": code})).await;
+    assert_eq!(refused.status, 422);
+    assert_eq!(refused.json()["error"]["field"], "email");
 }

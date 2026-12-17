@@ -27,6 +27,15 @@ pub const KEEPALIVE: Duration = Duration::from_secs(25);
 pub const RING_FRESH: Duration = Duration::from_secs(60);
 pub const COMPUTERS: [&str; 3] = ["windows", "gnome", "other"];
 pub const LEGACY_PHONE: &str = "legacy-phone";
+/// How a cloud account's e-mail change went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmailChange {
+    None,
+    /// A code went to the new address.
+    Pending,
+    Changed,
+}
+
 /// What a device may tell the others (the battery is the hub's own business).
 pub const FORWARDED: [&str; 3] = ["note", "call", "mixer"];
 pub const SETTINGS_MAX: usize = 32 * 1024;
@@ -1029,7 +1038,7 @@ impl Hub {
                     None
                 }
                 "profile" => {
-                    self.profile(&st, &device, &message);
+                    self.profile(&mut st, &device, &message);
                     None
                 }
                 "comment" => {
@@ -1282,14 +1291,20 @@ impl Hub {
     }
 
     /// `{"t":"profile"}`: the device's person changes their own name or e-mail; answered with `profile_result`.
-    fn profile(&self, st: &State, device: &Device, message: &Object) {
+    fn profile(&self, st: &mut State, device: &Device, message: &Object) {
         let text = |key: &str| match message.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(text)) => Ok(Some(text.as_str())),
             Some(_) => Err(tasks::invalid(key, "a string")),
         };
+        let mut pending = false;
         let result = text("name").and_then(|name| {
             let email = text("email")?;
+            if self.is_cloud() {
+                let change = self.email_change(st, &device.user_id, email, text("email_code")?)?;
+                pending = change == EmailChange::Pending;
+                return tasks::set_profile(st.store.connection(), &device.user_id, name, None);
+            }
             tasks::set_profile(st.store.connection(), &device.user_id, name, email)
         });
         let changed = result.is_ok();
@@ -1298,6 +1313,7 @@ impl Hub {
             Err(error) => {
                 let code = match error {
                     tasks::Error::EmailTaken => "email_taken",
+                    tasks::Error::Invalid { field, .. } if field == "mail_rate_limit" => "mail_rate_limit",
                     tasks::Error::Invalid { .. } => "invalid",
                     tasks::Error::Db(error) => {
                         tracing::error!("database: {error}");
@@ -1308,6 +1324,9 @@ impl Hub {
                 json!({"t": "profile_result", "ok": false, "error": code})
             }
         };
+        if pending {
+            reply["pending"] = json!("email");
+        }
         if let Some(request_id) = message.get("request_id").and_then(Value::as_str) {
             reply["request_id"] = json!(py::cut(request_id, 128));
         }
@@ -1316,6 +1335,61 @@ impl Hub {
         if changed {
             self.profile_changed(st, &device.user_id);
         }
+    }
+
+    /// A cloud account's e-mail changes only with a code mailed to the new address: `email` asks for one (whoever
+    /// has the address or not, the answer is the same), `code` (as typed) confirms it. An address someone else has
+    /// is refused as `invalid` only once the code is proven, so only the mailbox's owner may learn it. The address
+    /// is the account's: it is never removed.
+    pub fn email_change(
+        &self,
+        st: &mut State,
+        person: &str,
+        email: Option<&str>,
+        code: Option<&str>,
+    ) -> tasks::Result<EmailChange> {
+        let key = format!("email:{person}");
+        if let Some(code) = code.map(str::trim).filter(|code| !code.is_empty()) {
+            let binding = self.binding();
+            let Some(joining::Purpose::Email(address)) =
+                st.mailed.prove(&key, &joining::proof(code, &binding), &binding)
+            else {
+                return Err(tasks::invalid("email_code", "wrong or expired code"));
+            };
+            return match tasks::set_profile(st.store.connection(), person, None, Some(&address)) {
+                Ok(_) => Ok(EmailChange::Changed),
+                Err(tasks::Error::EmailTaken) => Err(tasks::invalid("email", "this address cannot be used")),
+                Err(error) => Err(error),
+            };
+        }
+        let Some(email) = email else {
+            return Ok(EmailChange::None);
+        };
+        let address = tasks::clean_email(email).ok_or_else(|| tasks::invalid("email", "not an e-mail address"))?;
+        let current = tasks::me_wire(st.store.connection(), person)?["email"]
+            .as_str()
+            .map(str::to_string);
+        if current.as_deref() == Some(address.as_str()) {
+            return Ok(EmailChange::None);
+        }
+        if !st.email_codes.take(&address) || !st.mailed.mails.take("hub") {
+            return Err(tasks::invalid(
+                "mail_rate_limit",
+                "too many codes asked for, wait an hour",
+            ));
+        }
+        let code = st.mailed.issue(&key, joining::Purpose::Email(address.clone()));
+        let text = format!(
+            "Your code for making this the e-mail of your Ondaero account:\n\n{code}\n\n\
+             Enter it in the Ondaero app, in your profile. It works once, for 10 minutes.\n\n\
+             If you did not ask for it, ignore this e-mail: nothing changes without the code.\n"
+        );
+        if !self.send_mail(&address, "Confirm your new Ondaero e-mail", &text) {
+            st.mailed.forget(&key);
+            tracing::warn!("an e-mail change code could not be queued");
+            return Err(tasks::invalid("mail_failed", "the code could not be sent"));
+        }
+        Ok(EmailChange::Pending)
     }
 
     /// A person's name or e-mail changed: their devices get `me`, and the spaces they are in a `member` put.
@@ -1792,6 +1866,12 @@ impl Hub {
     /// A request to join, as owners get it: with the people on the hub, one of whom the device will be.
     pub fn join_request(&self, st: &State, pending: &crate::joining::Join) -> Value {
         let mut request = pending.request();
+        if let Mesh::Person(person) = &pending.mesh {
+            // A cloud account's device: it can only be that account's.
+            let name = logged(tasks::user_name(st.store.connection(), person).map_err(db_error));
+            request["people"] = json!([{"id": person, "name": name}]);
+            return request;
+        }
         request["people"] = json!(logged(tasks::people(st.store.connection()).map_err(db_error)));
         request
     }

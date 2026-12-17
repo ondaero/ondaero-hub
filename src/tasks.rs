@@ -756,6 +756,19 @@ pub fn people(db: &Connection) -> Result<Vec<Value>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// The people `user` knows on a cloud hub: themselves and everyone in a space with them, `{id, name}`.
+pub fn people_of(db: &Connection, user: &str) -> Result<Vec<Value>> {
+    let mut query = db.prepare(
+        "SELECT id, name FROM users WHERE id = ?1 OR id IN \
+         (SELECT b.user_id FROM space_members a JOIN space_members b ON b.space_id = a.space_id WHERE a.user_id = ?1) \
+         ORDER BY created_ms, rowid",
+    )?;
+    let rows = query.query_map([user], |row| {
+        Ok(json!({"id": row.get::<_, String>(0)?, "name": row.get::<_, String>(1)?}))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 // A person's own profile: name and e-mail
 
 /// The longest name a person may give themselves.

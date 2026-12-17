@@ -115,8 +115,14 @@ pub fn delete_list(api: &Api, actor: &Actor, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Everyone on this hub, to put in a space.
-pub fn people(api: &Api, _actor: &Actor) -> Result<Value> {
+/// Everyone on this hub (on a cloud hub, everyone the caller knows), to put in a space.
+pub fn people(api: &Api, actor: &Actor) -> Result<Value> {
+    if api.hub.is_cloud() {
+        // A cloud hub: only the caller and the people they share a space with.
+        return reading(api, |db, _| {
+            Ok(json!({"people": tasks::people_of(db, &actor.user_id)?}))
+        });
+    }
     reading(api, |db, _| Ok(json!({"people": tasks::people(db)?})))
 }
 
@@ -436,6 +442,9 @@ pub fn me(api: &Api, actor: &Actor) -> Result<Value> {
 /// The caller changes their own name or e-mail (`PATCH /api/v1/me`; an e-mail of `""` removes it): `me` as it is
 /// now. Their devices hear of it.
 pub fn update_me(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
+    if api.hub.is_cloud() {
+        return update_me_cloud(api, actor, args);
+    }
     only(args, &["name", "email"])?;
     if !actor.write {
         return Err(Error::Scope);
@@ -500,4 +509,28 @@ pub fn revoke_token(api: &Api, actor: &Actor, id: &str) -> Result<()> {
             Err(Error::NotFound("token"))
         }
     })
+}
+
+/// `PATCH /api/v1/me` on a cloud hub: the name as anywhere; a new `email` gets a code by mail first (`pending:
+/// "email"`), which `email_code` then confirms (`Hub::email_change`).
+fn update_me_cloud(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
+    only(args, &["name", "email", "email_code"])?;
+    if !actor.write {
+        return Err(Error::Scope);
+    }
+    let (name, email, code) = (text(args, "name")?, text(args, "email")?, text(args, "email_code")?);
+    let change = {
+        let mut st = api.hub.lock();
+        let change = api
+            .hub
+            .email_change(&mut st, &actor.user_id, email.as_deref(), code.as_deref())?;
+        tasks::set_profile(st.store.connection(), &actor.user_id, name.as_deref(), None)?;
+        api.hub.profile_changed(&st, &actor.user_id);
+        change
+    };
+    let mut me = me(api, actor)?;
+    if change == crate::hub::EmailChange::Pending {
+        me["pending"] = json!("email");
+    }
+    Ok(me)
 }
