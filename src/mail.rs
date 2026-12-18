@@ -4,7 +4,8 @@
 //! sent in the background; nothing logs an address, a code or a message.
 use crate::hub::Hub;
 use lettre::{
-    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor, message::Mailbox,
+    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
+    message::{Attachment, Mailbox, MultiPart, header::ContentType},
     transport::smtp::authentication::Credentials,
 };
 use std::{sync::Arc, time::Duration};
@@ -14,6 +15,24 @@ fn setting(name: &str) -> Option<String> {
     std::env::var(format!("ONDAERO_HUB_SMTP_{name}"))
         .ok()
         .filter(|v| !v.is_empty())
+}
+
+/// The text and its HTML (crate::letter) as alternatives, the HTML's logo inline beside it.
+fn letter(subject: &str, text: String) -> MultiPart {
+    let html = crate::letter::html(subject, &text);
+    let logo = Attachment::new_inline(String::from("logo")).body(
+        crate::letter::LOGO.to_vec(),
+        ContentType::parse("image/png").expect("a content type"),
+    );
+    MultiPart::mixed().multipart(
+        MultiPart::alternative()
+            .singlepart(lettre::message::SinglePart::plain(text))
+            .multipart(
+                MultiPart::related()
+                    .singlepart(lettre::message::SinglePart::html(html))
+                    .singlepart(logo),
+            ),
+    )
 }
 
 pub fn install(hub: &Hub, plain: bool) -> Result<(), &'static str> {
@@ -67,7 +86,12 @@ pub fn install(hub: &Hub, plain: bool) -> Result<(), &'static str> {
     // A message to the queue: whether it was taken.
     let queue = Arc::new(move |to: &str, subject: &str, text: String| {
         let Ok(to) = to.parse() else { return false };
-        let Ok(message) = Message::builder().to(to).from(from.clone()).subject(subject).body(text) else {
+        let Ok(message) = Message::builder()
+            .to(to)
+            .from(from.clone())
+            .subject(subject)
+            .multipart(letter(subject, text))
+        else {
             return false;
         };
         tx.try_send(message).is_ok()

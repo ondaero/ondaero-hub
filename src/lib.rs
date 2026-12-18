@@ -14,6 +14,7 @@ pub mod http;
 pub mod hub;
 pub mod identity;
 pub mod joining;
+mod letter;
 mod mail;
 pub mod net;
 pub mod pomodoro;
