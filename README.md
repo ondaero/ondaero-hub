@@ -114,7 +114,7 @@ All optional, as environment variables:
 | `ONDAERO_HUB_SMTP_HOST` | none | turns on the hub's mail: sign-in codes by e-mail, invitations of new people, workspace invitations ([docs/workspace-email.md](docs/workspace-email.md)); needs the plain port off (`ONDAERO_HUB_PLAIN`) |
 | `ONDAERO_HUB_SMTP_FROM` | — | the sender, required with `SMTP_HOST` |
 | `ONDAERO_HUB_SMTP_PORT` | 587 or 465 | |
-| `ONDAERO_HUB_SMTP_SECURITY` | `starttls` | or `implicit` |
+| `ONDAERO_HUB_SMTP_SECURITY` | `starttls` | or `implicit`; `none` only for a mail catcher on 127.0.0.1 or localhost (trying a hub locally) |
 | `ONDAERO_HUB_SMTP_USERNAME`, `ONDAERO_HUB_SMTP_PASSWORD_FILE` | none | together, or neither for a trusted relay; the file readable only by the hub |
 | `ONDAERO_HUB_ASSISTANT_OPENAI_PERSON` | none | the one person the hosted assistant answers ([docs/hosted-assistant-chat.md](docs/hosted-assistant-chat.md)); Linux systemd only, needs the plain port off and the systemd credential `ondaero-openai` (`LoadCredentialEncrypted=ondaero-openai:…`), which holds the provider key. `ONDAERO_ASSISTANT_OPENAI_PERSON` still works |
 | `RUST_LOG` | `info` | how much the log tells |

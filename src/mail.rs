@@ -30,6 +30,9 @@ pub fn install(hub: &Hub, plain: bool) -> Result<(), &'static str> {
     let mut config = match setting("SECURITY").as_deref().unwrap_or("starttls") {
         "starttls" => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&host),
         "implicit" => AsyncSmtpTransport::<Tokio1Executor>::relay(&host),
+        // A mail catcher on this computer, for trying a hub locally: never anything but loopback.
+        "none" if is_loopback(&host) => Ok(AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&host)),
+        "none" => return Err("SMTP_SECURITY none is only for a mail catcher on 127.0.0.1 or localhost"),
         _ => return Err("SMTP_SECURITY must be starttls or implicit"),
     }
     .map_err(|_| "invalid SMTP_HOST or TLS configuration")?;
@@ -88,4 +91,24 @@ pub fn install(hub: &Hub, plain: bool) -> Result<(), &'static str> {
         }
     });
     Ok(())
+}
+
+/// A host on this computer: the only place mail may go without TLS.
+fn is_loopback(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+#[cfg(test)]
+mod loopback_tests {
+    use super::is_loopback;
+
+    #[test]
+    fn only_this_computer_may_take_mail_without_tls() {
+        assert!(is_loopback("127.0.0.1"));
+        assert!(is_loopback("localhost"));
+        assert!(is_loopback("[::1]"));
+        assert!(!is_loopback("mail.example.com"));
+        assert!(!is_loopback("10.0.0.5"));
+    }
 }
