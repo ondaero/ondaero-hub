@@ -60,9 +60,24 @@ pub fn router(api: Arc<Api>) -> Router {
         .merge(rest::routes())
         .merge(mcp::routes())
         .merge(oauth::routes())
-        .fallback(|| async { Problem::new(StatusCode::NOT_FOUND, "not_found", "no such address").into_response() })
+        .fallback(|| async { not_found() })
         .layer(DefaultBodyLimit::max(BODY_MAX))
         .with_state(api)
+}
+
+/// The API's routes for a cloud hub, without a fallback (they are merged with the device side's): REST only. MCP
+/// and the OAuth server assistants sign in with are not served there (yet).
+pub fn cloud_routes(api: Arc<Api>) -> Router {
+    Router::new()
+        .merge(rest::routes())
+        .merge(rest::cloud_routes())
+        .layer(DefaultBodyLimit::max(BODY_MAX))
+        .with_state(api)
+}
+
+/// The API's answer to an address it does not have.
+pub fn not_found() -> Response {
+    Problem::new(StatusCode::NOT_FOUND, "not_found", "no such address").into_response()
 }
 
 /// Where a token may be used.
@@ -82,7 +97,9 @@ pub fn actor(api: &Api, headers: &HeaderMap, door: Door) -> Result<Actor, Proble
     let st = api.hub.lock();
     let db = st.store.connection();
     if token.starts_with("odt_") {
-        if let Some((id, user, write)) = tasks::token_user(db, &token).map_err(|error| Problem::of(api, error))? {
+        if let Some((id, user, write)) = tasks::token_user(db, &token).map_err(|error| Problem::of(api, error))?
+            && !st.disabled.contains(&user)
+        {
             return Ok(Actor {
                 user_id: user,
                 write,

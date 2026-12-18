@@ -6,6 +6,7 @@
 //! - `net`: listening, TLS with the hub's own certificate (`identity`); `discovery`: the local network.
 //! - `store`: the SQLite file; `joining`, `pomodoro`: what they say.
 
+pub mod admin;
 pub mod api;
 pub mod config;
 pub mod discovery;
@@ -35,7 +36,11 @@ pub async fn serve(config: config::Config) -> Result<(), String> {
     if let Some(parent) = config.db.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(failed("the database's folder"))?;
     }
-    let store = store::Store::open(&config.db).map_err(|error| format!("the database: {error}"))?;
+    let store = store::Store::open_in(&config.db, config.mode).map_err(|error| format!("the database: {error}"))?;
+    store.claim_mode(config.mode, config.force_mode)?;
+    if config.cloud.is_some() {
+        return serve_cloud(config, store).await;
+    }
     let identity = identity::identity(&config.data_dir.join("tls")).map_err(failed("the certificate"))?;
     let hub = hub::Hub::new(
         store,
@@ -47,6 +52,7 @@ pub async fn serve(config: config::Config) -> Result<(), String> {
             setup_token: config.setup_token.clone(),
             phone_url: config.phone_url.clone(),
             clock: tasks::Clock::new(&config.time_zone)?,
+            cloud: config.cloud.clone(),
         },
     )
     .map_err(|error| format!("the database: {error}"))?;
@@ -93,6 +99,69 @@ pub async fn serve(config: config::Config) -> Result<(), String> {
     tracing::info!("stopping");
     hub.shutdown();
     // A moment for the goodbyes to go out.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    Ok(())
+}
+
+/// The port a cloud hub's public address is reached at (443 for `https://` without one).
+pub fn public_port(public_url: &str) -> u16 {
+    url::Url::parse(public_url)
+        .ok()
+        .and_then(|url| url.port_or_known_default())
+        .unwrap_or(443)
+}
+
+/// A cloud hub's one router: the device side and the API on the same port, behind the platform's proxy.
+pub fn cloud_router(hub: Arc<hub::Hub>, public_url: &str) -> axum::Router {
+    let api = api::Api::new(Arc::clone(&hub), public_url, Vec::new());
+    http::cloud_routes(hub)
+        .merge(api::cloud_routes(api))
+        .fallback(|uri: axum::http::Uri| async move {
+            if uri.path().starts_with("/api/") {
+                api::not_found()
+            } else {
+                axum::response::IntoResponse::into_response(http::Failure::status(axum::http::StatusCode::NOT_FOUND))
+            }
+        })
+}
+
+/// A cloud hub (`ONDAERO_HUB_MODE=cloud`): plain HTTP on one port behind the platform's TLS proxy, with no
+/// certificate of its own, no discovery, no setup code and no protocol 1.
+async fn serve_cloud(config: config::Config, store: store::Store) -> Result<(), String> {
+    let cloud = config.cloud.clone().ok_or("not a cloud hub")?;
+    let hub = hub::Hub::new(
+        store,
+        hub::HubConfig {
+            name: config.name.clone(),
+            tls_port: public_port(&cloud.public_url),
+            fingerprint: String::new(),
+            data_dir: Some(config.data_dir.clone()),
+            setup_token: None,
+            phone_url: None,
+            clock: tasks::Clock::new(&config.time_zone)?,
+            cloud: Some(cloud.clone()),
+        },
+    )
+    .map_err(|error| format!("the database: {error}"))?;
+    mail::install(&hub, false).map_err(|reason| format!("mail: {reason}"))?;
+    let listener = net::listen(config.bind, config.http_port).map_err(|error| format!("the HTTP port: {error}"))?;
+    let proxies = Arc::new(cloud.trusted_proxies.clone());
+    let router = cloud_router(Arc::clone(&hub), &cloud.public_url);
+    tokio::spawn(net::serve_with(listener, None, router, Some(proxies)));
+    tracing::info!("cloud hub on port {} (as {})", config.http_port, cloud.public_url);
+    match (cloud.admin_port, &cloud.admin_token) {
+        (Some(port), Some(token)) => {
+            let listener = admin::listen(port).map_err(|error| format!("the operator port: {error}"))?;
+            tokio::spawn(net::serve(listener, None, admin::router(Arc::clone(&hub), token)));
+            tracing::info!("operator listener on 127.0.0.1:{port}");
+        }
+        _ => tracing::info!("no operator listener (ONDAERO_HUB_ADMIN_TOKEN is not set)"),
+    }
+    hub.start();
+    tokio::spawn(http::clean_every_hour(Some(config.data_dir.clone())));
+    stopped().await;
+    tracing::info!("stopping");
+    hub.shutdown();
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     Ok(())
 }

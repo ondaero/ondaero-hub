@@ -10,6 +10,7 @@ use serde_json::json;
 
 const USAGE: &str = "\
 Usage: ondaero-hub                      run the hub (settings: ONDAERO_HUB_* in the environment, see README.md)
+       ondaero-hub --force-mode         run it even if its database was last run in the other mode (MODE)
        ondaero-hub devices              list the devices in the hub's database, as JSON
        ondaero-hub users                list the people
        ondaero-hub user add NAME        a new person, with a space and a list of their own
@@ -23,8 +24,11 @@ Usage: ondaero-hub                      run the hub (settings: ONDAERO_HUB_* in 
        ondaero-hub token revoke ID      revoke a token
        ondaero-hub signin-code [--user ID] [--write]
                                         a one-time code (ten minutes) to connect an MCP client with OAuth
+       ondaero-hub admin stats | account find EMAIL | account show|disable|enable ID | device remove ID
+                                        a cloud hub's operator commands, through the running hub
+                                        (ONDAERO_HUB_ADMIN_TOKEN, ONDAERO_HUB_ADMIN_PORT)
        ondaero-hub --version
-A person is the hub's first one unless --user names another (ondaero-hub users).";
+A person is the hub's first one unless --user names another (ondaero-hub users); a cloud hub needs --user.";
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -46,9 +50,16 @@ fn main() -> ExitCode {
     };
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match words.as_slice() {
-        [] => tokio::runtime::Runtime::new()
-            .map_err(|error| error.to_string())
-            .and_then(|runtime| runtime.block_on(ondaero_hub::serve(config))),
+        [] | ["--force-mode"] => {
+            let config = Config {
+                force_mode: !words.is_empty(),
+                ..config
+            };
+            tokio::runtime::Runtime::new()
+                .map_err(|error| error.to_string())
+                .and_then(|runtime| runtime.block_on(ondaero_hub::serve(config)))
+        }
+        ["admin", rest @ ..] => admin(&config, rest),
         ["--version" | "-V"] => {
             println!("ondaero-hub {}", ondaero_hub::VERSION);
             Ok(())
@@ -95,7 +106,7 @@ fn main() -> ExitCode {
         ["token", "add", rest @ ..] => {
             options(rest, &["--user", "--name", "--days"], &["--write"]).and_then(|options| {
                 with_store(&config, |store| {
-                    let user = user_of(store, &options)?;
+                    let user = user_of(store, &options, config.cloud.is_some())?;
                     let days = match options.get("--days") {
                         Some(days) => Some(
                             days.parse::<i64>()
@@ -119,9 +130,10 @@ fn main() -> ExitCode {
                 })
             })
         }
+        ["signin-code", ..] if config.cloud.is_some() => Err("a cloud hub has no MCP or OAuth sign-in".to_string()),
         ["signin-code", rest @ ..] => options(rest, &["--user"], &["--write"]).and_then(|options| {
             with_store(&config, |store| {
-                let user = user_of(store, &options)?;
+                let user = user_of(store, &options, config.cloud.is_some())?;
                 let code =
                     ondaero_hub::api::oauth::signin_code(store.connection(), &user, options.contains_key("--write"))?;
                 Ok(json!({"code": code, "user_id": user, "expires_in": 600, "write": options.contains_key("--write")}))
@@ -139,6 +151,29 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `ondaero-hub admin …`: a request to the running cloud hub's operator listener, with ONDAERO_HUB_ADMIN_TOKEN.
+fn admin(config: &Config, words: &[&str]) -> Result<(), String> {
+    let cloud = config
+        .cloud
+        .as_ref()
+        .ok_or("admin is for a cloud hub (ONDAERO_HUB_MODE=cloud)")?;
+    let token = cloud
+        .admin_token
+        .as_deref()
+        .ok_or("ONDAERO_HUB_ADMIN_TOKEN is not set")?;
+    let port = cloud
+        .admin_port
+        .ok_or("ONDAERO_HUB_ADMIN_PORT is 0: the operator listener is off")?;
+    let (method, path, body) = ondaero_hub::admin::request_of(words).ok_or_else(|| USAGE.to_string())?;
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    let (status, text) = runtime.block_on(ondaero_hub::admin::call(port, token, method, &path, body))?;
+    if status >= 400 {
+        return Err(format!("{status}: {}", text.trim()));
+    }
+    println!("{}", text.trim());
+    Ok(())
 }
 
 type Options = std::collections::HashMap<String, String>;
@@ -160,12 +195,14 @@ fn options(words: &[&str], valued: &[&str], flags: &[&str]) -> Result<Options, S
     Ok(found)
 }
 
-fn user_of(store: &Store, options: &Options) -> Result<String, tasks::Error> {
+fn user_of(store: &Store, options: &Options, cloud: bool) -> Result<String, tasks::Error> {
     match options.get("--user") {
         Some(user) => {
             tasks::user_name(store.connection(), user)?.ok_or(tasks::Error::NotFound("user"))?;
             Ok(user.clone())
         }
+        // A cloud hub's first person is nobody's: the operator names the account.
+        None if cloud => Err(tasks::invalid("--user", "a cloud hub needs --user ID")),
         None => Ok(store.first_user()?),
     }
 }
@@ -175,7 +212,7 @@ fn with_store(
     config: &Config,
     work: impl FnOnce(&Store) -> Result<serde_json::Value, tasks::Error>,
 ) -> Result<(), String> {
-    let store = Store::open(&config.db).map_err(|error| format!("the database: {error}"))?;
+    let store = Store::open_in(&config.db, config.mode).map_err(|error| format!("the database: {error}"))?;
     let value = work(&store).map_err(|error| match error {
         tasks::Error::NotFound(what) => format!("no such {what}"),
         tasks::Error::Invalid { field, message } => format!("{field}: {message}"),

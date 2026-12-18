@@ -27,6 +27,15 @@ pub const KEEPALIVE: Duration = Duration::from_secs(25);
 pub const RING_FRESH: Duration = Duration::from_secs(60);
 pub const COMPUTERS: [&str; 3] = ["windows", "gnome", "other"];
 pub const LEGACY_PHONE: &str = "legacy-phone";
+/// How a cloud account's e-mail change went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmailChange {
+    None,
+    /// A code went to the new address.
+    Pending,
+    Changed,
+}
+
 /// What a device may tell the others (the battery is the hub's own business).
 pub const FORWARDED: [&str; 3] = ["note", "call", "mixer"];
 pub const SETTINGS_MAX: usize = 32 * 1024;
@@ -60,6 +69,8 @@ pub struct HubConfig {
     pub phone_url: Option<String>,
     /// The hub's time zone: due times and "today" are in it.
     pub clock: tasks::Clock,
+    /// Cloud mode (`None`: self-hosted): its address, sign-up and limits.
+    pub cloud: Option<crate::config::Cloud>,
 }
 
 /// What a socket's writer is told to do.
@@ -89,10 +100,95 @@ pub struct LegacyDevice {
     pub charging: bool,
 }
 
-pub struct State {
-    pub store: Store,
+/// The devices that see one another: what one sends with `to` (a device id, `all`, `others`, …), their list, their
+/// presence, media, shared settings, timer and focus log. A self-hosted hub is one mesh, `Hub`; on a cloud hub each
+/// account (person) is a mesh of its own, `Person`, and nothing of the mesh crosses to another.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Mesh {
+    Hub,
+    Person(String),
+}
+
+/// What the devices of one mesh share.
+pub struct MeshState {
     pub settings: Object,
     pub focus_log: Vec<Value>,
+    pub timer: Pomodoro,
+    timer_task: Option<AbortHandle>,
+}
+
+impl MeshState {
+    /// As kept: the hub's mesh in the kv table (as always), a person's in `person_state`.
+    fn load(store: &Store, mesh: &Mesh) -> MeshState {
+        let get = |key: &str| logged(mesh_get(store, mesh, key));
+        let mut settings = default_settings();
+        settings.extend(object(get("settings")));
+        let focus_log = match get("focus_log") {
+            Value::Array(entries) => entries,
+            _ => Vec::new(),
+        };
+        MeshState {
+            settings,
+            focus_log,
+            timer: Pomodoro::load(&object(get("timer"))),
+            timer_task: None,
+        }
+    }
+}
+
+fn mesh_get(store: &Store, mesh: &Mesh, key: &str) -> rusqlite::Result<Value> {
+    match mesh {
+        Mesh::Hub => store.get(key),
+        Mesh::Person(person) => {
+            let text: Option<String> = rusqlite::OptionalExtension::optional(store.connection().query_row(
+                "SELECT value FROM person_state WHERE person_id = ? AND key = ?",
+                [person, key],
+                |row| row.get(0),
+            ))?;
+            Ok(text
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or(Value::Null))
+        }
+    }
+}
+
+fn mesh_put(store: &Store, mesh: &Mesh, key: &str, value: &Value) -> rusqlite::Result<()> {
+    match mesh {
+        Mesh::Hub => store.put(key, value),
+        Mesh::Person(person) => {
+            store.connection().execute(
+                "INSERT INTO person_state (person_id, key, value) VALUES (?, ?, ?) \
+                 ON CONFLICT(person_id, key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![person, key, py::dumps(value, true)],
+            )?;
+            Ok(())
+        }
+    }
+}
+
+/// When a cloud account's new device first waited for a yes from its devices (`person_state` `recovery_ms`).
+pub fn recovery_since(store: &Store, person: &str) -> rusqlite::Result<Option<i64>> {
+    Ok(mesh_get(store, &Mesh::Person(person.to_string()), "recovery_ms")?.as_i64())
+}
+
+/// Starts (`Some`) or ends (`None`) a cloud account's wait for recovery.
+pub fn set_recovery(store: &Store, person: &str, since: Option<i64>) -> rusqlite::Result<()> {
+    match since {
+        Some(since) => mesh_put(store, &Mesh::Person(person.to_string()), "recovery_ms", &json!(since)),
+        None => {
+            store.connection().execute(
+                "DELETE FROM person_state WHERE person_id = ? AND key = 'recovery_ms'",
+                [person],
+            )?;
+            Ok(())
+        }
+    }
+}
+
+pub struct State {
+    pub store: Store,
+    /// Each mesh's shared state, loaded as it is first needed.
+    pub meshes: HashMap<Mesh, MeshState>,
     /// Each device's open sockets, by connection.
     pub sockets: IndexMap<String, IndexMap<u64, Peer>>,
     pub devices: IndexMap<String, Device>,
@@ -105,12 +201,12 @@ pub struct State {
     /// E-mailed sign-in codes asked for, per address and per network address.
     pub email_codes: Window,
     pub email_ips: Window,
+    /// A cloud hub's mailed codes (six digits) and their limits.
+    pub mailed: joining::MailedCodes,
     /// The name given at setup (kv `hub_name`), over the configured one.
     pub hub_name: Option<String>,
     /// The host each device last reached the hub at (its socket's `Host`), for the links of its invites.
     pub hosts: HashMap<String, String>,
-    pub timer: Pomodoro,
-    timer_task: Option<AbortHandle>,
     remind_task: Option<AbortHandle>,
     // The first hub's listeners, its devices, and what is replayed to a listener as it comes.
     pub legacy: Vec<LegacyListener>,
@@ -119,6 +215,18 @@ pub struct State {
     pub legacy_lines: IndexMap<String, String>,
     pub ringing: Option<(String, Instant)>,
     pub sent: u64,
+    /// A cloud hub's people the operator blocked: their devices and tokens do not work.
+    pub disabled: HashSet<String>,
+}
+
+impl State {
+    /// A mesh's shared state, read from the database the first time.
+    pub fn mesh(&mut self, mesh: &Mesh) -> &mut MeshState {
+        let State { store, meshes, .. } = self;
+        meshes
+            .entry(mesh.clone())
+            .or_insert_with(|| MeshState::load(store, mesh))
+    }
 }
 
 pub struct Hub {
@@ -127,6 +235,9 @@ pub struct Hub {
     ids: AtomicU64,
     invite_mail: std::sync::OnceLock<Arc<tasks::InviteMailSink>>,
     mail: std::sync::OnceLock<Arc<MailSink>>,
+    /// Mails handed to the queue and mails it refused (full, or no mail set up), for the operator.
+    pub mails_queued: AtomicU64,
+    pub mails_refused: AtomicU64,
     hosted_assistant: std::sync::OnceLock<crate::hosted_openai::Hosted>,
 }
 
@@ -176,26 +287,32 @@ fn object(value: Value) -> Object {
 impl Hub {
     pub fn new(store: Store, config: HubConfig) -> rusqlite::Result<Arc<Hub>> {
         tasks::backfill_due(store.connection(), &config.clock).map_err(db_error)?;
-        let mut settings = default_settings();
-        settings.extend(object(store.get("settings")?));
-        let focus_log = match store.get("focus_log")? {
-            Value::Array(entries) => entries,
-            _ => Vec::new(),
+        let mut meshes = HashMap::new();
+        if config.cloud.is_none() {
+            meshes.insert(Mesh::Hub, MeshState::load(&store, &Mesh::Hub));
+        }
+        let disabled: HashSet<String> = if config.cloud.is_some() {
+            let mut query = store
+                .connection()
+                .prepare("SELECT id FROM users WHERE disabled_ms IS NOT NULL")?;
+            query
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        } else {
+            HashSet::new()
         };
         let devices = store
             .devices()?
             .into_iter()
             .map(|device| (device.id.clone(), device))
             .collect();
-        let timer = Pomodoro::load(&object(store.get("timer")?));
         let hub_name = match store.get("hub_name")? {
             Value::String(name) if !name.trim().is_empty() => Some(name),
             _ => None,
         };
         let state = State {
             store,
-            settings,
-            focus_log,
+            meshes,
             sockets: IndexMap::new(),
             devices,
             assistant_busy: HashSet::new(),
@@ -205,10 +322,9 @@ impl Hub {
             tries: Tries::default(),
             email_codes: Window::new(joining::EMAIL_CODES_PER_ADDRESS, joining::EMAIL_CODES_SECONDS),
             email_ips: Window::new(joining::EMAIL_CODES_PER_IP, joining::EMAIL_CODES_SECONDS),
+            mailed: joining::MailedCodes::default(),
             hub_name,
             hosts: HashMap::new(),
-            timer,
-            timer_task: None,
             remind_task: None,
             legacy: Vec::new(),
             legacy_phones: Vec::new(),
@@ -216,6 +332,7 @@ impl Hub {
             legacy_lines: IndexMap::new(),
             ringing: None,
             sent: 0,
+            disabled,
         };
         let hub = Arc::new(Hub {
             config,
@@ -223,6 +340,8 @@ impl Hub {
             ids: AtomicU64::new(1),
             invite_mail: std::sync::OnceLock::new(),
             mail: std::sync::OnceLock::new(),
+            mails_queued: AtomicU64::new(0),
+            mails_refused: AtomicU64::new(0),
             hosted_assistant: Default::default(),
         });
         hub.first_invite(&mut hub.lock());
@@ -254,7 +373,19 @@ impl Hub {
 
     /// Hands an e-mail to the queue: whether it was taken.
     pub fn send_mail(&self, to: &str, subject: &str, text: &str) -> bool {
-        self.mail.get().is_some_and(|mail| mail(to, subject, text))
+        let taken = self.mail.get().is_some_and(|mail| mail(to, subject, text));
+        let counter = if taken { &self.mails_queued } else { &self.mails_refused };
+        counter.fetch_add(1, Ordering::Relaxed);
+        taken
+    }
+
+    /// Cloud mode's settings, if the hub runs in it.
+    pub fn cloud(&self) -> Option<&crate::config::Cloud> {
+        self.config.cloud.as_ref()
+    }
+
+    pub fn is_cloud(&self) -> bool {
+        self.config.cloud.is_some()
     }
 
     /// The hub's name: the one given at setup, else the configured one.
@@ -269,11 +400,59 @@ impl Hub {
     /// The timer's wake-up and the reminders, as the hub starts.
     pub fn start(self: &Arc<Self>) {
         let mut st = self.lock();
-        self.schedule_timer(&mut st);
+        if self.is_cloud() {
+            // Each person's running timer, so it moves on while none of their devices is connected.
+            let running: Vec<String> = logged((|| {
+                let mut query = st
+                    .store
+                    .connection()
+                    .prepare("SELECT person_id FROM person_state WHERE key = 'timer'")?;
+                query.query_map([], |row| row.get(0))?.collect()
+            })());
+            for person in running {
+                let mesh = Mesh::Person(person);
+                if st.mesh(&mesh).timer.ends_at_ms.is_some() {
+                    self.schedule_timer(&mut st, &mesh);
+                }
+            }
+        } else {
+            self.schedule_timer(&mut st, &Mesh::Hub);
+        }
         self.schedule_reminders(&mut st);
     }
 
     // Who
+
+    /// Whether the device's person may act for the whole hub (see every person invite, invite without a space):
+    /// an owner device of a self-hosted hub. Nobody on a cloud hub.
+    pub fn hub_owner(&self, device: &Device) -> bool {
+        !self.is_cloud() && device.is_owner()
+    }
+
+    /// The mesh a device is in: the hub's, or on a cloud hub its person's.
+    pub fn mesh_of(&self, device: &Device) -> Mesh {
+        if self.is_cloud() {
+            Mesh::Person(device.user_id.clone())
+        } else {
+            Mesh::Hub
+        }
+    }
+
+    /// The mesh of a person's devices.
+    pub fn mesh_of_person(&self, person: &str) -> Mesh {
+        if self.is_cloud() {
+            Mesh::Person(person.to_string())
+        } else {
+            Mesh::Hub
+        }
+    }
+
+    /// The mesh of the device `device_id` (a first hub's device, or one not known: the hub's).
+    pub fn mesh_of_id(&self, st: &State, device_id: &str) -> Mesh {
+        st.devices
+            .get(device_id)
+            .map_or(Mesh::Hub, |device| self.mesh_of(device))
+    }
 
     /// The device a token belongs to.
     pub fn device_of(&self, st: &State, token: &str) -> Option<Device> {
@@ -281,6 +460,9 @@ impl Hub {
             return None;
         }
         let device = logged(st.store.device_by_token(token))?;
+        if st.disabled.contains(&device.user_id) {
+            return None;
+        }
         Some(st.devices.get(&device.id).cloned().unwrap_or(device))
     }
 
@@ -293,6 +475,22 @@ impl Hub {
 
     /// Who this hub is, to anyone asking (`GET /v1/info`, the local network): nothing private.
     pub fn announcement(&self, st: &State) -> Value {
+        if let Some(cloud) = self.cloud() {
+            // The apps reach it at its https address, trusting the system's certificates: no fingerprint to pin.
+            return json!({
+                "ondaero": 1,
+                "protocol": PROTOCOL,
+                "version": VERSION,
+                "name": self.name(st),
+                "cloud": true,
+                "signup": cloud.signup_open,
+                "url": cloud.public_url,
+                "port": self.config.tls_port,
+                "fingerprint": "",
+                "setup": false,
+                "email_signin": true,
+            });
+        }
         json!({
             "ondaero": 1,
             "protocol": PROTOCOL,
@@ -309,6 +507,10 @@ impl Hub {
     /// hours from when it was made, and made again when that has passed while the hub still has no devices. `None`
     /// once a device is in.
     pub fn first_invite(&self, st: &mut State) -> Option<String> {
+        if self.is_cloud() {
+            // A cloud hub is never set up from a device: nobody is its owner.
+            return None;
+        }
         if !st.devices.is_empty() {
             if !logged(st.store.get("first_code")).is_null() {
                 logged(st.store.put("first_code", &Value::Null));
@@ -360,27 +562,33 @@ impl Hub {
         st.invites.values().cloned().collect()
     }
 
-    pub fn owners(&self, st: &State) -> Vec<String> {
+    /// The owner devices of a mesh.
+    pub fn owners(&self, st: &State, mesh: &Mesh) -> Vec<String> {
         st.devices
             .values()
-            .filter(|device| device.is_owner())
+            .filter(|device| device.is_owner() && self.mesh_of(device) == *mesh)
             .map(|device| device.id.clone())
             .collect()
     }
 
-    pub fn to_owners(&self, st: &mut State, message: &Value) -> usize {
-        self.owners(st)
+    pub fn to_owners(&self, st: &mut State, mesh: &Mesh, message: &Value) -> usize {
+        self.owners(st, mesh)
             .iter()
-            .map(|owner| self.send(st, message, owner, None, None))
+            .map(|owner| self.send(st, mesh, message, owner, None, None))
             .sum()
     }
 
-    pub fn device_list(&self, st: &State) -> Vec<Value> {
+    /// The devices of a mesh, as devices list them (the first hub's are the hub's mesh's).
+    pub fn device_list(&self, st: &State, mesh: &Mesh) -> Vec<Value> {
         let mut listed: Vec<Value> = st
             .devices
             .values()
+            .filter(|device| self.mesh_of(device) == *mesh)
             .map(|device| device.public(st.sockets.contains_key(&device.id)))
             .collect();
+        if *mesh != Mesh::Hub {
+            return listed;
+        }
         for (key, legacy) in &st.legacy_devices {
             listed.push(json!({
                 "id": key,
@@ -396,18 +604,36 @@ impl Hub {
         listed
     }
 
+    /// What is playing on the devices of a mesh, by device.
+    pub fn media_of(&self, st: &State, mesh: &Mesh) -> Object {
+        st.media
+            .iter()
+            .filter(|(device_id, _)| self.mesh_of_id(st, device_id) == *mesh)
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    }
+
     // Sending
 
-    /// `message` to the devices `to` names (a device's id, "all", "others", "computers", "phones"): how many
-    /// sockets it went to. A `command` goes only to devices that run it (those that said which commands they run).
-    pub fn send(&self, st: &State, message: &Value, to: &str, sender: Option<&str>, command: Option<&str>) -> usize {
+    /// `message` to the devices of `mesh` that `to` names (a device's id, "all", "others", "computers",
+    /// "phones"): how many sockets it went to. A `command` goes only to devices that run it (those that said which
+    /// commands they run). A device of another mesh is never reached, even by its id.
+    pub fn send(
+        &self,
+        st: &State,
+        mesh: &Mesh,
+        message: &Value,
+        to: &str,
+        sender: Option<&str>,
+        command: Option<&str>,
+    ) -> usize {
         let data = py::dumps(message, false);
         let mut count = 0;
         for (device_id, peers) in &st.sockets {
             let Some(device) = st.devices.get(device_id) else {
                 continue;
             };
-            if !addressed(device, to, sender) {
+            if !addressed(mesh, &self.mesh_of(device), device, to, sender) {
                 continue;
             }
             if let (Some(command), Some(accepts)) = (command, &device.accepts)
@@ -434,82 +660,106 @@ impl Hub {
         st.sent += 1;
     }
 
+    /// A device's presence, battery or name changed: the devices of its mesh hear of it.
     pub fn device_changed(&self, st: &State, device_id: &str) {
-        if let Some(listed) = self.device_list(st).into_iter().find(|item| item["id"] == device_id) {
-            self.send(st, &json!({"t": "device", "device": listed}), "all", None, None);
+        let mesh = self.mesh_of_id(st, device_id);
+        if let Some(listed) = self
+            .device_list(st, &mesh)
+            .into_iter()
+            .find(|item| item["id"] == device_id)
+        {
+            self.send(st, &mesh, &json!({"t": "device", "device": listed}), "all", None, None);
         }
     }
 
-    // The timer
+    // The timer: one for each mesh
 
-    pub fn timer_changed(self: &Arc<Self>, st: &mut State, transition: Option<Transition>) {
-        logged(st.store.put("timer", &st.timer.dump()));
-        let mut message = json!({"t": "timer", "state": st.timer.state(now_ms())});
+    pub fn timer_changed(self: &Arc<Self>, st: &mut State, mesh: &Mesh, transition: Option<Transition>) {
+        let state = st.mesh(mesh);
+        let (dump, now_state) = (state.timer.dump(), state.timer.state(now_ms()));
+        logged(mesh_put(&st.store, mesh, "timer", &dump));
+        let mut message = json!({"t": "timer", "state": now_state});
         if let Some((finished, next)) = transition {
             message["finished"] = json!(finished.as_str());
             message["next"] = json!(next.as_str());
         }
-        self.send(st, &message, "all", None, None);
-        self.schedule_timer(st);
+        self.send(st, mesh, &message, "all", None, None);
+        self.schedule_timer(st, mesh);
     }
 
-    fn schedule_timer(self: &Arc<Self>, st: &mut State) {
-        if let Some(task) = st.timer_task.take() {
+    fn schedule_timer(self: &Arc<Self>, st: &mut State, mesh: &Mesh) {
+        let state = st.mesh(mesh);
+        if let Some(task) = state.timer_task.take() {
             task.abort();
         }
-        if let Some(at) = st.timer.ends_at_ms {
+        if let Some(at) = state.timer.ends_at_ms {
             let hub = Arc::clone(self);
-            st.timer_task = Some(tokio::spawn(async move { hub.timer_wake(at).await }).abort_handle());
+            let woken = mesh.clone();
+            state.timer_task = Some(tokio::spawn(async move { hub.timer_wake(woken, at).await }).abort_handle());
         }
     }
 
-    async fn timer_wake(self: Arc<Self>, at: i64) {
+    async fn timer_wake(self: Arc<Self>, mesh: Mesh, at: i64) {
         sleep_until_ms(at).await;
         let mut st = self.lock();
-        let lasted = st.timer.duration_ms;
-        if let Some(transition) = st.timer.tick(now_ms()) {
-            st.timer_task = None;
+        let state = st.mesh(&mesh);
+        let lasted = state.timer.duration_ms;
+        if let Some(transition) = state.timer.tick(now_ms()) {
+            state.timer_task = None;
             if transition.0 == Phase::Focus {
-                self.focus_done(&mut st, lasted);
+                self.focus_done(&mut st, &mesh, lasted);
             }
-            self.timer_changed(&mut st, Some(transition));
+            self.timer_changed(&mut st, &mesh, Some(transition));
         }
     }
 
     /// A focus session ran to its end: kept for the statistics, and told.
-    pub fn focus_done(&self, st: &mut State, lasted_ms: i64) {
+    pub fn focus_done(&self, st: &mut State, mesh: &Mesh, lasted_ms: i64) {
         let now = now_ms();
         let entry = json!({"end_ms": now, "minutes": py::round(lasted_ms as f64 / 60_000.0).max(1)});
         let since = now - FOCUS_DAYS * 24 * 3600 * 1000;
-        st.focus_log.retain(|kept| {
+        let state = st.mesh(mesh);
+        state.focus_log.retain(|kept| {
             kept.get("end_ms")
                 .and_then(Value::as_i64)
                 .is_some_and(|end| end >= since)
         });
-        st.focus_log.push(entry.clone());
-        logged(st.store.put("focus_log", &Value::Array(st.focus_log.clone())));
-        self.send(st, &json!({"t": "focus_log", "entry": entry}), "all", None, None);
+        state.focus_log.push(entry.clone());
+        let log = Value::Array(state.focus_log.clone());
+        logged(mesh_put(&st.store, mesh, "focus_log", &log));
+        self.send(st, mesh, &json!({"t": "focus_log", "entry": entry}), "all", None, None);
     }
 
     // Shared settings: each key's last word wins.
 
-    pub fn settings_changed(&self, st: &mut State, data: &Object) {
-        let mut merged = st.settings.clone();
+    pub fn settings_changed(&self, st: &mut State, mesh: &Mesh, data: &Object) {
+        let mut merged = st.mesh(mesh).settings.clone();
         merged.extend(data.clone());
         let merged = Value::Object(merged);
         if py::dumps(&merged, true).len() > SETTINGS_MAX {
             return;
         }
-        logged(st.store.put("settings", &merged));
-        self.send(st, &json!({"t": "settings", "data": merged}), "all", None, None);
-        st.settings = object(merged);
+        logged(mesh_put(&st.store, mesh, "settings", &merged));
+        self.send(st, mesh, &json!({"t": "settings", "data": merged}), "all", None, None);
+        st.mesh(mesh).settings = object(merged);
     }
 
     // What the hub itself tells: a low battery, a task's reminder.
 
-    /// A note from Ondaero to every device but the one it is about (over both the sockets and the first hub).
-    /// `title` and `text` are English; `code` and `args` let each device word it in its own language.
-    pub fn alert(&self, st: &State, title: &str, text: &str, about: Option<&Device>, code: &str, args: Value) {
+    /// A note from Ondaero to every device of the mesh but the one it is about (over both the sockets and, in the
+    /// hub's mesh, the first hub). `title` and `text` are English; `code` and `args` let each device word it in its
+    /// own language.
+    #[allow(clippy::too_many_arguments)]
+    pub fn alert(
+        &self,
+        st: &State,
+        mesh: &Mesh,
+        title: &str,
+        text: &str,
+        about: Option<&Device>,
+        code: &str,
+        args: Value,
+    ) {
         let mut data = json!({"app": "Ondaero", "title": title, "text": text});
         if !code.is_empty() {
             data["code"] = json!(code);
@@ -518,11 +768,15 @@ impl Hub {
         let about_id = about.map(|device| device.id.as_str());
         self.send(
             st,
+            mesh,
             &json!({"t": "event", "from": "hub", "kind": "note", "data": data}),
             "others",
             about_id,
             None,
         );
+        if *mesh != Mesh::Hub {
+            return;
+        }
         let line = format!(
             "/note?{}",
             py::urlencode([("app", "Ondaero"), ("title", title), ("text", text)])
@@ -535,16 +789,18 @@ impl Hub {
         }
     }
 
-    fn battery_news(&self, st: &State, device: &Device, before: Option<i64>, level: i64, charging: bool) {
-        let low = py::int_or(&st.settings, "battery_low", 0);
-        let full = py::int_or(&st.settings, "battery_full", 0);
+    fn battery_news(&self, st: &mut State, device: &Device, before: Option<i64>, level: i64, charging: bool) {
+        let mesh = self.mesh_of(device);
+        let settings = &st.mesh(&mesh).settings;
+        let low = py::int_or(settings, "battery_low", 0);
+        let full = py::int_or(settings, "battery_full", 0);
         let args = json!({"device": device.name, "level": level});
         if low != 0 && !charging && level <= low && before.is_none_or(|before| before > low) {
             let text = format!("{}: {level}% left", device.name);
-            self.alert(st, "Battery low", &text, Some(device), "battery_low", args);
+            self.alert(st, &mesh, "Battery low", &text, Some(device), "battery_low", args);
         } else if full != 0 && charging && before.is_some_and(|before| before < full) && full <= level {
             let text = format!("{}: {level}%, you can unplug it", device.name);
-            self.alert(st, "Charged", &text, Some(device), "battery_full", args);
+            self.alert(st, &mesh, "Charged", &text, Some(device), "battery_full", args);
         }
     }
 
@@ -717,6 +973,7 @@ impl Hub {
             let Some(device) = st.devices.get(device_id).cloned() else {
                 return;
             };
+            let mesh = self.mesh_of(&device);
             match kind.as_str() {
                 "event" => {
                     let data = match message.get("data") {
@@ -729,7 +986,7 @@ impl Hub {
                 }
                 "settings" => {
                     if let Some(Value::Object(data)) = message.get("data") {
-                        self.settings_changed(&mut st, data);
+                        self.settings_changed(&mut st, &mesh, data);
                     }
                     None
                 }
@@ -737,6 +994,12 @@ impl Hub {
                     // What the device is and which commands it runs (devices show them; others are not sent to it).
                     let platform = py::text_of(&message, "platform", "");
                     let app_version = py::text_of(&message, "app_version", "");
+                    if self.is_cloud()
+                        && let Some(zone) = message.get("tz").and_then(Value::as_str)
+                        && tasks::valid_time_zone(zone)
+                    {
+                        logged(tasks::set_time_zone(st.store.connection(), &device.user_id, zone).map_err(db_error));
+                    }
                     let State { store, devices, .. } = &mut *st;
                     if let Some(kept) = devices.get_mut(device_id) {
                         logged(store.describe(kept, &platform, &app_version));
@@ -770,7 +1033,7 @@ impl Hub {
                         }
                     };
                     let told = json!({"t": "media", "device": device.id, "data": data});
-                    self.send(&st, &told, "others", Some(&device.id), None);
+                    self.send(&st, &mesh, &told, "others", Some(&device.id), None);
                     None
                 }
                 "timer" => {
@@ -779,8 +1042,8 @@ impl Hub {
                         _ => Object::new(),
                     };
                     let action = py::text_of(&message, "action", "");
-                    let transition = st.timer.apply(&action, &args, now_ms());
-                    self.timer_changed(&mut st, transition);
+                    let transition = st.mesh(&mesh).timer.apply(&action, &args, now_ms());
+                    self.timer_changed(&mut st, &mesh, transition);
                     None
                 }
                 "task" => {
@@ -799,7 +1062,7 @@ impl Hub {
                     None
                 }
                 "profile" => {
-                    self.profile(&st, &device, &message);
+                    self.profile(&mut st, &device, &message);
                     None
                 }
                 "comment" => {
@@ -851,7 +1114,8 @@ impl Hub {
             let reached = self.tell_phone().await;
             let mut st = self.lock();
             if name == "reject" {
-                self.call_ended(&mut st);
+                let mesh = self.mesh_of_id(&st, device_id);
+                self.call_ended(&mut st, &mesh);
             }
             tracing::info!("{} asks {name} ({} sent)", device_id, sent + usize::from(reached));
         }
@@ -947,10 +1211,14 @@ impl Hub {
                 tasks::revoke_space_invite(db, &actor, field("invite_id")?)?;
                 Ok(json!({}))
             }
+            "person_invite_create" if self.is_cloud() => {
+                // People join a cloud hub by signing up; they share through workspace invitations.
+                Err(tasks::Error::Forbidden("people sign up themselves".into()))
+            }
             "person_invite_create" => self.person_invite(st, device, &actor, message),
-            "person_invites_list" => Ok(json!(tasks::person_invites(db, &actor, device.is_owner())?)),
+            "person_invites_list" => Ok(json!(tasks::person_invites(db, &actor, self.hub_owner(device))?)),
             "person_invite_revoke" => {
-                tasks::revoke_person_invite(db, &actor, device.is_owner(), field("invite_id")?)?;
+                tasks::revoke_person_invite(db, &actor, self.hub_owner(device), field("invite_id")?)?;
                 Ok(json!({}))
             }
             _ => Err(tasks::invalid("op", "unsupported team operation")),
@@ -987,7 +1255,7 @@ impl Hub {
         message: &Object,
     ) -> tasks::Result<Value> {
         let db = st.store.connection();
-        let new = tasks::new_person(db, actor, device.is_owner(), message)?;
+        let new = tasks::new_person(db, actor, self.hub_owner(device), message)?;
         let code = joining::new_code();
         let proof = joining::proof(&code, &self.config.fingerprint);
         let mut made = tasks::add_person_invite(db, actor, &new, &crate::store::digest(&proof))?;
@@ -1025,7 +1293,16 @@ impl Hub {
 
     /// `ondaero://join?v=2&c=<code>&fp=<fp>&a=<hosts>&p=<port>&n=<hub name>`, with the host the inviting device
     /// reaches the hub at.
+    /// A cloud hub's: `ondaero://join?v=3&u=<its https address>&c=<code>&n=<name>`.
     pub fn join_link(&self, st: &State, device_id: &str, code: &str) -> String {
+        if let Some(cloud) = self.cloud() {
+            return format!(
+                "ondaero://join?v=3&u={}&c={}&n={}",
+                py::quote_plus(&cloud.public_url),
+                joining::normal(code),
+                py::quote(&self.name(st)),
+            );
+        }
         let hosts = st.hosts.get(device_id).cloned().unwrap_or_default();
         format!(
             "ondaero://join?v=2&c={}&fp={}&a={}&p={}&n={}",
@@ -1038,14 +1315,20 @@ impl Hub {
     }
 
     /// `{"t":"profile"}`: the device's person changes their own name or e-mail; answered with `profile_result`.
-    fn profile(&self, st: &State, device: &Device, message: &Object) {
+    fn profile(&self, st: &mut State, device: &Device, message: &Object) {
         let text = |key: &str| match message.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(text)) => Ok(Some(text.as_str())),
             Some(_) => Err(tasks::invalid(key, "a string")),
         };
+        let mut pending = false;
         let result = text("name").and_then(|name| {
             let email = text("email")?;
+            if self.is_cloud() {
+                let change = self.email_change(st, &device.user_id, email, text("email_code")?)?;
+                pending = change == EmailChange::Pending;
+                return tasks::set_profile(st.store.connection(), &device.user_id, name, None);
+            }
             tasks::set_profile(st.store.connection(), &device.user_id, name, email)
         });
         let changed = result.is_ok();
@@ -1054,6 +1337,7 @@ impl Hub {
             Err(error) => {
                 let code = match error {
                     tasks::Error::EmailTaken => "email_taken",
+                    tasks::Error::Invalid { field, .. } if field == "mail_rate_limit" => "mail_rate_limit",
                     tasks::Error::Invalid { .. } => "invalid",
                     tasks::Error::Db(error) => {
                         tracing::error!("database: {error}");
@@ -1064,6 +1348,9 @@ impl Hub {
                 json!({"t": "profile_result", "ok": false, "error": code})
             }
         };
+        if pending {
+            reply["pending"] = json!("email");
+        }
         if let Some(request_id) = message.get("request_id").and_then(Value::as_str) {
             reply["request_id"] = json!(py::cut(request_id, 128));
         }
@@ -1072,6 +1359,61 @@ impl Hub {
         if changed {
             self.profile_changed(st, &device.user_id);
         }
+    }
+
+    /// A cloud account's e-mail changes only with a code mailed to the new address: `email` asks for one (whoever
+    /// has the address or not, the answer is the same), `code` (as typed) confirms it. An address someone else has
+    /// is refused as `invalid` only once the code is proven, so only the mailbox's owner may learn it. The address
+    /// is the account's: it is never removed.
+    pub fn email_change(
+        &self,
+        st: &mut State,
+        person: &str,
+        email: Option<&str>,
+        code: Option<&str>,
+    ) -> tasks::Result<EmailChange> {
+        let key = format!("email:{person}");
+        if let Some(code) = code.map(str::trim).filter(|code| !code.is_empty()) {
+            let binding = self.binding();
+            let Some(joining::Purpose::Email(address)) =
+                st.mailed.prove(&key, &joining::proof(code, &binding), &binding)
+            else {
+                return Err(tasks::invalid("email_code", "wrong or expired code"));
+            };
+            return match tasks::set_profile(st.store.connection(), person, None, Some(&address)) {
+                Ok(_) => Ok(EmailChange::Changed),
+                Err(tasks::Error::EmailTaken) => Err(tasks::invalid("email", "this address cannot be used")),
+                Err(error) => Err(error),
+            };
+        }
+        let Some(email) = email else {
+            return Ok(EmailChange::None);
+        };
+        let address = tasks::clean_email(email).ok_or_else(|| tasks::invalid("email", "not an e-mail address"))?;
+        let current = tasks::me_wire(st.store.connection(), person)?["email"]
+            .as_str()
+            .map(str::to_string);
+        if current.as_deref() == Some(address.as_str()) {
+            return Ok(EmailChange::None);
+        }
+        if !st.email_codes.take(&address) || !st.mailed.mails.take("hub") {
+            return Err(tasks::invalid(
+                "mail_rate_limit",
+                "too many codes asked for, wait an hour",
+            ));
+        }
+        let code = st.mailed.issue(&key, joining::Purpose::Email(address.clone()));
+        let text = format!(
+            "Your code for making this the e-mail of your Ondaero account:\n\n{code}\n\n\
+             Enter it in the Ondaero app, in your profile. It works once, for 10 minutes.\n\n\
+             If you did not ask for it, ignore this e-mail: nothing changes without the code.\n"
+        );
+        if !self.send_mail(&address, "Confirm your new Ondaero e-mail", &text) {
+            st.mailed.forget(&key);
+            tracing::warn!("an e-mail change code could not be queued");
+            return Err(tasks::invalid("mail_failed", "the code could not be sent"));
+        }
+        Ok(EmailChange::Pending)
     }
 
     /// A person's name or e-mail changed: their devices get `me`, and the spaces they are in a `member` put.
@@ -1095,7 +1437,49 @@ impl Hub {
         let name = logged(tasks::user_name(st.store.connection(), &device.user_id).map_err(db_error));
         let told = json!({"t": "device_signed_in", "device": device.public(false), "person_id": device.user_id,
                           "person_name": name, "via": via});
-        self.to_owners(st, &told);
+        let mesh = self.mesh_of(device);
+        if self.is_cloud() {
+            // Every other device of the account, and its mailbox.
+            self.send(st, &mesh, &told, "others", Some(&device.id), None);
+            self.mail_signed_in(st, device);
+            return;
+        }
+        self.to_owners(st, &mesh, &told);
+    }
+
+    /// A cloud account's mailbox hears of each new sign-in (nothing of the device but its kind and system).
+    pub fn mail_signed_in(&self, st: &State, device: &Device) {
+        let email = logged(tasks::me_wire(st.store.connection(), &device.user_id).map_err(db_error))["email"]
+            .as_str()
+            .map(str::to_string);
+        let Some(email) = email else { return };
+        let platform = one_line(&device.platform);
+        let what = if platform.is_empty() {
+            device.kind.clone()
+        } else {
+            format!("{}, {platform}", device.kind)
+        };
+        let text = format!(
+            "A device signed in to your Ondaero account: {what}.\n\n\
+             If it was you, there is nothing to do. If not, remove it in Settings, Devices, on one of your devices.\n"
+        );
+        if !self.send_mail(&email, "New sign-in to your Ondaero account", &text) {
+            tracing::warn!("a sign-in notice could not be queued");
+        }
+    }
+
+    /// What a code's proof is bound to: the certificate's fingerprint the device sees, or on a cloud hub the
+    /// address the apps reach it at (a phishing hub relaying a code gets a proof for its own address).
+    pub fn binding(&self) -> String {
+        match self.cloud() {
+            Some(cloud) => cloud.public_url.clone(),
+            None => self.config.fingerprint.clone(),
+        }
+    }
+
+    /// How many devices a person has.
+    pub fn devices_of(&self, st: &State, person: &str) -> usize {
+        st.devices.values().filter(|device| device.user_id == person).count()
     }
 
     fn command(self: &Arc<Self>, st: &mut State, device: &Device, message: &Object) -> Option<(String, usize)> {
@@ -1114,7 +1498,8 @@ impl Hub {
             "name": name,
             "args": args,
         });
-        let mut sent = self.send(st, &command, &to, Some(&device.id), Some(&name));
+        let mesh = self.mesh_of(device);
+        let mut sent = self.send(st, &mesh, &command, &to, Some(&device.id), Some(&name));
         if (name == "reject" || name == "find") && ["phones", "others", "all"].contains(&to.as_str()) {
             let (count, ask_phone) = self.legacy_phone_ask(st, &name);
             sent += count;
@@ -1123,7 +1508,7 @@ impl Hub {
             }
         }
         if name == "reject" {
-            self.call_ended(st);
+            self.call_ended(st, &mesh);
         }
         tracing::info!("{} asks {name} of {to} ({sent})", device.name);
         None
@@ -1177,7 +1562,7 @@ impl Hub {
             return;
         }
         let told = json!({"t": "event", "from": device.id, "kind": kind, "data": data});
-        self.send(st, &told, "others", Some(&device.id), None);
+        self.send(st, &self.mesh_of(device), &told, "others", Some(&device.id), None);
         if kind == "mixer" {
             return;
         }
@@ -1189,11 +1574,11 @@ impl Hub {
         self.legacy_send(st, &line, None);
     }
 
-    pub fn call_ended(&self, st: &mut State) {
+    pub fn call_ended(&self, st: &mut State, mesh: &Mesh) {
         st.ringing = None;
         self.legacy_send(st, "/call?state=end", None);
         let ended = json!({"t": "event", "from": "hub", "kind": "call", "data": {"state": "end"}});
-        self.send(st, &ended, "all", None, None);
+        self.send(st, mesh, &ended, "all", None, None);
     }
 
     fn task(self: &Arc<Self>, st: &mut State, device: &Device, message: &Object) {
@@ -1505,8 +1890,119 @@ impl Hub {
     /// A request to join, as owners get it: with the people on the hub, one of whom the device will be.
     pub fn join_request(&self, st: &State, pending: &crate::joining::Join) -> Value {
         let mut request = pending.request();
+        if let Mesh::Person(person) = &pending.mesh {
+            // A cloud account's device: it can only be that account's.
+            let name = logged(tasks::user_name(st.store.connection(), person).map_err(db_error));
+            request["people"] = json!([{"id": person, "name": name}]);
+            return request;
+        }
         request["people"] = json!(logged(tasks::people(st.store.connection()).map_err(db_error)));
         request
+    }
+
+    /// A device taken away (its token stops working at once): its sockets close with `code`, and its mesh hears of
+    /// it. Whether it was there.
+    pub fn remove_device(
+        &self,
+        st: &mut State,
+        device_id: &str,
+        code: u16,
+        reason: &'static str,
+    ) -> rusqlite::Result<bool> {
+        let mesh = self.mesh_of_id(st, device_id);
+        if !st.store.remove_device(device_id)? {
+            return Ok(false);
+        }
+        st.devices.shift_remove(device_id);
+        st.media.shift_remove(device_id);
+        for peer in st.sockets.shift_remove(device_id).unwrap_or_default().values() {
+            let _ = peer.send(Outgoing::Close(code, reason));
+        }
+        self.send(
+            st,
+            &mesh,
+            &json!({"t": "device_removed", "id": device_id}),
+            "all",
+            None,
+            None,
+        );
+        Ok(true)
+    }
+
+    /// Deletes a cloud account (`tasks::delete_account`): its devices' sockets close (4003 `account_deleted`), the
+    /// spaces it shared hear that it left (and who owns them now), and its files and those of spaces gone with it
+    /// are removed. Whether there was such a person.
+    pub fn delete_account(self: &Arc<Self>, st: &mut State, person: &str) -> rusqlite::Result<bool> {
+        let gone = match tasks::delete_account(st.store.connection(), person) {
+            Ok(Some(gone)) => gone,
+            Ok(None) => return Ok(false),
+            Err(error) => return Err(db_error(error)),
+        };
+        for device in &gone.devices {
+            st.devices.shift_remove(device);
+            st.media.shift_remove(device);
+            for peer in st.sockets.shift_remove(device).unwrap_or_default().values() {
+                let _ = peer.send(Outgoing::Close(4003, "account_deleted"));
+            }
+        }
+        let mesh = Mesh::Person(person.to_string());
+        if let Some(state) = st.meshes.remove(&mesh)
+            && let Some(task) = state.timer_task
+        {
+            task.abort();
+        }
+        st.disabled.remove(person);
+        st.mailed.forget(&format!("email:{person}"));
+        st.mailed.forget(&format!("delete:{person}"));
+        for (space, owner, changed) in &gone.shared {
+            self.member_removed(st, space, person, changed);
+            if let Some(owner) = owner
+                && let Ok(Some(member)) = tasks::member_wire(st.store.connection(), space, owner)
+            {
+                self.send_space(st, space, &json!({"t": "member", "op": "put", "member": member}));
+            }
+        }
+        self.schedule_reminders(st);
+        if let Some(data) = self.config.data_dir.clone() {
+            let (files, person) = (gone.attachments, person.to_string());
+            tokio::task::spawn_blocking(move || {
+                for id in files {
+                    let _ = std::fs::remove_file(data.join("attachments").join(id));
+                }
+                crate::http::files::remove_owned(&data.join("files"), &person);
+            });
+        }
+        Ok(true)
+    }
+
+    /// The operator blocks a cloud account (or lets it back): its devices' sockets close (4003 `disabled`), and
+    /// its devices and tokens do not work while it is blocked. Whether there is such a person.
+    pub fn set_disabled(&self, st: &mut State, person: &str, disabled: bool) -> rusqlite::Result<bool> {
+        let at = disabled.then(now_ms);
+        let changed = st.store.connection().execute(
+            "UPDATE users SET disabled_ms = ? WHERE id = ?",
+            rusqlite::params![at, person],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        if !disabled {
+            st.disabled.remove(person);
+            return Ok(true);
+        }
+        st.disabled.insert(person.to_string());
+        let devices: Vec<String> = st
+            .devices
+            .values()
+            .filter(|device| device.user_id == person)
+            .map(|device| device.id.clone())
+            .collect();
+        for device in devices {
+            for peer in st.sockets.shift_remove(&device).unwrap_or_default().values() {
+                let _ = peer.send(Outgoing::Close(4003, "disabled"));
+            }
+        }
+        Ok(true)
     }
 
     /// Open sockets closed and first-hub listeners ended, so a restart takes a moment.
@@ -1565,7 +2061,12 @@ pub fn one_line(text: &str) -> String {
         .to_string()
 }
 
-fn addressed(device: &Device, to: &str, sender: Option<&str>) -> bool {
+/// Whether a device of `device_mesh` is one of those `to` names, sent in `mesh` (by `sender`): never one of another
+/// mesh.
+fn addressed(mesh: &Mesh, device_mesh: &Mesh, device: &Device, to: &str, sender: Option<&str>) -> bool {
+    if mesh != device_mesh {
+        return false;
+    }
     let other = Some(device.id.as_str()) != sender;
     match to {
         "all" => true,
@@ -1640,5 +2141,43 @@ async fn tell_phone(url: &str, token: &str) -> bool {
             tracing::warn!("phone not reached: {error}");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mesh, addressed};
+    use crate::store::Device;
+
+    fn device(id: &str, kind: &str, person: &str) -> Device {
+        Device {
+            id: id.into(),
+            name: id.into(),
+            kind: kind.into(),
+            battery: None,
+            charging: false,
+            last_seen_ms: 0,
+            role: "owner".into(),
+            platform: String::new(),
+            app_version: String::new(),
+            user_id: person.into(),
+            accepts: None,
+        }
+    }
+
+    #[test]
+    fn addressed_never_reaches_another_mesh() {
+        let (a, b) = (Mesh::Person("a".into()), Mesh::Person("b".into()));
+        let phone = device("b-phone", "phone", "b");
+        for to in ["all", "others", "phones", "computers", "b-phone"] {
+            assert!(!addressed(&a, &b, &phone, to, Some("a-pc")), "{to}");
+            assert!(!addressed(&Mesh::Hub, &b, &phone, to, None), "{to}");
+            assert!(addressed(&b, &b, &phone, to, Some("b-pc")) || to == "computers", "{to}");
+        }
+        let pc = device("pc", "windows", "a");
+        assert!(addressed(&Mesh::Hub, &Mesh::Hub, &pc, "computers", Some("phone")));
+        assert!(!addressed(&Mesh::Hub, &Mesh::Hub, &pc, "others", Some("pc")));
+        assert!(!addressed(&Mesh::Hub, &Mesh::Hub, &pc, "phones", None));
+        assert!(addressed(&Mesh::Hub, &Mesh::Hub, &pc, "pc", None));
     }
 }

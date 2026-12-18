@@ -28,6 +28,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
 pub const SETUP: &str = "setup-token-0123456789";
+/// Where the apps reach a cloud hub in the tests.
+pub const CLOUD_URL: &str = "https://hub.example.test";
 
 pub struct TestHub {
     pub hub: Arc<Hub>,
@@ -47,6 +49,55 @@ impl TestHub {
 
     /// A hub on the data already in `dir` (`sync.db`, `tls/`).
     pub async fn start_in(dir: TempDir, setup: Option<&str>) -> TestHub {
+        TestHub::start_with(dir, setup, None).await
+    }
+
+    /// A cloud hub (`ONDAERO_HUB_MODE=cloud`) at `CLOUD_URL`, sign-up open, with an empty database: its one plain
+    /// port (as behind the platform's proxy) serves the devices and the API.
+    pub async fn start_cloud() -> TestHub {
+        TestHub::start_cloud_with(ondaero_hub::config::Cloud::new(CLOUD_URL)).await
+    }
+
+    pub async fn start_cloud_with(cloud: ondaero_hub::config::Cloud) -> TestHub {
+        let dir = tempfile::tempdir().expect("a folder");
+        let store = Store::open_in(&dir.path().join("sync.db"), ondaero_hub::config::Mode::Cloud).expect("a database");
+        store.claim_mode(ondaero_hub::config::Mode::Cloud, false).unwrap();
+        let public_url = cloud.public_url.clone();
+        let proxies = Arc::new(cloud.trusted_proxies.clone());
+        let hub = Hub::new(
+            store,
+            HubConfig {
+                name: "Ondaero".into(),
+                tls_port: ondaero_hub::public_port(&public_url),
+                fingerprint: String::new(),
+                data_dir: Some(dir.path().to_path_buf()),
+                setup_token: None,
+                phone_url: None,
+                clock: ondaero_hub::tasks::Clock::utc(),
+                cloud: Some(cloud),
+            },
+        )
+        .expect("a hub");
+        hub.start();
+        let listener = ondaero_hub::net::listen(Some("127.0.0.1".parse().unwrap()), 0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(ondaero_hub::net::serve_with(
+            listener,
+            None,
+            ondaero_hub::cloud_router(Arc::clone(&hub), &public_url),
+            Some(proxies),
+        ));
+        TestHub {
+            hub,
+            tls_port: 0,
+            plain_port: port,
+            fingerprint: String::new(),
+            dir,
+            api_port: port,
+        }
+    }
+
+    pub async fn start_with(dir: TempDir, setup: Option<&str>, cloud: Option<ondaero_hub::config::Cloud>) -> TestHub {
         let made = identity(&dir.path().join("tls")).expect("a certificate");
         let store = Store::open(&dir.path().join("sync.db")).expect("a database");
         let hub = Hub::new(
@@ -59,6 +110,7 @@ impl TestHub {
                 setup_token: setup.map(str::to_string),
                 phone_url: None,
                 clock: ondaero_hub::tasks::Clock::utc(),
+                cloud,
             },
         )
         .expect("a hub");
@@ -95,6 +147,11 @@ impl TestHub {
     /// A client over TLS, pinning the hub's fingerprint.
     pub fn tls(&self) -> Client {
         Client::tls(self.tls_port, &self.fingerprint)
+    }
+
+    /// A client of the device side: over TLS on a self-hosted hub, on the one plain port of a cloud one.
+    pub fn client(&self) -> Client {
+        if self.hub.is_cloud() { self.plain() } else { self.tls() }
     }
 
     /// A client of the API listener.
@@ -305,6 +362,27 @@ impl Client {
         }
     }
 
+    /// A socket as a browser opens it: no `Authorization`, the token among `Sec-WebSocket-Protocol`. The socket
+    /// and the subprotocol the hub chose, or the refusal's status.
+    pub async fn ws_offering(&self, protocols: &str) -> Result<(Ws, Option<String>), u16> {
+        let stream = self.connect().await.expect("connected");
+        let mut request = "ws://hub/v1/ws".into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("Sec-WebSocket-Protocol", protocols.parse().unwrap());
+        match tokio_tungstenite::client_async(request, stream).await {
+            Ok((socket, response)) => {
+                let chosen = response
+                    .headers()
+                    .get("Sec-WebSocket-Protocol")
+                    .map(|value| value.to_str().unwrap().to_string());
+                Ok((Ws { socket }, chosen))
+            }
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => Err(response.status().as_u16()),
+            Err(error) => panic!("websocket: {error}"),
+        }
+    }
+
     /// Connected, with its welcome.
     pub async fn connect_ws(&self, token: &str) -> (Ws, Value) {
         let mut ws = self.ws(Some(token)).await.expect("a socket");
@@ -399,5 +477,104 @@ pub fn share_a_space(db: &rusqlite::Connection, a: &str, b: &str) {
             [&space, person],
         )
         .unwrap();
+    }
+}
+
+/// A person with this e-mail, made straight in the database (as an account of a cloud hub).
+pub fn account(hub: &TestHub, email: &str) -> String {
+    let st = hub.hub.lock();
+    let db = st.store.connection();
+    let person = ondaero_hub::tasks::add_user(db, email.split('@').next().unwrap())
+        .unwrap()
+        .0;
+    ondaero_hub::tasks::set_profile(db, &person, None, Some(email)).unwrap();
+    person
+}
+
+/// A device of `person`, made straight in the database and known to the running hub: `(token, device id)`.
+pub fn device_for(hub: &TestHub, person: &str, name: &str, kind: &str, role: &str) -> (String, String) {
+    let mut st = hub.hub.lock();
+    let (device, token) = st
+        .store
+        .add_device(name, kind, role, "Test", "1", Some(person))
+        .unwrap();
+    st.devices.insert(device.id.clone(), device.clone());
+    (token, device.id)
+}
+
+impl Ws {
+    /// Everything that comes within `ms` milliseconds.
+    pub async fn drain(&mut self, ms: u64) -> Vec<Value> {
+        let mut got = Vec::new();
+        let until = tokio::time::Instant::now() + Duration::from_millis(ms);
+        while let Ok(message) = tokio::time::timeout_at(until, self.socket.next()).await {
+            match message {
+                Some(Ok(Message::Text(text))) => got.push(serde_json::from_str(text.as_str()).unwrap()),
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            }
+        }
+        got
+    }
+}
+
+/// The mail a hub sends, kept: `(to, subject, text)`.
+pub type Inbox = Arc<Mutex<Vec<(String, String, String)>>>;
+
+pub fn mail_on(hub: &TestHub) -> Inbox {
+    let inbox: Inbox = Arc::default();
+    let kept = Arc::clone(&inbox);
+    assert!(hub.hub.set_mail_sink(Arc::new(move |to, subject, text| {
+        kept.lock().unwrap().push((to.into(), subject.into(), text.into()));
+        true
+    })));
+    inbox
+}
+
+/// The six-digit code in a cloud hub's mail.
+pub fn digits_in(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|line| line.len() == 6 && line.bytes().all(|b| b.is_ascii_digit()))
+        .expect("a code")
+        .to_string()
+}
+
+/// Signs in to a cloud hub as `email` from scratch (code by mail, then `/v1/email-signin`): its answer.
+pub async fn email_signin(hub: &TestHub, inbox: &Inbox, email: &str, extra: Value) -> Reply {
+    let client = hub.client();
+    let asked = client.post("/v1/email-code", None, json!({"email": email})).await;
+    assert_eq!(asked.status, 202, "{}", asked.text());
+    let text = inbox
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(to, subject, _)| to == email && !subject.starts_with("New sign-in"))
+        .map(|(_, _, text)| text.clone())
+        .expect("a mail");
+    let code = digits_in(&text);
+    let mut body = json!({
+        "email": email,
+        "proof": ondaero_hub::joining::proof(&code, CLOUD_URL),
+        "name": "Device",
+        "kind": "phone",
+        "platform": "Test",
+        "app_version": "1",
+    });
+    if let (Value::Object(body), Value::Object(extra)) = (&mut body, extra) {
+        body.extend(extra);
+    }
+    client.post("/v1/email-signin", None, body).await
+}
+
+impl Ws {
+    /// The close code the hub ends the socket with, passing over messages before it.
+    pub async fn closed(&mut self) -> Option<u16> {
+        loop {
+            if let Received::Closed(code) = self.receive().await {
+                return code;
+            }
+        }
     }
 }

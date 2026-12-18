@@ -110,6 +110,78 @@ The device then joins with `POST /v1/join` and the proof of that code. It comes 
 owner device if the person owns the hub (the hub's first person, or anyone with an owner device), else a member.
 Every owner device gets `{"t": "device_signed_in", "device", "person_id", "person_name", "via": "email"}`.
 
+## A cloud hub
+
+A hub run as a public service (`ONDAERO_HUB_MODE=cloud`): anyone with an e-mail address may have an account,
+and an account sees only its own devices and the spaces it is in. It is found by its address, not on the local
+network, and speaks plain HTTP behind the operator's HTTPS proxy: devices trust the proxy's certificate, not a
+fingerprint. Everything below the connection (the socket, tasks, teams, files) works as on a self-hosted hub,
+with these differences.
+
+`GET /v1/info` answers `{"ondaero", "protocol", "version", "name", "cloud": true, "signup", "url", "port",
+"fingerprint": "", "setup": false, "email_signin": true}`: `signup` is whether new accounts may be made, `url` the
+hub's public `https://` address. A cloud hub has no setup code and no hub owner: nobody owns it, every device is
+an `owner` of its own account. `/v1/register`, `/v1/setup` and the protocol 1 requests are not there. `GET
+/healthz` answers `ok`.
+
+### Signing up and signing in
+
+`POST /v1/email-code` `{"email"}` answers **202** `{"status": "accepted"}`. The hub mails a code of six digits,
+good for 10 minutes and five wrong tries: "Your Ondaero sign-in code" to an account's address, "Create your
+Ondaero account" to a new one (none to a disabled account). At most three codes an hour and ten a day go to one
+address (more asks are 202 with nothing sent); one client (its address as the proxy says it, IPv6 by /64) may ask
+ten times an hour, then 429 `rate_limited`; the hub mails at most 1000 an hour in all, then 503 `mail_busy`.
+While sign-up is closed, an address with no account gets **403** `signup_closed` and no mail; an account's
+address signs in as ever.
+
+On a cloud hub the errors of these requests (and of `/v1/account/*`) are JSON with a stable code, `{"error":
+{"code", "message"}}`: `signup_closed`, `wrong_code`, `rate_limited`, `mail_busy`, `account_disabled`,
+`device_limit`, `no_email`. Other errors (a body that is not JSON, 401, 404) are plain text, as everywhere.
+
+`POST /v1/email-signin` `{"email", "proof", "name", "kind", "platform", "app_version", "tz"?, "person_name"?,
+"recover"?}`: `proof` is `joining::proof` of the code (as for `/v1/join`), `name` the device's name, `tz` its IANA
+time zone, `person_name` the name of a new account. While sign-up is closed, an address with no account is
+**403** `signup_closed` whatever the proof. A wrong or expired proof is **403** `wrong_code`; twenty of these
+from a client in 10 minutes and it gets 429 `rate_limited`. A disabled account is 403 `account_disabled`. Then:
+
+- a new address makes the account (at most five new accounts a day from one client, then 429 `rate_limited`),
+  and the device comes in at once;
+- an account with no devices: the device comes in at once;
+- an account with devices: one of them says yes. The answer is `{"status": "pending", "join", "check",
+  "expires_in", "person_id", "created": false, "recover_after_ms"}`; the account's devices (only its own) get
+  `join_request` with the six-digit `check`, and answer as for any join (`POST /v1/joins/{join}`); the new
+  device waits on `GET /v1/joins/{join}?wait=…` as for a join;
+- no device to say yes: from `recover_after_ms` on (24 hours after the first wait), a fresh code with
+  `"recover": true` lets the device in without one.
+
+Coming in answers **200** `{"status": "approved", "token", "device_id", "person_id", "created", "device",
+"server": {"name", "url"}}`; `created` is whether the account was made now. An account has at most 10 devices
+(409 `device_limit` then). Every new device is told to the account's other devices (`device_signed_in`, `via` `email`,
+`approved` or `recovery`) and mailed to its address ("New sign-in to your Ondaero account", with the device's
+kind and platform).
+
+### What changes for an account
+
+- `profile {email}` never answers `email_taken`: it answers `ok` with `"pending": "email"` and mails a code to the
+  new address; `profile {email_code}` (the code as typed) makes it the account's e-mail. An address someone else
+  has is `invalid` only then. An account's e-mail is never removed.
+- `person_invite_create` is `forbidden` (people sign up themselves), `welcome.team_capabilities` has
+  `person_invites: false`, `mcp: false` and `account: true`. `account: true` (absent on a self-hosted hub) tells an app
+  it is on an account hub: a device is its account's, signs in by e-mail code, and may delete the account; `/v1/info`
+  says the same with `"cloud": true`.
+- Sent files (`/v1/files`) are only the account's devices' to fetch; another account's id is 404. A file is at
+  most 25 MB, and an account's files and attachments at most 1 GB in all (413).
+- A device of an account the operator disabled is closed with 4003 `disabled`, and its token answers 401.
+
+### Leaving
+
+`POST /v1/account/delete-code` (a device's token) mails a code to the account's address, good for 10 minutes;
+`POST /v1/account/delete` `{"proof"}` with its proof deletes the account: its devices (their sockets close with
+4003 `account_deleted`), its tokens, invitations and plan, and the spaces no one else is in, with their lists,
+tasks, comments and files. In a space shared with others its comments, tasks and attachments stay, by "Deleted
+account"; if it was the space's last owner, the member longest in the space becomes its owner. `GET
+/api/v1/me/export` (a device's token, see `docs/api.md`) gives everything the account can read first.
+
 ## Inviting a new person
 
 A `team` op over the socket (see Team and assistant): `person_invite_create`
@@ -132,7 +204,7 @@ role if the inviter still owns it. Owners get `device_signed_in` with `"via": "i
 `person_invites_list` (`[{id, name, email, space_id, space_name, role, invited_by, expires_ms}]`, never the code)
 and `person_invite_revoke` `{"invite_id"}`: a hub owner's device sees and revokes all, anyone else their own.
 
-`kind`: `phone`, `windows`, `gnome`, `other`. `platform`: free text such as `Android 16` or `Windows 11 24H2`.
+`kind`: `phone`, `windows`, `gnome`, `other`, and on a cloud hub `web` (a browser; a self-hosted hub keeps it as `other`). `platform`: free text such as `Android 16` or `Windows 11 24H2`.
 
 ## Devices and roles
 
@@ -177,6 +249,13 @@ After each, the task's devices get it again with its `attachments`.
 
 `GET /v1/ws` — WebSocket with the token in the header. The hub pings every 25 s. Messages are JSON objects with
 `t`.
+
+A browser cannot set that header on a WebSocket. On a cloud hub it may give the token as a subprotocol instead:
+`new WebSocket(url, ["ondaero.v1", "bearer." + token])`, that is `Sec-WebSocket-Protocol: ondaero.v1,
+bearer.<token>` (in any order). The hub answers `Sec-WebSocket-Protocol: ondaero.v1`, never the token. Without
+`ondaero.v1`, or with a token it does not know, the upgrade is refused with 401 (`unauthorized`). A header
+`Authorization: Bearer <token>`, when given, is used instead. The hub logs neither. A self-hosted hub takes the
+token from the header only.
 
 ### From the hub
 

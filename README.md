@@ -114,12 +114,41 @@ All optional, as environment variables:
 | `ONDAERO_HUB_SMTP_HOST` | none | turns on the hub's mail: sign-in codes by e-mail, invitations of new people, workspace invitations ([docs/workspace-email.md](docs/workspace-email.md)); needs the plain port off (`ONDAERO_HUB_PLAIN`) |
 | `ONDAERO_HUB_SMTP_FROM` | — | the sender, required with `SMTP_HOST` |
 | `ONDAERO_HUB_SMTP_PORT` | 587 or 465 | |
-| `ONDAERO_HUB_SMTP_SECURITY` | `starttls` | or `implicit` |
+| `ONDAERO_HUB_SMTP_SECURITY` | `starttls` | or `implicit`; `none` only for a mail catcher on 127.0.0.1 or localhost (trying a hub locally) |
 | `ONDAERO_HUB_SMTP_USERNAME`, `ONDAERO_HUB_SMTP_PASSWORD_FILE` | none | together, or neither for a trusted relay; the file readable only by the hub |
 | `ONDAERO_HUB_ASSISTANT_OPENAI_PERSON` | none | the one person the hosted assistant answers ([docs/hosted-assistant-chat.md](docs/hosted-assistant-chat.md)); Linux systemd only, needs the plain port off and the systemd credential `ondaero-openai` (`LoadCredentialEncrypted=ondaero-openai:…`), which holds the provider key. `ONDAERO_ASSISTANT_OPENAI_PERSON` still works |
 | `RUST_LOG` | `info` | how much the log tells |
 
 `ISLE_HUB_*`, the names from before Ondaero, still work. The SMTP and assistant settings are read only under `ONDAERO_HUB_*`.
+
+### A cloud hub
+
+`ONDAERO_HUB_MODE=cloud` runs the hub as a public service: accounts by e-mail, each seeing only its own devices
+and spaces ([docs/protocol.md](docs/protocol.md#a-cloud-hub)). It is meant for a hosting platform: plain HTTP on
+one port behind the platform's HTTPS proxy, mail required, no discovery, no setup code, no hub owner, no MCP or
+OAuth yet. A database keeps the mode it was first started in (`kv` `hub_mode`): a self-hosted hub's database
+with devices does not start as a cloud one unless `ondaero-hub --force-mode` is given once.
+
+| Variable | Default | |
+|---|---|---|
+| `ONDAERO_HUB_MODE` | `selfhost` | `cloud` for a cloud hub |
+| `ONDAERO_HUB_PUBLIC_URL` | — | required: the hub's `https://` address, no path or query. Taken in one spelling (scheme and host in lower case, no `:443`, no trailing `/`): `/v1/info`'s `url` and the codes' proofs use that, so `https://Hub.example.com:443/` is `https://hub.example.com` |
+| `ONDAERO_HUB_HTTP_PORT` | `8080` | the one plain port: devices, the socket and REST |
+| `ONDAERO_HUB_SMTP_HOST`, `…_FROM`, … | — | required: codes go by e-mail. `ONDAERO_HUB_SMTP_PASSWORD` may hold the password instead of `…_PASSWORD_FILE` |
+| `ONDAERO_HUB_SIGNUP` | `closed` | `open` lets new addresses make accounts |
+| `ONDAERO_HUB_TRUSTED_PROXIES` | none | the proxy's addresses (CIDRs, comma-separated): `X-Forwarded-For` is believed only from them, for the limits per client |
+| `ONDAERO_HUB_ACCOUNT_STORAGE` | `1073741824` | bytes of files and attachments per account |
+| `ONDAERO_HUB_FILE_MAX` | `26214400` | bytes of one file |
+| `ONDAERO_HUB_ACCOUNT_DEVICES` | `10` | devices per account |
+| `ONDAERO_HUB_ADMIN_TOKEN` | none | at least 24 characters: turns on the operator's listener |
+| `ONDAERO_HUB_ADMIN_PORT` | `47809` | the operator's listener, on 127.0.0.1 only; `0` turns it off |
+| `ONDAERO_HUB_TZ` | `UTC` | |
+
+`ONDAERO_HUB_TOKEN_FILE` and `ONDAERO_HUB_PLAIN` (protocol 1) are refused in cloud mode. The operator works
+through the running hub with the same `ONDAERO_HUB_ADMIN_TOKEN` in the environment: `ondaero-hub admin stats`,
+`admin account find EMAIL`, `admin account show|disable|enable|delete|export ID`, `admin device remove ID`. They
+answer with ids and counts (an export with the account's data, for the account); the log never holds codes,
+tokens or what people wrote.
 
 ## People, spaces and tasks
 

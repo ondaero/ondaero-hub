@@ -17,7 +17,7 @@ use crate::hub::Hub;
 use crate::py::{self, Object};
 
 mod attachments;
-mod files;
+pub(crate) mod files;
 mod legacy;
 mod v1;
 mod ws;
@@ -31,7 +31,7 @@ pub type AppState = Arc<Hub>;
 
 pub fn router(hub: Arc<Hub>) -> Router {
     Router::new()
-        .merge(v1::routes())
+        .merge(v1::routes(false))
         .merge(ws::routes())
         .merge(files::routes())
         .merge(attachments::routes())
@@ -39,6 +39,46 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .fallback(|| async { Failure::status(StatusCode::NOT_FOUND) })
         .layer(DefaultBodyLimit::max(BODY_MAX))
         .with_state(hub)
+}
+
+/// A cloud hub's device side, without a fallback (it is merged with the API's routes): no first-hub requests, no
+/// setup or setup token, and `/healthz` for the platform.
+pub fn cloud_routes(hub: Arc<Hub>) -> Router {
+    Router::new()
+        .merge(v1::routes(true))
+        .merge(ws::routes())
+        .merge(files::routes())
+        .merge(attachments::routes())
+        .route("/healthz", axum::routing::get(healthz))
+        .layer(DefaultBodyLimit::max(BODY_MAX))
+        .with_state(hub)
+}
+
+/// `GET /healthz`: `ok` while the database answers; nothing else.
+async fn healthz(axum::extract::State(hub): axum::extract::State<AppState>) -> Answer {
+    let st = hub.lock();
+    st.store
+        .connection()
+        .query_row("SELECT 1", [], |row| row.get::<_, i64>(0))?;
+    Ok("ok".into_response())
+}
+
+/// The client a request came from, on a cloud hub (`net::serve_with`): behind the platform's proxy, the address
+/// its `X-Forwarded-For` names.
+#[derive(Clone, Copy, Debug)]
+pub struct ClientIp(pub std::net::IpAddr);
+
+impl ClientIp {
+    /// What limits count by: the address, or for IPv6 its /64 (one subscriber's network).
+    pub fn key(&self) -> String {
+        match self.0 {
+            std::net::IpAddr::V4(address) => address.to_string(),
+            std::net::IpAddr::V6(address) => {
+                let parts = address.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/64", parts[0], parts[1], parts[2], parts[3])
+            }
+        }
+    }
 }
 
 /// Where a request came from (set by `net` for each connection).
@@ -50,23 +90,45 @@ pub struct Peer(pub SocketAddr);
 pub struct Failure {
     pub status: StatusCode,
     pub text: Option<String>,
+    /// A cloud hub's sign-in answers name the error for programs: `{"error": {"code", "message"}}` as JSON then.
+    pub code: Option<&'static str>,
 }
 
 impl Failure {
     pub fn status(status: StatusCode) -> Failure {
-        Failure { status, text: None }
+        Failure {
+            status,
+            text: None,
+            code: None,
+        }
     }
 
     pub fn new(status: StatusCode, text: impl Into<String>) -> Failure {
         Failure {
             status,
             text: Some(text.into()),
+            code: None,
+        }
+    }
+
+    /// An error with a stable `code` (`signup_closed`, `wrong_code`, …), answered as JSON.
+    pub fn coded(status: StatusCode, code: &'static str, text: impl Into<String>) -> Failure {
+        Failure {
+            status,
+            text: Some(text.into()),
+            code: Some(code),
         }
     }
 }
 
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
+        if let Some(code) = self.code {
+            let mut response =
+                json(&serde_json::json!({"error": {"code": code, "message": self.text.unwrap_or_default()}}));
+            *response.status_mut() = self.status;
+            return response;
+        }
         let text = self.text.unwrap_or_else(|| {
             format!(
                 "{}: {}",
@@ -134,4 +196,22 @@ pub fn device(hub: &Hub, headers: &HeaderMap) -> Option<crate::store::Device> {
 
 pub fn authorized(hub: &Hub, headers: &HeaderMap) -> Result<crate::store::Device, Failure> {
     device(hub, headers).ok_or(Failure::status(StatusCode::UNAUTHORIZED))
+}
+
+/// The network address a request came from, as limits count it: the client's on a cloud hub (`ClientIp::key`),
+/// else the peer's; `?` if neither is known.
+pub struct Address(pub String);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Address {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut axum::http::request::Parts, _: &S) -> Result<Address, Self::Rejection> {
+        if let Some(client) = parts.extensions.get::<ClientIp>() {
+            return Ok(Address(client.key()));
+        }
+        Ok(Address(parts.extensions.get::<Peer>().map_or_else(
+            || "?".to_string(),
+            |Peer(address)| address.ip().to_canonical().to_string(),
+        )))
+    }
 }

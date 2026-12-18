@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 ";
 pub const KINDS: [&str; 4] = ["phone", "windows", "gnome", "other"];
+/// A browser, signed in to a cloud hub from the web app (a self-hosted hub keeps it as `other`).
+pub const WEB: &str = "web";
 /// An owner invites, lets in and removes devices; a member uses what is shared and may leave.
 pub const ROLES: [&str; 2] = ["owner", "member"];
 /// A change stamped further ahead than this is taken as now: a clock running fast must not lock a task forever.
@@ -95,12 +97,20 @@ impl Device {
 
 pub struct Store {
     db: Connection,
+    /// A cloud hub's: its devices may be browsers (kind `web`).
+    cloud: bool,
 }
 
 pub type Result<T> = rusqlite::Result<T>;
 
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
+        Store::open_in(path, crate::config::Mode::SelfHost)
+    }
+
+    /// Opens the file for a hub in `mode`. A cloud hub never gives rows without a person to the first person
+    /// (`adopt`): there is nothing of an older hub to take over, and its first person is nobody's.
+    pub fn open_in(path: &Path, mode: crate::config::Mode) -> Result<Store> {
         let db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.execute_batch(SCHEMA)?;
@@ -121,8 +131,13 @@ impl Store {
         }
         db.execute_batch("PRAGMA foreign_keys = ON")?;
         migrate(&db)?;
-        adopt(&db)?;
-        Ok(Store { db })
+        if mode == crate::config::Mode::SelfHost {
+            adopt(&db)?;
+        }
+        Ok(Store {
+            db,
+            cloud: mode == crate::config::Mode::Cloud,
+        })
     }
 
     /// The connection, for the parts that keep their own tables here (`tasks`, `api`).
@@ -146,7 +161,12 @@ impl Store {
         let device = Device {
             id: hex::encode(crate::random::bytes(6)),
             name: if name.is_empty() { "Device".into() } else { name },
-            kind: if KINDS.contains(&kind) { kind } else { "other" }.into(),
+            kind: if KINDS.contains(&kind) || (self.cloud && kind == WEB) {
+                kind
+            } else {
+                "other"
+            }
+            .into(),
             role: if ROLES.contains(&role) { role } else { "member" }.into(),
             platform: py::clean(platform, 60),
             app_version: py::clean(app_version, 20),
@@ -243,6 +263,34 @@ impl Store {
         Ok(())
     }
 
+    /// The mode the database is run in (kv `hub_mode`), written on its first start. A start in the other mode is
+    /// refused unless `force`: a family's database served as a cloud hub would let anyone see everything, and a cloud
+    /// database served self-hosted would let every device see every other. A database from before modes is a
+    /// self-hosted one's; it may become a cloud hub's only while it has no devices.
+    pub fn claim_mode(&self, mode: crate::config::Mode, force: bool) -> std::result::Result<(), String> {
+        let failed = |error: rusqlite::Error| format!("the database: {error}");
+        let kept = self.get("hub_mode").map_err(failed)?;
+        let refused = match kept.as_str() {
+            Some(kept) if kept == mode.as_str() => return Ok(()),
+            Some(kept) => Some(format!(
+                "this database is a {kept} hub's, not a {} one's (ondaero-hub --force-mode to change it)",
+                mode.as_str()
+            )),
+            None if mode == crate::config::Mode::Cloud && self.count_devices().map_err(failed)? > 0 => Some(
+                "this database has devices of a self-hosted hub; a cloud hub starts on a new one (or --force-mode)"
+                    .to_string(),
+            ),
+            None => None,
+        };
+        if let Some(refused) = refused {
+            if !force {
+                return Err(refused);
+            }
+            tracing::warn!("the database becomes a {} hub's (--force-mode)", mode.as_str());
+        }
+        self.put("hub_mode", &json!(mode.as_str())).map_err(failed)
+    }
+
     // Values: JSON text under a key. A missing key reads as null.
 
     pub fn get(&self, key: &str) -> Result<Value> {
@@ -267,7 +315,7 @@ impl Store {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 9] = [
+const MIGRATIONS: [&str; 10] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -426,6 +474,10 @@ const MIGRATIONS: [&str; 9] = [
     // 9: people's e-mail (unique whatever its case) and invitations of new people. Added by `people_email`, each
     // only if it is not there yet.
     "",
+    // 10: cloud accounts: how a person came (`created_via`), an operator's block (`disabled_ms`), their time zone, the
+    // state of their own devices (`person_state`: settings, timer, focus log) and indexes by person. Added by
+    // `cloud_accounts`, each only if it is not there yet; a self-hosted hub never reads them.
+    "",
 ];
 
 /// How many steps `MIGRATIONS` has: a migrated file's `PRAGMA user_version`.
@@ -441,6 +493,7 @@ fn migrate(db: &Connection) -> Result<()> {
                 0 => first_owner(db),
                 7 => board_columns(db),
                 8 => people_email(db),
+                9 => cloud_accounts(db),
                 _ => Ok(()),
             })
             .and_then(|()| db.execute_batch(&format!("PRAGMA user_version = {}", number + 1)));
@@ -518,6 +571,30 @@ fn people_email(db: &Connection) -> Result<()> {
             created_ms INTEGER NOT NULL,
             expires_ms INTEGER NOT NULL
         );
+        ",
+    )
+}
+
+/// Migration 10: what cloud accounts need, each added only if it is missing.
+fn cloud_accounts(db: &Connection) -> Result<()> {
+    let have = columns(db, "users")?;
+    for column in ["created_via TEXT", "disabled_ms INTEGER", "time_zone TEXT"] {
+        let name = column.split(' ').next().unwrap_or_default();
+        if !have.iter().any(|kept| kept == name) {
+            db.execute(&format!("ALTER TABLE users ADD COLUMN {column}"), [])?;
+        }
+    }
+    db.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS person_state (
+            person_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            key TEXT NOT NULL,
+            value TEXT NOT NULL,
+            PRIMARY KEY (person_id, key)
+        );
+        CREATE INDEX IF NOT EXISTS devices_user ON devices (user_id);
+        CREATE INDEX IF NOT EXISTS space_members_user ON space_members (user_id);
+        CREATE INDEX IF NOT EXISTS attachments_by ON attachments (created_by);
         ",
     )
 }
