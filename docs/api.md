@@ -55,7 +55,10 @@ limit, answer errors as `{"error": {"code": "<code>", "message": "<text for peop
 
 | Status | `code` | When |
 |---|---|---|
+| 400 | `bad_request` | `intent` is neither `signin` nor `signup` |
 | 403 | `signup_closed` | sign-up is closed and the address has no account |
+| 404 | `no_account` | `intent` is `signin` and the address has no account |
+| 409 | `account_exists` | `intent` is `signup` and the address has an account |
 | 403 | `wrong_code` | wrong, expired, used or too often tried code (its proof) |
 | 403 | `account_disabled` | the operator disabled the account |
 | 409 | `device_limit` | the account has as many devices as it may (10) |
@@ -78,12 +81,16 @@ Use it as given rather than the page's own origin.
 `POST /v1/email-code`
 
 ```json
-{"email": "ann@example.com"}
+{"email": "ann@example.com", "intent": "signin"}
 ```
 
+`intent` (optional) says what the person came for: `signin` (a Sign in screen) only for an address that has an
+account, `signup` (a Create account screen) only for one that has none. Without it either goes, as before. Send
+the same `intent` to `/v1/email-signin`.
+
 202 `{"status": "accepted"}`: a code is mailed if one may be (not more than three an hour and ten a day to one
-address: past that the answer is the same and nothing is sent). Errors: 403 `signup_closed`, 429 `rate_limited`
-(ten asks an hour from one client), 503 `mail_busy`.
+address: past that the answer is the same and nothing is sent). Errors: 404 `no_account`, 409 `account_exists`,
+403 `signup_closed`, 429 `rate_limited` (ten asks an hour from one client), 503 `mail_busy`.
 
 `POST /v1/email-signin`
 
@@ -125,7 +132,8 @@ before `@`) may be left out. `"recover": true` is added only to recover (below).
 - **Recovery** (no device of the account can say yes): from `recover_after_ms` on, 24 hours after the first such
   wait, a new code and the same request with `"recover": true` gives `"status": "approved"` at once. Before that,
   `recover` does nothing (the answer is pending again). The account's devices and its mailbox are told.
-- Errors: 403 `signup_closed`, 403 `wrong_code` (20 of these from one client in 10 minutes and it is 429
+- Errors: 404 `no_account` and 409 `account_exists` (for `intent`, whatever the proof; each counts as a wrong
+  code), 403 `signup_closed`, 403 `wrong_code` (20 of these from one client in 10 minutes and it is 429
   `rate_limited`), 403 `account_disabled`, 409 `device_limit`, 429 `rate_limited` (five new accounts a day from one
   client).
 

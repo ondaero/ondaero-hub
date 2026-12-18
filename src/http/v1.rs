@@ -390,7 +390,7 @@ async fn email_code(State(hub): State<AppState>, Address(address): Address, byte
         return accepted();
     };
     if hub.is_cloud() {
-        return cloud_email_code(&hub, &mut st, &email);
+        return cloud_email_code(&hub, &mut st, &email, Intent::of(&data)?);
     }
     if !st.email_codes.take(&email) {
         return accepted();
@@ -654,11 +654,12 @@ fn accepted() -> Answer {
 /// A cloud hub's `/v1/email-code`, once the client's limit passed: a six-digit code to any address, worded for
 /// signing in if it has an account and for making one otherwise (only while sign-up is open). The answer is the
 /// same whatever the address: 202, or 503 for everyone while the hub sent its hourly most.
-fn cloud_email_code(hub: &AppState, st: &mut crate::hub::State, email: &str) -> Answer {
+fn cloud_email_code(hub: &AppState, st: &mut crate::hub::State, email: &str, intent: Intent) -> Answer {
     let Some(cloud) = hub.cloud() else {
         return accepted();
     };
     let person = tasks::person_by_email(st.store.connection(), email).map_err(crate::hub::db_error)?;
+    intent.check(person.is_some())?;
     if person.is_none() && !cloud.signup_open {
         return Err(signup_closed());
     }
@@ -722,6 +723,48 @@ fn signup_closed() -> Failure {
     )
 }
 
+/// What the person came for, said by the client in `intent`: `signin` only for an address that has an account
+/// (else 404 `no_account`), `signup` only for one that has none (else 409 `account_exists`); no `intent` is
+/// either, as before. A cloud hub only: the answer tells whether the address has an account, as `signup_closed`
+/// does, and both requests are limited per client.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Intent {
+    Any,
+    SignIn,
+    SignUp,
+}
+
+impl Intent {
+    fn of(data: &crate::py::Object) -> Result<Intent, Failure> {
+        match data.get("intent").and_then(Value::as_str) {
+            None => Ok(Intent::Any),
+            Some("signin") => Ok(Intent::SignIn),
+            Some("signup") => Ok(Intent::SignUp),
+            Some(_) => Err(Failure::coded(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "intent is signin or signup",
+            )),
+        }
+    }
+
+    fn check(self, has_account: bool) -> Result<(), Failure> {
+        match (self, has_account) {
+            (Intent::SignIn, false) => Err(Failure::coded(
+                StatusCode::NOT_FOUND,
+                "no_account",
+                "no account has this address: create one",
+            )),
+            (Intent::SignUp, true) => Err(Failure::coded(
+                StatusCode::CONFLICT,
+                "account_exists",
+                "an account has this address already: sign in",
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
 fn wrong_code() -> Failure {
     Failure::coded(StatusCode::FORBIDDEN, "wrong_code", "wrong or expired code")
 }
@@ -762,13 +805,17 @@ async fn email_signin(State(hub): State<AppState>, Address(address): Address, by
     let Some(email) = tasks::clean_email(&py::text_of(&data, "email", "")) else {
         return wrong(&mut st);
     };
-    // While sign-up is closed an address with no account is told so, whatever the proof (it got no code); each
-    // such answer counts as a wrong try of the client.
-    if !cloud.signup_open
-        && tasks::person_by_email(st.store.connection(), &email)
-            .map_err(crate::hub::db_error)?
-            .is_none()
-    {
+    // An address that does not fit the client's `intent`, or has no account while sign-up is closed, is told so
+    // whatever the proof (it got no code); each such answer counts as a wrong try of the client.
+    let intent = Intent::of(&data)?;
+    let has_account = tasks::person_by_email(st.store.connection(), &email)
+        .map_err(crate::hub::db_error)?
+        .is_some();
+    if let Err(failure) = intent.check(has_account) {
+        st.mailed.wrong.take(&address);
+        return Err(failure);
+    }
+    if !cloud.signup_open && !has_account {
         st.mailed.wrong.take(&address);
         return Err(signup_closed());
     }

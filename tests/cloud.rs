@@ -2151,3 +2151,51 @@ async fn the_public_address_has_one_spelling_for_info_and_proofs() {
     assert_eq!(made.status, 200, "{}", made.text());
     assert_eq!(made.json()["server"]["url"], common::CLOUD_URL);
 }
+
+#[tokio::test]
+async fn sign_in_and_sign_up_say_what_they_are_for() {
+    let hub = TestHub::start_cloud().await;
+    let inbox = mail_on(&hub);
+    let client = hub.client();
+    common::account(&hub, "known@example.test");
+    let code_for = |email: &str, intent: &str| {
+        let client = hub.client();
+        let body = json!({"email": email, "intent": intent});
+        async move {
+            let answer = client.post("/v1/email-code", None, body).await;
+            (answer.status, answer.json()["error"]["code"].clone())
+        }
+    };
+    // Sign in with an address that has no account, sign up with one that has: told so, nothing mailed.
+    assert_eq!(code_for("new@example.test", "signin").await, (404, json!("no_account")));
+    assert_eq!(
+        code_for("Known@example.test", "signup").await,
+        (409, json!("account_exists"))
+    );
+    assert!(inbox.lock().unwrap().is_empty());
+    // The fitting ones get a code.
+    assert_eq!(code_for("known@example.test", "signin").await.0, 202);
+    assert_eq!(code_for("new@example.test", "signup").await.0, 202);
+    assert_eq!(inbox.lock().unwrap().len(), 2);
+    // Anything else is a bad request.
+    assert_eq!(code_for("known@example.test", "maybe").await.0, 400);
+    // The sign-in request checks it too, whatever the proof, and makes no account.
+    let proof = ondaero_hub::joining::proof("123456", common::CLOUD_URL);
+    let mut body = signin_body("other@example.test", &proof);
+    body["intent"] = json!("signin");
+    let answer = client.post("/v1/email-signin", None, body).await;
+    assert_eq!(
+        (answer.status, answer.json()["error"]["code"].clone()),
+        (404, json!("no_account"))
+    );
+    // A new address signing up with its code makes the account.
+    let code = last_code(&inbox, "new@example.test");
+    let mut body = signin_body(
+        "new@example.test",
+        &ondaero_hub::joining::proof(&code, common::CLOUD_URL),
+    );
+    body["intent"] = json!("signup");
+    let made = client.post("/v1/email-signin", None, body).await;
+    assert_eq!(made.status, 200, "{}", made.text());
+    assert_eq!(made.json()["status"], "approved");
+}
