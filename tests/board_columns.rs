@@ -352,6 +352,44 @@ async fn columns_and_task_columns_on_the_socket() {
     assert_eq!(empty["list"]["columns"], json!([]));
 }
 
+/// The browser writes ordinary tags; active and reconnecting native clients must
+/// see the same selection without a timer or a live browser.
+#[tokio::test]
+async fn device_reminders_across_rest_and_native_clients() {
+    let hub = TestHub::start_cloud().await;
+    let api = hub.client();
+    let user = common::account(&hub, "reminders@example.test");
+    let (owner, _) = common::device_for(&hub, &user, "Browser", "web", "owner");
+    let (desktop, _) = common::device_for(&hub, &user, "Desktop", "windows", "owner");
+    let (phone, _) = common::device_for(&hub, &user, "Android", "phone", "owner");
+    let (mut pc, _) = api.connect_ws(&desktop).await;
+    let made = call(
+        &api,
+        "POST",
+        "/api/v1/tasks",
+        &owner,
+        Some(json!({"title":"Send report","tags":["work","ondaero-pc"]})),
+    )
+    .await;
+    assert_eq!(made.status, 201, "{}", made.text());
+    let id = made.json()["task_id"].as_str().unwrap().to_owned();
+    let event = next_where(&mut pc, "task", |m| m["task"]["id"] == id).await;
+    assert_eq!(event["task"]["tags"], json!(["work", "ondaero-pc"]));
+    let path = format!("/api/v1/tasks/{id}");
+    let changed = edit(&api, &path, &owner, Some(json!({"tags":["work","ondaero-phone"]}))).await;
+    assert_eq!(changed.status, 200, "{}", changed.text());
+    let (_, welcome) = api.connect_ws(&phone).await;
+    let task = welcome["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == id)
+        .unwrap();
+    assert_eq!(task["tags"], json!(["work", "ondaero-phone"]));
+    let off = edit(&api, &path, &owner, Some(json!({"tags":["work"]}))).await;
+    assert_eq!(off.json()["task"]["tags"], json!(["work"]));
+}
+
 /// Over REST: lists show their columns, `PATCH /api/v1/lists/{id}` sets them with the same rules, and tasks take
 /// `column_id` (one of their list's columns, else 422).
 #[tokio::test]
