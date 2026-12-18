@@ -36,6 +36,7 @@ pub fn routes() -> Router<Arc<Api>> {
         )
         .route("/api/v1/spaces/{space}/overview", get(team_overview))
         .route("/api/v1/personal-plan", get(list_personal_plan))
+        .route("/api/v1/lists/{id}/layout", put(set_layout))
         .route("/api/v1/personal-plan/{id}", put(set_personal_plan))
         .route("/api/v1/board-invites", post(board_invite))
         .route("/api/v1/invites", get(invite_list).post(invite_create))
@@ -265,6 +266,14 @@ async fn list_personal_plan(State(api): Shared, headers: HeaderMap) -> Answer {
     Ok(reply(
         StatusCode::OK,
         &ops::list_personal_plan(&api, &actor).map_err(fail(&api))?,
+    ))
+}
+
+async fn set_layout(State(api): Shared, headers: HeaderMap, Path(id): Path<String>, bytes: Bytes) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest)?;
+    Ok(reply(
+        StatusCode::OK,
+        &ops::set_layout(&api, &actor, &id, &body(&bytes)?).map_err(fail(&api))?,
     ))
 }
 

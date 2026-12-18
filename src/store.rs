@@ -327,7 +327,7 @@ impl Store {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 14] = [
+const MIGRATIONS: [&str; 15] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -523,7 +523,15 @@ const MIGRATIONS: [&str; 14] = [
         person TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
         key_hash TEXT UNIQUE NOT NULL
     );",
-    // 14: files offered by one person to another (kept until taken, refused or out of time), whom a person takes no
+    // 14: a person's view of a list, independent of the shared columns.
+    "CREATE TABLE IF NOT EXISTS member_list_layout (
+        person_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        list_id TEXT NOT NULL REFERENCES lists(id) ON DELETE CASCADE,
+        layout TEXT NOT NULL CHECK(layout IN ('list','board')),
+        PRIMARY KEY(person_id,list_id)
+    );
+    CREATE INDEX IF NOT EXISTS member_layout_list ON member_list_layout(list_id);",
+    // 15: files offered by one person to another (kept until taken, refused or out of time), whom a person takes no
     // files from, and the device each API token was made on (`token_devices`), so it ends with that device.
     "
     CREATE TABLE IF NOT EXISTS transfers (
@@ -565,7 +573,7 @@ fn migrate(db: &Connection) -> Result<()> {
                 8 => people_email(db),
                 9 => cloud_accounts(db),
                 10 => people_lang(db),
-                13 => token_devices(db),
+                14 => token_devices(db),
                 _ => Ok(()),
             })
             .and_then(|()| db.execute_batch(&format!("PRAGMA user_version = {}", number + 1)));
@@ -655,7 +663,7 @@ fn people_lang(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Migration 14: the device an API token was made on, added only if it is missing. Tokens from before it (and those of
+/// Migration 15: the device an API token was made on, added only if it is missing. Tokens from before it (and those of
 /// `ondaero-hub token add`) have none.
 fn token_devices(db: &Connection) -> Result<()> {
     if !columns(db, "api_tokens")?.iter().any(|kept| kept == "device_id") {

@@ -92,7 +92,9 @@ fn today(clock: &Clock) -> Value {
 /// The lists the caller sees, with today's date in the hub's time zone.
 pub fn lists(api: &Api, actor: &Actor) -> Result<Value> {
     reading(api, |db, clock| {
-        Ok(json!({"lists": tasks::list_lists(db, actor)?, "today": today(clock)}))
+        Ok(
+            json!({"lists": tasks::list_lists(db, actor)?, "layouts":tasks::list_layouts(db, &actor.user_id)?, "today": today(clock)}),
+        )
     })
 }
 
@@ -203,6 +205,15 @@ pub fn list_personal_plan(api: &Api, actor: &Actor) -> Result<Value> {
             .collect();
         Ok(json!({"tasks":tasks,"today":today(clock)}))
     })
+}
+
+pub fn set_layout(api: &Api, actor: &Actor, id: &str, args: &Object) -> Result<Value> {
+    only(args, &["layout"])?;
+    let layout = text(args, "layout")?.ok_or_else(|| invalid("layout", "required"))?;
+    let st = api.hub.lock();
+    let event = tasks::set_layout(st.store.connection(), actor, id, &layout)?;
+    api.hub.send_users(&st, std::slice::from_ref(&actor.user_id), &event);
+    Ok(event)
 }
 
 pub fn set_personal_plan(api: &Api, actor: &Actor, id: &str, args: &Object) -> Result<Value> {

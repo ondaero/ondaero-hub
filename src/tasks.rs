@@ -294,6 +294,32 @@ fn list_role(db: &Connection, user: &str, list: &str) -> Result<Option<Role>> {
         .map(|s| Role::of(&s)))
 }
 
+pub fn list_layouts(db: &Connection, user: &str) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut statement = db.prepare(
+        "SELECT p.list_id,p.layout FROM member_list_layout p
+         JOIN list_access a ON a.list_id=p.list_id AND a.user_id=p.person_id WHERE p.person_id=?",
+    )?;
+    Ok(statement
+        .query_map([user], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn set_layout(db: &Connection, actor: &Actor, list: &str, layout: &str) -> Result<Value> {
+    if !actor.write {
+        return Err(Error::Scope);
+    }
+    list_role(db, &actor.user_id, list)?.ok_or(Error::NotFound("list"))?;
+    if !matches!(layout, "list" | "board") {
+        return Err(invalid("layout", "expected list or board"));
+    }
+    db.execute(
+        "INSERT INTO member_list_layout(person_id,list_id,layout) VALUES (?,?,?)
+         ON CONFLICT(person_id,list_id) DO UPDATE SET layout=excluded.layout",
+        params![actor.user_id, list, layout],
+    )?;
+    Ok(json!({"t":"team_layout_changed","list_id":list,"layout":layout}))
+}
+
 fn write_board(db: &Connection, actor: &Actor, list: &str) -> Result<()> {
     let r = list_role(db, &actor.user_id, list)?.ok_or(Error::NotFound("list"))?;
     if !actor.write {

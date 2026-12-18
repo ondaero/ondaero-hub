@@ -1175,6 +1175,11 @@ impl Hub {
                     .collect();
                 Ok(json!(plan))
             }
+            "layout_set" => {
+                let event = tasks::set_layout(db, &actor, field("list_id")?, field("layout")?)?;
+                self.send_users(st, std::slice::from_ref(&actor.user_id), &event);
+                Ok(event)
+            }
             "plan_set" => {
                 let task_id = field("task_id")?;
                 let day = match message.get("day") {
