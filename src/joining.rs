@@ -122,6 +122,18 @@ impl Status {
     }
 }
 
+/// The scan id locates a request. Only the initiating PC holds the separate finish secret.
+#[derive(Clone)]
+pub struct PcLogin {
+    pub secret_hash: String,
+    pub name: String,
+    pub version: String,
+    pub check: String,
+    pub until: Instant,
+    pub approved_by: Option<(String, String)>,
+    pub denied: bool,
+}
+
 pub struct Join {
     pub id: String,
     pub name: String,

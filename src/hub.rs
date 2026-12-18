@@ -200,6 +200,8 @@ pub struct State {
     pub tries: Tries,
     /// E-mailed sign-in codes asked for, per address and per network address.
     pub email_codes: Window,
+    pub pc_logins: HashMap<String, joining::PcLogin>,
+    pub pc_ips: Window,
     pub guest_ips: Window,
     pub guest_total: Window,
     pub email_ips: Window,
@@ -323,6 +325,8 @@ impl Hub {
             joins: HashMap::new(),
             tries: Tries::default(),
             email_codes: Window::new(joining::EMAIL_CODES_PER_ADDRESS, joining::EMAIL_CODES_SECONDS),
+            pc_logins: HashMap::new(),
+            pc_ips: Window::new(20, 300),
             guest_ips: Window::new(5, 3600),
             guest_total: Window::new(120, 3600),
             email_ips: Window::new(joining::EMAIL_CODES_PER_IP, joining::EMAIL_CODES_SECONDS),
@@ -494,6 +498,7 @@ impl Hub {
                 "setup": false,
                 "email_signin": true,
                 "email_code_only": cloud.email_code_only,
+                "qr_signin": true,
             });
         }
         json!({

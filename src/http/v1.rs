@@ -32,6 +32,7 @@ pub fn routes(cloud: bool) -> Router<AppState> {
     if cloud {
         routes
             .route("/v1/email-signin", post(email_signin))
+            .route("/v1/qr-signin", post(qr_signin))
             .route("/v1/guest", post(guest))
             .route("/v1/account/delete-code", post(account_delete_code))
             .route("/v1/account/delete", post(account_delete))
@@ -106,6 +107,134 @@ async fn guest(State(hub): State<AppState>, Address(address): Address, bytes: By
         response["key"] = json!(key);
     }
     Ok(json(&response))
+}
+
+/// QR login is separate from invitations: the phone supplies the account, the PC claims it once.
+/// Never put the PC secret in the QR, a URL, a notification or a phone response.
+async fn qr_signin(State(hub): State<AppState>, Address(address): Address, headers: HeaderMap, bytes: Bytes) -> Answer {
+    const TTL: u64 = 180;
+    let cloud = hub.cloud().ok_or_else(|| Failure::status(StatusCode::NOT_FOUND))?;
+    let data = body(&bytes)?;
+    let action = py::text_of(&data, "action", "");
+    let missing = || Failure::new(StatusCode::NOT_FOUND, "QR expired or already used");
+    let limit = || Failure::coded(StatusCode::CONFLICT, "device_limit", "device limit");
+    let mut st = hub.lock();
+    let now = Instant::now();
+    if action == "start" {
+        if !st.pc_ips.take(&address) {
+            return Err(too_many());
+        }
+        st.pc_logins.retain(|_, r| r.until > now);
+        if st.pc_logins.len() >= 4096 {
+            return Err(too_many());
+        }
+        let id = crate::random::token_urlsafe(24);
+        let secret = crate::random::token_urlsafe(32);
+        let check = joining::digits();
+        let name = py::clean(&py::text_of(&data, "name", "Windows"), 40);
+        let name = if name.is_empty() { "Windows".to_owned() } else { name };
+        st.pc_logins.insert(
+            id.clone(),
+            joining::PcLogin {
+                secret_hash: digest(&secret),
+                name,
+                version: py::cut(&py::text_of(&data, "app_version", ""), 20),
+                check: check.clone(),
+                until: now + Duration::from_secs(TTL),
+                approved_by: None,
+                denied: false,
+            },
+        );
+        return Ok(json(&json!({"id":id,"secret":secret,"check":check,"expires_in":TTL})));
+    }
+    let id = py::text_of(&data, "id", "");
+    let phone = matches!(action.as_str(), "preview" | "approve" | "deny");
+    let owner = if phone {
+        Some(
+            hub.device_of(&st, &super::bearer(&headers))
+                .filter(|d| d.is_owner())
+                .ok_or_else(|| Failure::status(StatusCode::UNAUTHORIZED))?,
+        )
+    } else {
+        None
+    };
+    let req = st
+        .pc_logins
+        .get(&id)
+        .filter(|r| r.until > now)
+        .cloned()
+        .ok_or_else(missing)?;
+    if let Some(owner) = owner {
+        if req.denied || req.approved_by.is_some() {
+            return Err(missing());
+        }
+        if action == "preview" {
+            return Ok(json(&json!({"name":req.name,"check":req.check})));
+        }
+        if data.get("check").and_then(Value::as_str) != Some(req.check.as_str()) {
+            return Err(missing());
+        }
+        if action == "deny" {
+            st.pc_logins.get_mut(&id).ok_or_else(missing)?.denied = true;
+            return Ok(json(&json!({"status":"denied"})));
+        }
+        if hub.devices_of(&st, &owner.user_id) >= cloud.limits.devices {
+            return Err(limit());
+        }
+        st.pc_logins.get_mut(&id).ok_or_else(missing)?.approved_by = Some((owner.id, owner.user_id));
+        return Ok(json(&json!({"status":"ready"})));
+    }
+    if !joining::same(&req.secret_hash, &digest(&py::text_of(&data, "secret", ""))) {
+        return Err(missing());
+    }
+    if action == "cancel" || req.denied {
+        st.pc_logins.remove(&id);
+        return Ok(json(&json!({"status":"denied"})));
+    }
+    if !matches!(action.as_str(), "poll" | "finish") {
+        return Err(missing());
+    }
+    let Some((approver, person)) = req.approved_by else {
+        return Ok(json(&json!({"status":"pending"})));
+    };
+    // Approval is revoked if the phone was removed or the account was disabled.
+    if !st
+        .devices
+        .get(&approver)
+        .is_some_and(|d| d.is_owner() && d.user_id == person)
+        || st.disabled.contains(&person)
+        || tasks::disabled(st.store.connection(), &person).map_err(crate::hub::db_error)?
+    {
+        st.pc_logins.remove(&id);
+        return Err(missing());
+    }
+    let email: String =
+        st.store
+            .connection()
+            .query_row("SELECT coalesce(email,'') FROM users WHERE id=?", [&person], |r| {
+                r.get(0)
+            })?;
+    if action == "poll" {
+        let label = match email.split_once('@') {
+            Some((local, domain)) => format!("{}***@{}", py::cut(local, 2), domain),
+            None => format!("Ondaero · {}", py::cut(&person, 8)),
+        };
+        return Ok(json(&json!({"status":"ready","account":label})));
+    }
+    if hub.devices_of(&st, &person) >= cloud.limits.devices {
+        return Err(limit());
+    }
+    let (device, token) = st
+        .store
+        .add_device(&req.name, "windows", "owner", "Windows", &req.version, Some(&person))?;
+    st.pc_logins.remove(&id);
+    st.devices.insert(device.id.clone(), device.clone());
+    hub.signed_in(&mut st, &device, "approved");
+    hub.device_changed(&st, &device.id);
+    Ok(json(
+        &json!({"status":"approved","token":token,"device_id":device.id,"person_id":person,
+        "created":false,"email":email,"device":device.public(false),"server":cloud_server(&hub,&st)}),
+    ))
 }
 
 async fn info(State(hub): State<AppState>) -> Answer {

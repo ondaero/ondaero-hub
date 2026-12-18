@@ -1724,10 +1724,14 @@ enum Case {
     SelfHost,
 }
 
-const CASES: [(&str, Case); 47] = [
+const CASES: [(&str, Case); 48] = [
     ("/healthz", Case::Open),
     ("/v1/info", Case::Open),
     ("/v1/guest", Case::Open),
+    (
+        "/v1/qr-signin",
+        Case::Test("pc_qr_requires_phone_consent_and_separate_single_use_pc_secret"),
+    ),
     ("/v1/app", Case::Open),
     ("/v1/app/apk", Case::Open),
     ("/api/v1", Case::Open),
@@ -2459,4 +2463,95 @@ async fn guest_recovery_and_qr_preserve_identity_and_require_approval() {
         assert_eq!(c.post("/v1/guest", None, json!({"action":"create"})).await.status, 200);
     }
     assert_eq!(c.post("/v1/guest", None, json!({"action":"create"})).await.status, 429);
+}
+
+#[tokio::test]
+async fn pc_qr_requires_phone_consent_and_separate_single_use_pc_secret() {
+    let hub = TestHub::start_cloud().await;
+    let inbox = mail_on(&hub);
+    let c = hub.client();
+    let phone = email_signin(&hub, &inbox, "qr@example.test", json!({})).await.json();
+    let token = phone["token"].as_str();
+    let path = "/v1/qr-signin";
+    let other = email_signin(&hub, &inbox, "otherqr@example.test", json!({}))
+        .await
+        .json();
+    let start = json!({"action":"start","name":"My PC"});
+    let req = c.post(path, None, start.clone()).await.json();
+    let id = &req["id"];
+    assert_eq!(id.as_str().unwrap().len(), 32);
+    assert_eq!(req["check"].as_str().unwrap().len(), 6);
+    let preview = json!({"action":"preview","id":id});
+    let approve = json!({"action":"approve","id":id,"check":req["check"],"person_id":"someone-else"});
+    let finish = json!({"action":"finish","id":id,"secret":req["secret"]});
+    assert_eq!(c.post(path, None, preview.clone()).await.status, 401);
+    assert_eq!(c.post(path, None, approve.clone()).await.status, 401);
+    assert_eq!(
+        c.post(path, token, preview.clone()).await.json(),
+        json!({"name":"My PC","check":req["check"]})
+    );
+    assert_eq!(c.post(path, None, finish.clone()).await.json()["status"], "pending");
+    assert_eq!(
+        c.post(path, token, json!({"action":"approve","id":id,"check":"bad"}))
+            .await
+            .status,
+        404
+    );
+    assert_eq!(c.post(path, token, approve.clone()).await.json()["status"], "ready");
+    assert_eq!(c.post(path, other["token"].as_str(), approve.clone()).await.status, 404);
+    assert_eq!(c.post(path, token, approve).await.status, 404);
+    assert_eq!(
+        c.post(path, None, json!({"action":"finish","id":id,"secret":id}))
+            .await
+            .status,
+        404
+    );
+    let poll = json!({"action":"poll","id":id,"secret":req["secret"]});
+    let ready = c.post(path, None, poll).await.json();
+    assert_eq!(ready["status"], "ready");
+    assert!(ready.get("token").is_none());
+    let result = c.post(path, None, finish.clone()).await.json();
+    assert_eq!(result["status"], "approved");
+    assert_eq!(result["person_id"], phone["person_id"]);
+    assert_eq!(result["email"], "qr@example.test");
+    assert_eq!(result["device"]["name"], "My PC");
+    let _ws = c.connect_ws(result["token"].as_str().unwrap()).await;
+    assert_eq!(c.post(path, None, finish).await.status, 404);
+    assert_eq!(c.post(path, token, preview).await.status, 404);
+    for action in ["cancel", "deny", "expire", "revoke"] {
+        let r = c.post(path, None, start.clone()).await.json();
+        let id = &r["id"];
+        let mut pc = json!({"id":id,"secret":r["secret"],"action":"cancel"});
+        match action {
+            "cancel" => assert_eq!(c.post(path, None, pc.clone()).await.status, 200),
+            "deny" => assert_eq!(
+                c.post(path, token, json!({"action":"deny","id":id,"check":r["check"]}))
+                    .await
+                    .status,
+                200
+            ),
+            "expire" => {
+                hub.hub.lock().pc_logins.get_mut(id.as_str().unwrap()).unwrap().until = std::time::Instant::now()
+            }
+            _ => {
+                assert_eq!(
+                    c.post(path, token, json!({"action":"approve","id":id,"check":r["check"]}))
+                        .await
+                        .status,
+                    200
+                );
+                hub.hub
+                    .lock()
+                    .devices
+                    .shift_remove(phone["device_id"].as_str().unwrap());
+            }
+        }
+        pc["action"] = json!("finish");
+        let reply = c.post(path, None, pc).await;
+        if action == "deny" {
+            assert_eq!(reply.json()["status"], "denied");
+        } else {
+            assert_eq!(reply.status, 404);
+        }
+    }
 }

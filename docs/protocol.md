@@ -457,3 +457,14 @@ device moved, set `ONDAERO_HUB_PLAIN=0` (or remove the token file): the plain po
 the Ondaero app) can still be asked to reject a call. The Ondaero apps send the phone's notifications, calls and
 batteries as protocol 2 `event`s and device updates, and they leave the first hub's line alone while protocol 2 is
 up.
+
+### Sign in on a PC with a phone
+
+Cloud hubs that advertise `qr_signin` in /v1/info accept JSON POST /v1/qr-signin.
+The PC sends action `start`, name and app_version, receiving id, secret, check and expires_in (180 seconds).
+Only `ondaero://pc/v1/<id>` goes in the QR. Keep the separate secret in memory and out of URLs.
+A signed-in owner scans it and sends `preview` with id to its own server, compares name and check,
+then explicitly sends `approve` or `deny` with id and check. No account is selected by the PC.
+The PC sends id and secret for `poll` (pending, denied, or ready with a masked account label),
+`cancel` or `finish` after local confirmation. Only a successful finish adds the device and returns
+the normal approved payload with the account email. Expired or reused requests return 404.
