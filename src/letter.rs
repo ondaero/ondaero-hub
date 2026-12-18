@@ -265,7 +265,9 @@ mod previews {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/mail-previews");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("logo.png"), super::LOGO).unwrap();
-        let mut index = String::from("<!DOCTYPE html><meta charset=utf-8><title>Ondaero e-mails</title><body style=\"margin:0;font-family:sans-serif;background:#ddd\">");
+        let mut index = String::from(
+            "<!DOCTYPE html><meta charset=utf-8><title>Ondaero e-mails</title><body style=\"margin:0;font-family:sans-serif;background:#ddd\">",
+        );
         for (name, subject, text) in &letters {
             let page = super::html(subject, text).replace("cid:logo", "logo.png");
             std::fs::write(dir.join(format!("{name}.html")), &page).unwrap();
