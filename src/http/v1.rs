@@ -32,6 +32,7 @@ pub fn routes(cloud: bool) -> Router<AppState> {
     if cloud {
         routes
             .route("/v1/email-signin", post(email_signin))
+            .route("/v1/guest", post(guest))
             .route("/v1/account/delete-code", post(account_delete_code))
             .route("/v1/account/delete", post(account_delete))
     } else {
@@ -39,6 +40,72 @@ pub fn routes(cloud: bool) -> Router<AppState> {
             .route("/v1/register", post(register))
             .route("/v1/setup", post(setup))
     }
+}
+
+/// Start an independent personal cloud, or prove possession of its recovery key.
+/// Recovery never looks up an e-mail address or admits a device to a named account.
+async fn guest(State(hub): State<AppState>, Address(address): Address, bytes: Bytes) -> Answer {
+    use rusqlite::OptionalExtension;
+    let cloud = hub.cloud().ok_or_else(|| Failure::status(StatusCode::NOT_FOUND))?;
+    let data = body(&bytes)?;
+    let mut st = hub.lock();
+    let action = py::text_of(&data, "action", "");
+    let mut recovery = None;
+    let (device, token) = match action.as_str() {
+        "create" if !cloud.signup_open => return Err(signup_closed()),
+        "create" if data.len() == 1 => {
+            if !st.guest_ips.take(&address) || !st.guest_total.take("hub") {
+                return Err(too_many());
+            }
+            let secret = crate::random::token_urlsafe(32);
+            let tx = st.store.connection().unchecked_transaction()?;
+            let (id, _, _) = tasks::add_user(&tx, "Ondaero").map_err(crate::hub::db_error)?;
+            tx.execute("UPDATE users SET created_via='guest' WHERE id=?", [&id])?;
+            tx.execute(
+                "INSERT INTO guest_recovery(person,key_hash) VALUES (?,?)",
+                [&id, &digest(&secret)],
+            )?;
+            if cloud.limits.devices == 0 {
+                return Err(Failure::coded(StatusCode::CONFLICT, "device_limit", "device limit"));
+            }
+            let issued = st.store.add_device("Browser", "web", "owner", "Web", "", Some(&id))?;
+            tx.commit()?;
+            recovery = Some(secret);
+            issued
+        }
+        "recover" => {
+            if st.tries.blocked(&address) {
+                return Err(too_many());
+            }
+            let key = py::text_of(&data, "key", "");
+            let found = st
+                .store
+                .connection()
+                .query_row(
+                    "SELECT person FROM guest_recovery g JOIN users u ON u.id=g.person
+                 WHERE key_hash=? AND u.disabled_ms IS NULL AND u.email IS NULL AND u.created_via='guest'",
+                    [digest(key.trim())],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            let Some(id) = found else {
+                st.tries.failed(&address);
+                return Err(Failure::new(StatusCode::FORBIDDEN, "invalid recovery key"));
+            };
+            if hub.devices_of(&st, &id) >= cloud.limits.devices {
+                return Err(Failure::coded(StatusCode::CONFLICT, "device_limit", "device limit"));
+            }
+            st.store.add_device("Browser", "web", "owner", "Web", "", Some(&id))?
+        }
+        _ => return Err(Failure::new(StatusCode::BAD_REQUEST, "action")),
+    };
+    st.devices.insert(device.id.clone(), device.clone());
+    hub.device_changed(&st, &device.id);
+    let mut response = json!({"token":token,"device_id":device.id,"status":"approved"});
+    if let Some(key) = recovery {
+        response["key"] = json!(key);
+    }
+    Ok(json(&response))
 }
 
 async fn info(State(hub): State<AppState>) -> Answer {

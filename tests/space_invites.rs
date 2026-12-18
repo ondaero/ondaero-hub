@@ -207,7 +207,7 @@ fn board_migration_preserves_v11_accounts_and_tasks() {
         let db = store.connection();
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(),
-            12
+            13
         );
         assert_eq!(
             db.query_row("SELECT lang FROM users WHERE id=?", [&owner.user_id], |r| r

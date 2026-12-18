@@ -315,7 +315,7 @@ impl Store {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 12] = [
+const MIGRATIONS: [&str; 13] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -506,6 +506,11 @@ const MIGRATIONS: [&str; 12] = [
         JOIN lists l ON l.id=a.list_id WHERE a.accepted=1 AND l.deleted=0
         AND NOT EXISTS (SELECT 1 FROM space_members m WHERE m.space_id=l.space_id AND m.user_id=a.user_id);
     ",
+    // 13: recovery secrets are random, never stored in the clear, and separate from e-mail accounts.
+    "CREATE TABLE IF NOT EXISTS guest_recovery (
+        person TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        key_hash TEXT UNIQUE NOT NULL
+    );",
 ];
 
 /// How many steps `MIGRATIONS` has: a migrated file's `PRAGMA user_version`.

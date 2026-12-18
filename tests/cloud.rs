@@ -77,9 +77,9 @@ fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         };
         let store = Store::open(&path).unwrap();
         let db = store.connection();
-        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 12);
+        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 13);
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 12, "{fixture}");
+        assert_eq!(version, 13, "{fixture}");
         let users = columns(db, "users");
         for column in [
             "id",
@@ -133,7 +133,7 @@ fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         let store = Store::open(&path).unwrap();
         let db = store.connection();
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
         assert_eq!(count_in(db, "person_state"), 1);
         assert_eq!(count_in(db, "devices"), devices_before);
     }
@@ -1665,9 +1665,10 @@ enum Case {
     SelfHost,
 }
 
-const CASES: [(&str, Case); 46] = [
+const CASES: [(&str, Case); 47] = [
     ("/healthz", Case::Open),
     ("/v1/info", Case::Open),
+    ("/v1/guest", Case::Open),
     ("/v1/app", Case::Open),
     ("/v1/app/apk", Case::Open),
     ("/api/v1", Case::Open),
@@ -2349,4 +2350,54 @@ async fn browser_pc_phone_sync_and_board_guest_isolation() {
             .status,
         403
     );
+}
+
+#[tokio::test]
+async fn guest_recovery_and_qr_preserve_identity_and_require_approval() {
+    let hub = TestHub::start_cloud().await;
+    let c = hub.client();
+    let account = c.post("/v1/guest", None, json!({"action":"create"})).await.json();
+    let web = account["token"].as_str().unwrap();
+    let key = account["key"].as_str().unwrap();
+    let (mut ws, welcome) = c.connect_ws(web).await;
+    let me = &welcome["me"]["person_id"];
+    assert!(me.is_string());
+    let inv = c.post("/v1/invites", Some(web), json!({"role":"owner"})).await.json();
+    let proof = ondaero_hub::joining::proof(inv["code"].as_str().unwrap(), common::CLOUD_URL);
+    let body = json!({"proof":proof,"kind":"phone","name":"Android"});
+    let req = c.post("/v1/join", None, body.clone()).await.json();
+    assert_eq!(req["status"], "pending");
+    assert!(req.get("token").is_none());
+    assert_eq!(c.post("/v1/join", None, body).await.status, 403);
+    let asking = ws.next_of("join_request").await;
+    assert_eq!(asking["check"], req["check"]);
+    let path = format!("/v1/joins/{}", req["join"].as_str().unwrap());
+    assert_eq!(c.get(&path, None).await.json()["status"], "pending");
+    assert_eq!(c.post(&path, Some(web), json!({"allow":true})).await.status, 200);
+    let phone = c.get(&path, None).await.json();
+    assert_eq!(phone["person_id"], *me);
+    assert_eq!(c.get(&path, None).await.status, 404);
+    let made = c
+        .post("/api/v1/tasks", phone["token"].as_str(), json!({"title":"Kept"}))
+        .await
+        .json();
+    let url = format!("/api/v1/tasks/{}", made["task_id"].as_str().unwrap());
+    assert_eq!(
+        c.post("/v1/guest", None, json!({"action":"recover","key":"invalid"}))
+            .await
+            .status,
+        403
+    );
+    let back = c
+        .post("/v1/guest", None, json!({"action":"recover","key":key}))
+        .await
+        .json();
+    assert!(back.get("key").is_none());
+    assert_eq!(c.get(&url, back["token"].as_str()).await.json()["title"], "Kept");
+    let other = c.post("/v1/guest", None, json!({"action":"create"})).await.json();
+    assert_eq!(c.get(&url, other["token"].as_str()).await.status, 404);
+    for _ in 0..3 {
+        assert_eq!(c.post("/v1/guest", None, json!({"action":"create"})).await.status, 200);
+    }
+    assert_eq!(c.post("/v1/guest", None, json!({"action":"create"})).await.status, 429);
 }

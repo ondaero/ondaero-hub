@@ -200,6 +200,8 @@ pub struct State {
     pub tries: Tries,
     /// E-mailed sign-in codes asked for, per address and per network address.
     pub email_codes: Window,
+    pub guest_ips: Window,
+    pub guest_total: Window,
     pub email_ips: Window,
     /// A cloud hub's mailed codes (six digits) and their limits.
     pub mailed: joining::MailedCodes,
@@ -321,6 +323,8 @@ impl Hub {
             joins: HashMap::new(),
             tries: Tries::default(),
             email_codes: Window::new(joining::EMAIL_CODES_PER_ADDRESS, joining::EMAIL_CODES_SECONDS),
+            guest_ips: Window::new(5, 3600),
+            guest_total: Window::new(120, 3600),
             email_ips: Window::new(joining::EMAIL_CODES_PER_IP, joining::EMAIL_CODES_SECONDS),
             mailed: joining::MailedCodes::default(),
             hub_name,
