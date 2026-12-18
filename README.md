@@ -136,6 +136,7 @@ with devices does not start as a cloud one unless `ondaero-hub --force-mode` is 
 | `ONDAERO_HUB_HTTP_PORT` | `8080` | the one plain port: devices, the socket and REST |
 | `ONDAERO_HUB_SMTP_HOST`, `…_FROM`, … | — | required: codes go by e-mail. `ONDAERO_HUB_SMTP_PASSWORD` may hold the password instead of `…_PASSWORD_FILE` |
 | `ONDAERO_HUB_SIGNUP` | `closed` | `open` lets new addresses make accounts |
+| `ONDAERO_HUB_EMAIL_SIGNIN` | `confirm_device` | `code_only` allows a new device to sign in with a single-use e-mail code alone. Access to the mailbox is enough for account access. Device invitations still require approval. |
 | `ONDAERO_HUB_TRUSTED_PROXIES` | none | the proxy's addresses (CIDRs, comma-separated): `X-Forwarded-For` is believed only from them, for the limits per client |
 | `ONDAERO_HUB_ACCOUNT_STORAGE` | `1073741824` | bytes of files and attachments per account |
 | `ONDAERO_HUB_FILE_MAX` | `26214400` | bytes of one file |

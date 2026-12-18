@@ -445,6 +445,7 @@ async fn a_cloud_hub_serves_devices_and_the_api_on_one_plain_port() {
     assert_eq!(info["fingerprint"], "");
     assert_eq!(info["setup"], false);
     assert_eq!(info["email_signin"], true);
+    assert_eq!(info["email_code_only"], false);
     assert!(hub.hub.first_invite(&mut hub.hub.lock()).is_none());
 
     // No setup, no setup token, no first hub's requests.
@@ -884,6 +885,64 @@ async fn an_account_has_at_most_its_devices() {
         (full.status, full.json()["error"]["code"].clone()),
         (409, json!("device_limit"))
     );
+}
+
+#[tokio::test]
+async fn email_only_accepts_a_fresh_code_on_a_second_device_and_keeps_account_boundaries() {
+    let mut cloud = ondaero_hub::config::Cloud::new(common::CLOUD_URL);
+    cloud.email_code_only = true;
+    cloud.limits.devices = 3;
+    let hub = TestHub::start_cloud_with(cloud).await;
+    let inbox = mail_on(&hub);
+    let client = hub.client();
+    assert_eq!(client.get("/v1/info", None).await.json()["email_code_only"], true);
+    let email = "owner@example.test";
+    let first = email_signin(&hub, &inbox, email, json!({"kind": "desktop"}))
+        .await
+        .json();
+    let person = first["person_id"].as_str().unwrap();
+    let (mut desktop, _) = client.connect_ws(first["token"].as_str().unwrap()).await;
+    // Waiting before the policy changed does not require another code after the delay.
+    ondaero_hub::hub::set_recovery(&hub.hub.lock().store, person, Some(ondaero_hub::store::now_ms())).unwrap();
+    let asked = client.post("/v1/email-code", None, json!({"email": email})).await;
+    assert_eq!(asked.status, 202);
+    let code = last_code(&inbox, email);
+    let invalid = signin_body(email, &joining::proof(&code, "https://another.example.test"));
+    assert_eq!(client.post("/v1/email-signin", None, invalid).await.status, 403);
+    let body = signin_body(email, &joining::proof(&code, common::CLOUD_URL));
+    let phone = client.post("/v1/email-signin", None, body.clone()).await.json();
+    assert_eq!(phone["status"], "approved");
+    assert_eq!(phone["person_id"], person);
+    assert_eq!(phone["created"], false);
+    assert_ne!(phone["device_id"], first["device_id"]);
+    assert!(phone.get("join").is_none() && phone.get("check").is_none() && phone.get("recover_after_ms").is_none());
+    assert_eq!(desktop.next_of("device_signed_in").await["via"], "email");
+    assert!(
+        ondaero_hub::hub::recovery_since(&hub.hub.lock().store, person)
+            .unwrap()
+            .is_none()
+    );
+    let (_socket, _) = client.connect_ws(phone["token"].as_str().unwrap()).await;
+    assert_eq!(client.post("/v1/email-signin", None, body).await.status, 403);
+    let web = email_signin(&hub, &inbox, email, json!({"kind":"web","recover":true}))
+        .await
+        .json();
+    assert_eq!(web["status"], "approved");
+    assert_eq!(web["person_id"], person);
+    assert_eq!(desktop.next_of("device_signed_in").await["via"], "email");
+    assert_eq!(
+        inbox
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, subject, _)| subject == "New sign-in to your Ondaero account")
+            .count(),
+        3
+    );
+    hub.hub.lock().email_codes = joining::Window::new(100, 3600);
+    let full = email_signin(&hub, &inbox, email, json!({})).await;
+    assert_eq!(full.status, 409);
+    assert_eq!(full.json()["error"]["code"], "device_limit");
 }
 
 #[tokio::test]

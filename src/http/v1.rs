@@ -866,7 +866,8 @@ fn text_field(data: &crate::py::Object, key: &str) -> Option<String> {
 
 /// A cloud hub's way in: the e-mailed code's proof (bound to the hub's address). An address with no account makes
 /// one (while sign-up is open), with this device its first; an account with no devices gets this one at once.
-/// An account with devices: the device waits for a yes from one of them (`join_request`, the check number shown on
+/// In code-only mode a valid sign-in proof is sufficient for every device. Otherwise, if there are devices,
+/// the new one waits for a yes from one of them (`join_request`, the check number shown on
 /// both) as a device asking with an invite does, and polls `/v1/joins/<id>`. If none says yes, the same request
 /// with `recover: true` and a new code a day after the first wait lets it in; every device and the mailbox hear of
 /// each sign-in.
@@ -969,14 +970,15 @@ async fn email_signin(
     }
     let mesh = hub.mesh_of_person(&person);
     let recovery_ms = crate::hub::logged(crate::hub::recovery_since(&st.store, &person));
-    let recovered = py::truthy_of(&data, "recover")
+    let recovered = !cloud.email_code_only
+        && py::truthy_of(&data, "recover")
         && recovery_ms.is_some_and(|since| crate::store::now_ms() >= since + joining::RECOVERY_MS);
-    if devices == 0 || recovered {
+    if devices == 0 || cloud.email_code_only || recovered {
         let (device, token) = st
             .store
             .add_device(&name, &kind, "owner", &platform, &app_version, Some(&person))?;
         st.devices.insert(device.id.clone(), device.clone());
-        if recovered {
+        if recovery_ms.is_some() {
             crate::hub::logged(crate::hub::set_recovery(&st.store, &person, None));
         }
         hub.signed_in(&mut st, &device, if recovered { "recovery" } else { "email" });

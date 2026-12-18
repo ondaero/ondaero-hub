@@ -49,6 +49,8 @@ pub struct Cloud {
     pub public_url: String,
     /// Whether an e-mail with no account yet may make one (`ONDAERO_HUB_SIGNUP=open`); closed by default.
     pub signup_open: bool,
+    /// A verified, single-use sign-in code suffices even for an account with existing devices.
+    pub email_code_only: bool,
     pub limits: Limits,
     /// Proxies whose `X-Forwarded-For` is believed (`ONDAERO_HUB_TRUSTED_PROXIES`, CIDRs).
     pub trusted_proxies: Vec<crate::net::Cidr>,
@@ -64,6 +66,7 @@ impl Cloud {
         Cloud {
             public_url: normal_url(public_url).unwrap_or_else(|_| public_url.trim_end_matches('/').to_string()),
             signup_open: true,
+            email_code_only: false,
             limits: Limits::default(),
             trusted_proxies: Vec::new(),
             admin_port: None,
@@ -222,6 +225,15 @@ impl Config {
                     "open" => true,
                     other => return Err(format!("ONDAERO_HUB_SIGNUP is open or closed, not {other}")),
                 };
+                let email_code_only = match setting("EMAIL_SIGNIN", "confirm_device").as_str() {
+                    "confirm_device" => false,
+                    "code_only" => true,
+                    other => {
+                        return Err(format!(
+                            "ONDAERO_HUB_EMAIL_SIGNIN is confirm_device or code_only, not {other}"
+                        ));
+                    }
+                };
                 let trusted = setting("TRUSTED_PROXIES", "");
                 let trusted_proxies = trusted
                     .split(',')
@@ -239,6 +251,7 @@ impl Config {
                 Some(Cloud {
                     public_url: public_url.clone(),
                     signup_open,
+                    email_code_only,
                     limits: Limits {
                         storage: count(source, "ACCOUNT_STORAGE", Limits::default().storage)?,
                         file: count(source, "FILE_MAX", Limits::default().file)?,
@@ -386,6 +399,7 @@ mod tests {
         assert_eq!(config.mode, Mode::Cloud);
         let cloud = config.cloud.unwrap();
         assert!(!cloud.signup_open);
+        assert!(!cloud.email_code_only);
         assert_eq!(cloud.limits, Limits::default());
         assert_eq!(cloud.limits.file, 25 * 1024 * 1024);
         assert_eq!(cloud.limits.devices, 10);
@@ -396,9 +410,11 @@ mod tests {
         assert_eq!(config.time_zone, "UTC");
 
         let mut open = CLOUD.to_vec();
+        open.push(("EMAIL_SIGNIN", "code_only"));
         open.extend([("SIGNUP", "open"), ("ACCOUNT_DEVICES", "3"), ("FILE_MAX", "1000")]);
         let cloud = parse(&open).unwrap().cloud.unwrap();
         assert!(cloud.signup_open);
+        assert!(cloud.email_code_only);
         assert_eq!((cloud.limits.devices, cloud.limits.file), (3, 1000));
 
         for (key, value) in [
@@ -406,6 +422,7 @@ mod tests {
             ("SMTP_HOST", ""),
             ("PLAIN", "1"),
             ("SIGNUP", "maybe"),
+            ("EMAIL_SIGNIN", "maybe"),
             ("ACCOUNT_STORAGE", "0"),
             ("TRUSTED_PROXIES", "not-a-range"),
             ("ADMIN_TOKEN", "short"),

@@ -493,6 +493,7 @@ impl Hub {
                 "fingerprint": "",
                 "setup": false,
                 "email_signin": true,
+                "email_code_only": cloud.email_code_only,
             });
         }
         json!({

@@ -147,7 +147,8 @@ from a client in 10 minutes and it gets 429 `rate_limited`. A disabled account i
 - a new address makes the account (at most five new accounts a day from one client, then 429 `rate_limited`),
   and the device comes in at once;
 - an account with no devices: the device comes in at once;
-- an account with devices: one of them says yes. The answer is `{"status": "pending", "join", "check",
+- an account with devices and `email_code_only: true` in `GET /v1/info` (cloud setting `ONDAERO_HUB_EMAIL_SIGNIN=code_only`): a valid sign-in code approves the device immediately. The hub still checks limits and sends sign-in notices. This setting only applies to e-mail sign-in.
+- an account with devices and `email_code_only` absent or false: one of them says yes. The answer is `{"status": "pending", "join", "check",
   "expires_in", "person_id", "created": false, "recover_after_ms"}`; the account's devices (only its own) get
   `join_request` with the six-digit `check`, and answer as for any join (`POST /v1/joins/{join}`); the new
   device waits on `GET /v1/joins/{join}?wait=…` as for a join;
