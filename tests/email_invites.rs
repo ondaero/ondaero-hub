@@ -57,7 +57,7 @@ async fn workspace_email_invites_require_private_sink_and_single_use_claim() {
     let enabled = Arc::new(AtomicBool::new(false));
     let sink = Arc::clone(&inbox);
     let accepts = Arc::clone(&enabled);
-    assert!(hub.hub.set_invite_mail_sink(Arc::new(move |mail, code| {
+    assert!(hub.hub.set_invite_mail_sink(Arc::new(move |mail, code, _lang| {
         if !accepts.load(Ordering::Relaxed) {
             return false;
         }

@@ -77,9 +77,9 @@ fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         };
         let store = Store::open(&path).unwrap();
         let db = store.connection();
-        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 10);
+        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 11);
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 10, "{fixture}");
+        assert_eq!(version, 11, "{fixture}");
         let users = columns(db, "users");
         for column in [
             "id",
@@ -133,7 +133,7 @@ fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         let store = Store::open(&path).unwrap();
         let db = store.connection();
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
         assert_eq!(count_in(db, "person_state"), 1);
         assert_eq!(count_in(db, "devices"), devices_before);
     }
@@ -2198,4 +2198,62 @@ async fn sign_in_and_sign_up_say_what_they_are_for() {
     let made = client.post("/v1/email-signin", None, body).await;
     assert_eq!(made.status, 200, "{}", made.text());
     assert_eq!(made.json()["status"], "approved");
+}
+
+#[tokio::test]
+async fn an_account_s_e_mails_are_in_the_language_its_app_asked_in() {
+    let hub = TestHub::start_cloud().await;
+    let inbox = mail_on(&hub);
+    let client = hub.client();
+    let last = |to: &str| {
+        inbox
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(address, _, _)| address == to)
+            .map(|(_, subject, text)| (subject.clone(), text.clone()))
+            .expect("a mail")
+    };
+    // A new address asking in Russian: its code to make the account comes in Russian.
+    let asked = client
+        .post(
+            "/v1/email-code",
+            None,
+            json!({"email": "ru@example.test", "lang": "ru-RU"}),
+        )
+        .await;
+    assert_eq!(asked.status, 202);
+    let (subject, text) = last("ru@example.test");
+    assert_eq!(subject, "Создание аккаунта Ondaero");
+    let code = common::digits_in(&text);
+    // Signing in in Russian keeps it: the notice of the sign-in and the next codes are in Russian, asked or not.
+    let mut body = signin_body(
+        "ru@example.test",
+        &ondaero_hub::joining::proof(&code, common::CLOUD_URL),
+    );
+    body["lang"] = json!("ru");
+    let answer = client.post("/v1/email-signin", None, body).await;
+    assert_eq!(answer.status, 200, "{}", answer.text());
+    assert_eq!(last("ru@example.test").0, "Новый вход в аккаунт Ondaero");
+    let asked = client
+        .post("/v1/email-code", None, json!({"email": "ru@example.test"}))
+        .await;
+    assert_eq!(asked.status, 202);
+    assert_eq!(last("ru@example.test").0, "Код для входа в Ondaero");
+    // Asking in English again changes it back; an address that never said gets English.
+    let asked = client
+        .post(
+            "/v1/email-code",
+            None,
+            json!({"email": "ru@example.test", "lang": "en"}),
+        )
+        .await;
+    assert_eq!(asked.status, 202);
+    assert_eq!(last("ru@example.test").0, "Your Ondaero sign-in code");
+    let asked = client
+        .post("/v1/email-code", None, json!({"email": "other@example.test"}))
+        .await;
+    assert_eq!(asked.status, 202);
+    assert_eq!(last("other@example.test").0, "Create your Ondaero account");
 }

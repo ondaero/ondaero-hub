@@ -315,7 +315,7 @@ impl Store {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 10] = [
+const MIGRATIONS: [&str; 11] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -478,6 +478,9 @@ const MIGRATIONS: [&str; 10] = [
     // state of their own devices (`person_state`: settings, timer, focus log) and indexes by person. Added by
     // `cloud_accounts`, each only if it is not there yet; a self-hosted hub never reads them.
     "",
+    // 11: the language of a person's e-mails (`en`, `ru`), as their app last said; English when it never did.
+    // Added by `people_lang`, only if it is not there yet.
+    "",
 ];
 
 /// How many steps `MIGRATIONS` has: a migrated file's `PRAGMA user_version`.
@@ -494,6 +497,7 @@ fn migrate(db: &Connection) -> Result<()> {
                 7 => board_columns(db),
                 8 => people_email(db),
                 9 => cloud_accounts(db),
+                10 => people_lang(db),
                 _ => Ok(()),
             })
             .and_then(|()| db.execute_batch(&format!("PRAGMA user_version = {}", number + 1)));
@@ -573,6 +577,14 @@ fn people_email(db: &Connection) -> Result<()> {
         );
         ",
     )
+}
+
+/// Migration 11: the language of a person's e-mails, added only if it is missing.
+fn people_lang(db: &Connection) -> Result<()> {
+    if !columns(db, "users")?.iter().any(|kept| kept == "lang") {
+        db.execute("ALTER TABLE users ADD COLUMN lang TEXT", [])?;
+    }
+    Ok(())
 }
 
 /// Migration 10: what cloud accounts need, each added only if it is missing.

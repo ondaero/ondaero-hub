@@ -590,7 +590,7 @@ pub fn revoke_space_invite(db: &Connection, actor: &Actor, id: &str) -> Result<(
 
 /// Trusted, non-blocking acceptance into a private delivery queue. Do not log or expose the code.
 /// A positive acknowledgement means queued, never delivered.
-pub type InviteMailSink = dyn Fn(&str, &str) -> bool + Send + Sync;
+pub type InviteMailSink = dyn Fn(&str, &str, crate::letter::Lang) -> bool + Send + Sync;
 
 fn invite_mail_address(email: &str) -> Option<String> {
     let email = email.trim();
@@ -655,7 +655,8 @@ pub fn queue_email_invite(
     // Publish only once the claim is durable. A full/closed provider queue has not
     // taken ownership of the code, so invalidate that unused hash immediately.
     tx.commit()?;
-    if !queue(&email, &code) {
+    let lang = person_lang(db, &actor.user_id)?.unwrap_or_default();
+    if !queue(&email, &code, lang) {
         db.execute("DELETE FROM email_space_invites WHERE code_hash=?", [&hash])?;
         return Err(invalid("mail_failed", "email could not be queued"));
     }
@@ -798,6 +799,21 @@ pub fn me_wire(db: &Connection, person: &str) -> Result<Value> {
         .optional()?
         .unwrap_or_default();
     Ok(json!({"person_id": person, "name": name, "email": email}))
+}
+
+/// The language of a person's e-mails, as their app last said: `None` when it never did.
+pub fn person_lang(db: &Connection, person: &str) -> Result<Option<crate::letter::Lang>> {
+    let kept: Option<String> = db
+        .query_row("SELECT lang FROM users WHERE id = ?", [person], |row| row.get(0))
+        .optional()?
+        .flatten();
+    Ok(kept.as_deref().and_then(crate::letter::Lang::parse))
+}
+
+/// Keeps `lang` as the language of a person's e-mails.
+pub fn set_person_lang(db: &Connection, person: &str, lang: crate::letter::Lang) -> Result<()> {
+    db.execute("UPDATE users SET lang = ? WHERE id = ?", params![lang.code(), person])?;
+    Ok(())
 }
 
 /// The person whose e-mail this is (any case).

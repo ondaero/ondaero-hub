@@ -5,12 +5,270 @@
 //! it is an `ondaero://` or `https://` address (a button, the address under it); a link may also end a paragraph.
 //! Lines "1. …" make a numbered list. The closing "If …" paragraph is the quiet note. Everything is escaped: a hub's
 //! or a person's name is shown, never read as HTML. The logo is the message's inline image `cid:logo`.
+//!
+//! The words of each e-mail, in English and Russian, are here too: a person's e-mails are in the language their
+//! app asked in (`lang`, kept with the account), English when it never said.
 
 /// The logo the HTML shows: an inline image of the message, `Content-ID: <logo>`.
 pub const LOGO: &[u8] = include_bytes!("mail-logo.png");
 
-/// `subject` and `text` as an e-mail's HTML.
+/// The language of a person's e-mails.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Lang {
+    #[default]
+    En,
+    Ru,
+}
+
+impl Lang {
+    /// A language tag (`ru`, `ru-RU`, `en-GB`; or an `Accept-Language` value, its first tag): Russian or English,
+    /// `None` for anything else.
+    pub fn parse(tag: &str) -> Option<Lang> {
+        let first = tag.split([',', ';']).next()?.trim().to_ascii_lowercase();
+        let primary = first.split(['-', '_']).next()?;
+        match primary {
+            "ru" => Some(Lang::Ru),
+            "en" => Some(Lang::En),
+            _ => None,
+        }
+    }
+
+    /// As kept with the account: `en` or `ru`.
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::En => "en",
+            Lang::Ru => "ru",
+        }
+    }
+
+    /// The language a text is written in: Russian if it has Cyrillic letters.
+    fn of_text(text: &str) -> Lang {
+        if text.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)) {
+            Lang::Ru
+        } else {
+            Lang::En
+        }
+    }
+}
+
+/// An e-mail's subject and text.
+pub struct Letter {
+    pub subject: String,
+    pub text: String,
+}
+
+fn letter(subject: impl Into<String>, text: impl Into<String>) -> Letter {
+    Letter {
+        subject: subject.into(),
+        text: text.into(),
+    }
+}
+
+/// A cloud account's sign-in code (the address has an account).
+pub fn sign_in(lang: Lang, code: &str) -> Letter {
+    match lang {
+        Lang::En => letter(
+            "Your Ondaero sign-in code",
+            format!(
+                "Your code for signing in to Ondaero:\n\n{code}\n\n\
+                 Enter it in the Ondaero app. It works once, for 10 minutes.\n\n\
+                 If you did not ask for it, ignore this e-mail: nobody can sign in without the code.\n"
+            ),
+        ),
+        Lang::Ru => letter(
+            "Код для входа в Ondaero",
+            format!(
+                "Ваш код для входа в Ondaero:\n\n{code}\n\n\
+                 Введите его в приложении Ondaero. Он действует один раз, 10 минут.\n\n\
+                 Если вы его не запрашивали, просто не обращайте внимания на это письмо: без кода войти нельзя.\n"
+            ),
+        ),
+    }
+}
+
+/// A cloud hub's code for making an account (the address has none yet).
+pub fn sign_up(lang: Lang, code: &str) -> Letter {
+    match lang {
+        Lang::En => letter(
+            "Create your Ondaero account",
+            format!(
+                "Your code for creating your Ondaero account:\n\n{code}\n\n\
+                 Enter it in the Ondaero app. It works once, for 10 minutes.\n\n\
+                 If you did not ask for it, ignore this e-mail: no account is made without the code.\n"
+            ),
+        ),
+        Lang::Ru => letter(
+            "Создание аккаунта Ondaero",
+            format!(
+                "Ваш код для создания аккаунта Ondaero:\n\n{code}\n\n\
+                 Введите его в приложении Ondaero. Он действует один раз, 10 минут.\n\n\
+                 Если вы его не запрашивали, просто не обращайте внимания на это письмо: без кода аккаунт не \
+                 создаётся.\n"
+            ),
+        ),
+    }
+}
+
+/// A self-hosted hub's sign-in code, `shown` as `ABCD-EFGH`.
+pub fn hub_sign_in(lang: Lang, hub: &str, shown: &str) -> Letter {
+    match lang {
+        Lang::En => letter(
+            "Your Ondaero sign-in code",
+            format!(
+                "Your code for signing in to the Ondaero hub \"{hub}\":\n\n{shown}\n\n\
+                 In the Ondaero app choose Join a hub, then Code by e-mail, and enter it. It works once, for 15 \
+                 minutes.\n\n\
+                 If you did not ask for it, ignore this e-mail: nobody can sign in without the code.\n"
+            ),
+        ),
+        Lang::Ru => letter(
+            "Код для входа в Ondaero",
+            format!(
+                "Ваш код для входа в хаб Ondaero «{hub}»:\n\n{shown}\n\n\
+                 В приложении Ondaero выберите «Подключиться к хабу», затем «Код по почте», и введите его. Он \
+                 действует один раз, 15 минут.\n\n\
+                 Если вы его не запрашивали, просто не обращайте внимания на это письмо: без кода войти нельзя.\n"
+            ),
+        ),
+    }
+}
+
+/// A cloud account's notice of a new sign-in: `what` is the device's kind and system (`phone, Android 15`).
+pub fn signed_in(lang: Lang, what: &str) -> Letter {
+    match lang {
+        Lang::En => letter(
+            "New sign-in to your Ondaero account",
+            format!(
+                "A device signed in to your Ondaero account: {what}.\n\n\
+                 If it was you, there is nothing to do. If not, remove it in Settings, Devices, on one of your \
+                 devices.\n"
+            ),
+        ),
+        Lang::Ru => letter(
+            "Новый вход в аккаунт Ondaero",
+            format!(
+                "В ваш аккаунт Ondaero вошло устройство: {what}.\n\n\
+                 Если это были вы, ничего делать не нужно. Если нет, удалите его в «Настройки → Устройства» на \
+                 любом из ваших устройств.\n"
+            ),
+        ),
+    }
+}
+
+/// The code that makes a new address the account's e-mail.
+pub fn email_change(lang: Lang, code: &str) -> Letter {
+    match lang {
+        Lang::En => letter(
+            "Confirm your new Ondaero e-mail",
+            format!(
+                "Your code for making this the e-mail of your Ondaero account:\n\n{code}\n\n\
+                 Enter it in the Ondaero app, in your profile. It works once, for 10 minutes.\n\n\
+                 If you did not ask for it, ignore this e-mail: nothing changes without the code.\n"
+            ),
+        ),
+        Lang::Ru => letter(
+            "Подтвердите новую почту Ondaero",
+            format!(
+                "Ваш код, чтобы сделать этот адрес почтой аккаунта Ondaero:\n\n{code}\n\n\
+                 Введите его в приложении Ondaero, в профиле. Он действует один раз, 10 минут.\n\n\
+                 Если вы его не запрашивали, просто не обращайте внимания на это письмо: без кода ничего не \
+                 изменится.\n"
+            ),
+        ),
+    }
+}
+
+/// The code that deletes the account.
+pub fn delete(lang: Lang, code: &str) -> Letter {
+    match lang {
+        Lang::En => letter(
+            "Delete your Ondaero account",
+            format!(
+                "Your code for deleting your Ondaero account:\n\n{code}\n\n\
+                 Entering it deletes the account, its devices and everything only it has. It works once, for 10 \
+                 minutes.\n\n\
+                 If you did not ask for it, someone has one of your devices: remove it in Settings and keep this \
+                 code to yourself.\n"
+            ),
+        ),
+        Lang::Ru => letter(
+            "Удаление аккаунта Ondaero",
+            format!(
+                "Ваш код для удаления аккаунта Ondaero:\n\n{code}\n\n\
+                 Если его ввести, аккаунт, его устройства и всё, что есть только у него, будут удалены. Он действует \
+                 один раз, 10 минут.\n\n\
+                 Если вы его не запрашивали, кто-то пользуется одним из ваших устройств: удалите его в настройках и \
+                 никому не сообщайте этот код.\n"
+            ),
+        ),
+    }
+}
+
+/// A new person's invitation to a hub, from `inviter`: the code `shown` and the link that holds it.
+pub fn person_invite(lang: Lang, inviter: &str, hub: &str, shown: &str, link: &str) -> Letter {
+    match lang {
+        Lang::En => {
+            let inviter = if inviter.is_empty() { "Someone" } else { inviter };
+            letter(
+                format!("{inviter} invited you to Ondaero"),
+                format!(
+                    "{inviter} invited you to Ondaero, on the hub \"{hub}\".\n\n\
+                     1. Install Ondaero on your computer or phone.\n\
+                     2. Choose Join a hub, then I was invited.\n\
+                     3. Enter this code: {shown}\n\n\
+                     Or open this link on that device:\n{link}\n\n\
+                     The code works once, for 7 days. If you did not expect this, ignore this e-mail.\n"
+                ),
+            )
+        }
+        Lang::Ru => {
+            let inviter = if inviter.is_empty() { "Вас" } else { inviter };
+            let subject = if inviter == "Вас" {
+                "Вас пригласили в Ondaero".to_string()
+            } else {
+                format!("{inviter} приглашает вас в Ondaero")
+            };
+            letter(
+                subject.clone(),
+                format!(
+                    "{subject}, в хаб «{hub}».\n\n\
+                     1. Установите Ondaero на компьютер или телефон.\n\
+                     2. Выберите «Подключиться к хабу», затем «Меня пригласили».\n\
+                     3. Введите этот код: {shown}\n\n\
+                     Или откройте эту ссылку на том устройстве:\n{link}\n\n\
+                     Код действует один раз, 7 дней. Если вы не ждали приглашения, просто не обращайте внимания на \
+                     это письмо.\n"
+                ),
+            )
+        }
+    }
+}
+
+/// An invitation into a workspace, its one-time `code`.
+pub fn workspace_invite(lang: Lang, code: &str) -> Letter {
+    match lang {
+        Lang::En => letter(
+            "Ondaero workspace invitation",
+            format!(
+                "Open Team in your paired Ondaero app and enter the one-time workspace invitation code:\n\n{code}\n\n\
+                 It expires in 7 days. Do not forward it. If unexpected, ignore this email."
+            ),
+        ),
+        Lang::Ru => letter(
+            "Приглашение в пространство Ondaero",
+            format!(
+                "Откройте «Команда» в своём приложении Ondaero и введите одноразовый код приглашения в \
+                 пространство:\n\n{code}\n\n\
+                 Он действует 7 дней. Никому его не пересылайте. Если вы не ждали приглашения, просто не обращайте \
+                 внимания на это письмо."
+            ),
+        ),
+    }
+}
+
+/// `subject` and `text` as an e-mail's HTML, its own words in the text's language.
 pub fn html(subject: &str, text: &str) -> String {
+    let lang = Lang::of_text(&format!("{subject}{text}"));
     let paragraphs: Vec<&str> = text
         .split("\n\n")
         .map(str::trim)
@@ -23,11 +281,11 @@ pub fn html(subject: &str, text: &str) -> String {
     let mut body = String::new();
     for (at, paragraph) in paragraphs.iter().enumerate() {
         let last = at + 1 == paragraphs.len();
-        body.push_str(&block(paragraph, last));
+        body.push_str(&block(paragraph, last, lang));
     }
     format!(
         r#"<!DOCTYPE html>
-<html lang="en">
+<html lang="{lang}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -65,7 +323,7 @@ pub fn html(subject: &str, text: &str) -> String {
 <h1 class="ink" style="margin:0 0 18px 0;font:700 22px/1.3 -apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#111318;">{title}</h1>
 {body}</td></tr>
 <tr><td class="soft" style="padding:18px 6px 0 6px;font:13px/1.5 -apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#6b7280;text-align:center;">
-Ondaero — your tasks and notes on every device.<br>Nobody from Ondaero will ever ask you for a code.
+{footer}
 </td></tr>
 </table>
 </td></tr>
@@ -75,6 +333,13 @@ Ondaero — your tasks and notes on every device.<br>Nobody from Ondaero will ev
 "#,
         title = escape(subject),
         preheader = escape(&preheader),
+        lang = lang.code(),
+        footer = match lang {
+            Lang::En =>
+                "Ondaero — your tasks and notes on every device.<br>Nobody from Ondaero will ever ask you for a code.",
+            Lang::Ru =>
+                "Ondaero — ваши задачи и заметки на всех устройствах.<br>Сотрудники Ondaero никогда не просят сообщить код.",
+        },
     )
 }
 
@@ -83,11 +348,11 @@ const TEXT: &str =
 const NOTE: &str = "margin:8px 0 0 0;padding-top:16px;border-top:1px solid #eceef1;font:13px/1.55 -apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#6b7280;";
 
 /// One paragraph of the text as HTML; `last`: the closing one.
-fn block(paragraph: &str, last: bool) -> String {
+fn block(paragraph: &str, last: bool, lang: Lang) -> String {
     let lines: Vec<&str> = paragraph.lines().map(str::trim).collect();
     if let [only] = lines.as_slice() {
         if is_link(only) {
-            return button(only);
+            return button(only, lang);
         }
         if is_code(only) {
             return code(only);
@@ -108,9 +373,12 @@ fn block(paragraph: &str, last: bool) -> String {
         && !first.is_empty()
         && is_link(link)
     {
-        return format!("{}{}", text(&first.join("\n"), false), button(link));
+        return format!("{}{}", text(&first.join("\n"), false), button(link, lang));
     }
-    text(paragraph, last && paragraph.starts_with("If "))
+    text(
+        paragraph,
+        last && (paragraph.starts_with("If ") || paragraph.starts_with("Если ")),
+    )
 }
 
 fn text(paragraph: &str, note: bool) -> String {
@@ -134,11 +402,15 @@ fn code(code: &str) -> String {
     )
 }
 
-fn button(link: &str) -> String {
+fn button(link: &str, lang: Lang) -> String {
     let link = escape(link);
+    let open = match lang {
+        Lang::En => "Open in Ondaero",
+        Lang::Ru => "Открыть в Ondaero",
+    };
     format!(
         r#"<table role="presentation" cellpadding="0" cellspacing="0" style="margin:4px 0 8px 0;"><tr><td class="button" style="border-radius:10px;background:#111318;">
-<a href="{link}" class="button" style="display:inline-block;padding:12px 22px;font:600 15px/1 -apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#ffffff;text-decoration:none;border-radius:10px;background:#111318;">Open in Ondaero</a>
+<a href="{link}" class="button" style="display:inline-block;padding:12px 22px;font:600 15px/1 -apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#ffffff;text-decoration:none;border-radius:10px;background:#111318;">{open}</a>
 </td></tr></table>
 <p class="soft" style="margin:0 0 16px 0;font:12px/1.5 -apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#6b7280;word-break:break-all;">{link}</p>
 "#
@@ -232,6 +504,26 @@ mod tests {
     }
 
     #[test]
+    fn a_russian_e_mail_has_russian_around_it_too() {
+        let mail = person_invite(Lang::Ru, "Анна", "Студия", "ABCD-EFGH-JKLM", "ondaero://join?c=X");
+        assert_eq!(mail.subject, "Анна приглашает вас в Ondaero");
+        let page = html(&mail.subject, &mail.text);
+        assert!(page.contains(r#"<html lang="ru">"#));
+        assert!(page.contains(">Открыть в Ondaero</a>"));
+        assert!(page.contains("Сотрудники Ondaero никогда не просят сообщить код."));
+        assert!(page.contains(">ABCD-EFGH-JKLM</b>"));
+        let page = html(&sign_in(Lang::Ru, "482913").subject, &sign_in(Lang::Ru, "482913").text);
+        assert!(page.contains(r#"<p class="soft rule""#));
+        assert!(page.contains(">482913</div>"));
+        assert_eq!(Lang::parse("ru-RU,ru;q=0.9,en;q=0.8"), Some(Lang::Ru));
+        assert_eq!(Lang::parse("uk"), None);
+        assert_eq!(
+            person_invite(Lang::Ru, "", "Студия", "X", "ondaero://x").subject,
+            "Вас пригласили в Ondaero"
+        );
+    }
+
+    #[test]
     fn words_of_a_sentence_are_not_codes_and_other_links_are_not_buttons() {
         assert!(!is_code("Settings"));
         assert!(!is_code("minutes."));
@@ -246,32 +538,44 @@ mod tests {
     }
 }
 
-/// `cargo test -- --ignored write_previews`: every e-mail the hub sends, as HTML files in target/mail-previews.
+/// `cargo test -- --ignored write_previews`: every e-mail the hub sends, in English and Russian, as HTML files in
+/// target/mail-previews (index.html shows them all).
 #[cfg(test)]
 mod previews {
+    use super::*;
+
     #[test]
     #[ignore = "writes files to look at"]
     fn write_previews() {
-        let letters: [(&str, &str, String); 8] = [
-            ("sign-in", "Your Ondaero sign-in code", "Your code for signing in to Ondaero:\n\n482913\n\nEnter it in the Ondaero app. It works once, for 10 minutes.\n\nIf you did not ask for it, ignore this e-mail: nobody can sign in without the code.\n".into()),
-            ("sign-up", "Create your Ondaero account", "Your code for creating your Ondaero account:\n\n207561\n\nEnter it in the Ondaero app. It works once, for 10 minutes.\n\nIf you did not ask for it, ignore this e-mail: no account is made without the code.\n".into()),
-            ("hub-sign-in", "Your Ondaero sign-in code", "Your code for signing in to the Ondaero hub \"Home\":\n\nK7QM-ZP3X\n\nIn the Ondaero app choose Join a hub, then Code by e-mail, and enter it. It works once, for 15 minutes.\n\nIf you did not ask for it, ignore this e-mail: nobody can sign in without the code.\n".into()),
-            ("new-sign-in", "New sign-in to your Ondaero account", "A device signed in to your Ondaero account: phone, Android 15.\n\nIf it was you, there is nothing to do. If not, remove it in Settings, Devices, on one of your devices.\n".into()),
-            ("change-email", "Confirm your new Ondaero e-mail", "Your code for making this the e-mail of your Ondaero account:\n\n639204\n\nEnter it in the Ondaero app, in your profile. It works once, for 10 minutes.\n\nIf you did not ask for it, ignore this e-mail: nothing changes without the code.\n".into()),
-            ("delete", "Delete your Ondaero account", "Your code for deleting your Ondaero account:\n\n815370\n\nEntering it deletes the account, its devices and everything only it has. It works once, for 10 minutes.\n\nIf you did not ask for it, someone has one of your devices: remove it in Settings and keep this code to yourself.\n".into()),
-            ("invite", "Anna invited you to Ondaero", "Anna invited you to Ondaero, on the hub \"Studio\".\n\n1. Install Ondaero on your computer or phone.\n2. Choose Join a hub, then I was invited.\n3. Enter this code: ABCD-EFGH-JKLM\n\nOr open this link on that device:\nondaero://join?v=2&h=studio.local&c=ABCDEFGHJKLM\n\nThe code works once, for 7 days. If you did not expect this, ignore this e-mail.\n".into()),
-            ("workspace", "Ondaero workspace invitation", "Open Team in your paired Ondaero app and enter the one-time workspace invitation code:\n\nq2kD_8-xY0pLm4TzvS9aBcD1eF2gH3iJ4kL5mN6oP7q\n\nIt expires in 7 days. Do not forward it. If unexpected, ignore this email.".into()),
-        ];
+        let link = "ondaero://join?v=2&h=studio.local&c=ABCDEFGHJKLM";
+        let token = "q2kD_8-xY0pLm4TzvS9aBcD1eF2gH3iJ4kL5mN6oP7q";
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/mail-previews");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("logo.png"), super::LOGO).unwrap();
+        std::fs::write(dir.join("logo.png"), LOGO).unwrap();
         let mut index = String::from(
-            "<!DOCTYPE html><meta charset=utf-8><title>Ondaero e-mails</title><body style=\"margin:0;font-family:sans-serif;background:#ddd\">",
+            "<!DOCTYPE html><meta charset=utf-8><title>Ondaero e-mails</title>\
+             <body style=\"margin:0;font-family:sans-serif;background:#ddd\">",
         );
-        for (name, subject, text) in &letters {
-            let page = super::html(subject, text).replace("cid:logo", "logo.png");
-            std::fs::write(dir.join(format!("{name}.html")), &page).unwrap();
-            index.push_str(&format!("<h3 style=\"margin:24px 24px 8px\">{name}</h3><iframe src=\"{name}.html\" style=\"width:100%;height:640px;border:0\"></iframe>"));
+        for lang in [Lang::En, Lang::Ru] {
+            let letters = [
+                ("sign-in", sign_in(lang, "482913")),
+                ("sign-up", sign_up(lang, "207561")),
+                ("hub-sign-in", hub_sign_in(lang, "Home", "K7QM-ZP3X")),
+                ("new-sign-in", signed_in(lang, "phone, Android 15")),
+                ("change-email", email_change(lang, "639204")),
+                ("delete", delete(lang, "815370")),
+                ("invite", person_invite(lang, "Anna", "Studio", "ABCD-EFGH-JKLM", link)),
+                ("workspace", workspace_invite(lang, token)),
+            ];
+            for (name, mail) in letters {
+                let file = format!("{name}-{}.html", lang.code());
+                let page = html(&mail.subject, &mail.text).replace("cid:logo", "logo.png");
+                std::fs::write(dir.join(&file), &page).unwrap();
+                index.push_str(&format!(
+                    "<h3 style=\"margin:24px 24px 8px\">{file}</h3>\
+                     <iframe src=\"{file}\" style=\"width:100%;height:640px;border:0\"></iframe>"
+                ));
+            }
         }
         std::fs::write(dir.join("index.html"), index).unwrap();
     }

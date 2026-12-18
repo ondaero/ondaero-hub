@@ -97,8 +97,9 @@ pub fn install(hub: &Hub, plain: bool) -> Result<(), &'static str> {
         tx.try_send(message).is_ok()
     });
     let invites = Arc::clone(&queue);
-    if !hub.set_invite_mail_sink(Arc::new(move |address, code| {
-        invites(address, "Ondaero workspace invitation", format!("Open Team in your paired Ondaero app and enter the one-time workspace invitation code:\n\n{code}\n\nIt expires in 7 days. Do not forward it. If unexpected, ignore this email."))
+    if !hub.set_invite_mail_sink(Arc::new(move |address, code, lang| {
+        let mail = crate::letter::workspace_invite(lang, code);
+        invites(address, &mail.subject, mail.text)
     })) {
         return Err("SMTP invite provider already configured");
     }

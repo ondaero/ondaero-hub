@@ -1263,21 +1263,9 @@ impl Hub {
         let emailed = match &new.email {
             Some(email) if self.mail_available() => {
                 let inviter = one_line(&tasks::user_name(db, &actor.user_id)?.unwrap_or_default());
-                let inviter = if inviter.is_empty() {
-                    "Someone".to_string()
-                } else {
-                    inviter
-                };
-                let text = format!(
-                    "{inviter} invited you to Ondaero, on the hub \"{hub}\".\n\n\
-                     1. Install Ondaero on your computer or phone.\n\
-                     2. Choose Join a hub, then I was invited.\n\
-                     3. Enter this code: {shown}\n\n\
-                     Or open this link on that device:\n{link}\n\n\
-                     The code works once, for 7 days. If you did not expect this, ignore this e-mail.\n",
-                    hub = one_line(&self.name(st)),
-                );
-                let sent = self.send_mail(email, &format!("{inviter} invited you to Ondaero"), &text);
+                let lang = tasks::person_lang(db, &actor.user_id)?.unwrap_or_default();
+                let mail = crate::letter::person_invite(lang, &inviter, &one_line(&self.name(st)), &shown, &link);
+                let sent = self.send_mail(email, &mail.subject, &mail.text);
                 if !sent {
                     tracing::warn!("a person invite e-mail could not be queued");
                 }
@@ -1403,12 +1391,9 @@ impl Hub {
             ));
         }
         let code = st.mailed.issue(&key, joining::Purpose::Email(address.clone()));
-        let text = format!(
-            "Your code for making this the e-mail of your Ondaero account:\n\n{code}\n\n\
-             Enter it in the Ondaero app, in your profile. It works once, for 10 minutes.\n\n\
-             If you did not ask for it, ignore this e-mail: nothing changes without the code.\n"
-        );
-        if !self.send_mail(&address, "Confirm your new Ondaero e-mail", &text) {
+        let lang = tasks::person_lang(st.store.connection(), person)?.unwrap_or_default();
+        let mail = crate::letter::email_change(lang, &code);
+        if !self.send_mail(&address, &mail.subject, &mail.text) {
             st.mailed.forget(&key);
             tracing::warn!("an e-mail change code could not be queued");
             return Err(tasks::invalid("mail_failed", "the code could not be sent"));
@@ -1459,11 +1444,10 @@ impl Hub {
         } else {
             format!("{}, {platform}", device.kind)
         };
-        let text = format!(
-            "A device signed in to your Ondaero account: {what}.\n\n\
-             If it was you, there is nothing to do. If not, remove it in Settings, Devices, on one of your devices.\n"
-        );
-        if !self.send_mail(&email, "New sign-in to your Ondaero account", &text) {
+        let lang =
+            logged(tasks::person_lang(st.store.connection(), &device.user_id).map_err(db_error)).unwrap_or_default();
+        let mail = crate::letter::signed_in(lang, &what);
+        if !self.send_mail(&email, &mail.subject, &mail.text) {
             tracing::warn!("a sign-in notice could not be queued");
         }
     }

@@ -14,6 +14,7 @@ use tokio::sync::watch;
 use super::{Address, Answer, AppState, Failure, authorized, body, json, query};
 use crate::hub::{JOIN_WAIT, Mesh};
 use crate::joining::{self, Grant, Invite, Join, Status};
+use crate::letter::{self, Lang};
 use crate::py;
 use crate::store::{ROLES, digest};
 use crate::tasks;
@@ -367,8 +368,14 @@ async fn setup(State(hub): State<AppState>, Address(address): Address, bytes: By
 /// Asks for a sign-in code by e-mail. Always 202 (but 429 for one network address asking too often): nobody learns
 /// which addresses are on the hub. When the address is a person's, mail is set up and the address was not asked
 /// for three times in the hour, the hub mails them a code (`XXXX-XXXX`, fifteen minutes, once) for `/v1/join`.
-async fn email_code(State(hub): State<AppState>, Address(address): Address, bytes: Bytes) -> Answer {
+async fn email_code(
+    State(hub): State<AppState>,
+    Address(address): Address,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Answer {
     let data = body(&bytes)?;
+    let asked = request_lang(&data, &headers);
     let accepted = || {
         let mut answer = json(&json!({"status": "accepted"}));
         *answer.status_mut() = StatusCode::ACCEPTED;
@@ -390,7 +397,7 @@ async fn email_code(State(hub): State<AppState>, Address(address): Address, byte
         return accepted();
     };
     if hub.is_cloud() {
-        return cloud_email_code(&hub, &mut st, &email, Intent::of(&data)?);
+        return cloud_email_code(&hub, &mut st, &email, Intent::of(&data)?, asked);
     }
     if !st.email_codes.take(&email) {
         return accepted();
@@ -404,18 +411,15 @@ async fn email_code(State(hub): State<AppState>, Address(address): Address, byte
         code.clone(),
         Invite {
             code: code.clone(),
-            grant: Grant::Person(person),
+            grant: Grant::Person(person.clone()),
             role: "member".into(),
             until: Some(Instant::now() + Duration::from_secs(joining::EMAIL_CODE_SECONDS)),
         },
     );
     let hub_name = crate::hub::one_line(&hub.name(&st));
-    let text = format!(
-        "Your code for signing in to the Ondaero hub \"{hub_name}\":\n\n{shown}\n\n\
-         In the Ondaero app choose Join a hub, then Code by e-mail, and enter it. It works once, for 15 minutes.\n\n\
-         If you did not ask for it, ignore this e-mail: nobody can sign in without the code.\n"
-    );
-    if !hub.send_mail(&email, "Your Ondaero sign-in code", &text) {
+    let lang = person_letter_lang(&st, &person, asked);
+    let mail = letter::hub_sign_in(lang, &hub_name, &shown);
+    if !hub.send_mail(&email, &mail.subject, &mail.text) {
         st.invites.shift_remove(&code);
         tracing::warn!("a sign-in code e-mail could not be queued");
     }
@@ -645,6 +649,29 @@ async fn device_remove(State(hub): State<AppState>, Path(device_id): Path<String
     Ok(json(&json!({"removed": device_id})))
 }
 
+/// The language a request asks e-mails in: its `lang` (`en`, `ru`), else its `Accept-Language`.
+fn request_lang(data: &py::Object, headers: &HeaderMap) -> Option<Lang> {
+    let given = py::text_of(data, "lang", "");
+    Lang::parse(&given).or_else(|| {
+        headers
+            .get(axum::http::header::ACCEPT_LANGUAGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(Lang::parse)
+    })
+}
+
+/// The language of `person`'s e-mail: the one the request asks for, kept for the next ones, or the one kept.
+fn person_letter_lang(st: &crate::hub::State, person: &str, asked: Option<Lang>) -> Lang {
+    let db = st.store.connection();
+    match asked {
+        Some(lang) => {
+            crate::hub::logged(tasks::set_person_lang(db, person, lang).map_err(crate::hub::db_error));
+            lang
+        }
+        None => crate::hub::logged(tasks::person_lang(db, person).map_err(crate::hub::db_error)).unwrap_or_default(),
+    }
+}
+
 fn accepted() -> Answer {
     let mut answer = json(&json!({"status": "accepted"}));
     *answer.status_mut() = StatusCode::ACCEPTED;
@@ -654,7 +681,13 @@ fn accepted() -> Answer {
 /// A cloud hub's `/v1/email-code`, once the client's limit passed: a six-digit code to any address, worded for
 /// signing in if it has an account and for making one otherwise (only while sign-up is open). The answer is the
 /// same whatever the address: 202, or 503 for everyone while the hub sent its hourly most.
-fn cloud_email_code(hub: &AppState, st: &mut crate::hub::State, email: &str, intent: Intent) -> Answer {
+fn cloud_email_code(
+    hub: &AppState,
+    st: &mut crate::hub::State,
+    email: &str,
+    intent: Intent,
+    asked: Option<Lang>,
+) -> Answer {
     let Some(cloud) = hub.cloud() else {
         return accepted();
     };
@@ -688,26 +721,11 @@ fn cloud_email_code(hub: &AppState, st: &mut crate::hub::State, email: &str, int
         ));
     }
     let code = st.mailed.issue(email, joining::Purpose::SignIn);
-    let (subject, text) = if person.is_some() {
-        (
-            "Your Ondaero sign-in code",
-            format!(
-                "Your code for signing in to Ondaero:\n\n{code}\n\n\
-                 Enter it in the Ondaero app. It works once, for 10 minutes.\n\n\
-                 If you did not ask for it, ignore this e-mail: nobody can sign in without the code.\n"
-            ),
-        )
-    } else {
-        (
-            "Create your Ondaero account",
-            format!(
-                "Your code for creating your Ondaero account:\n\n{code}\n\n\
-                 Enter it in the Ondaero app. It works once, for 10 minutes.\n\n\
-                 If you did not ask for it, ignore this e-mail: no account is made without the code.\n"
-            ),
-        )
+    let mail = match &person {
+        Some(person) => letter::sign_in(person_letter_lang(&*st, person, asked), &code),
+        None => letter::sign_up(asked.unwrap_or_default(), &code),
     };
-    if !hub.send_mail(email, subject, &text) {
+    if !hub.send_mail(email, &mail.subject, &mail.text) {
         st.mailed.forget(email);
         tracing::warn!("a sign-in code e-mail could not be queued");
     }
@@ -785,7 +803,12 @@ fn text_field(data: &crate::py::Object, key: &str) -> Option<String> {
 /// both) as a device asking with an invite does, and polls `/v1/joins/<id>`. If none says yes, the same request
 /// with `recover: true` and a new code a day after the first wait lets it in; every device and the mailbox hear of
 /// each sign-in.
-async fn email_signin(State(hub): State<AppState>, Address(address): Address, bytes: Bytes) -> Answer {
+async fn email_signin(
+    State(hub): State<AppState>,
+    Address(address): Address,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Answer {
     let Some(cloud) = hub.cloud().cloned() else {
         return Err(Failure::status(StatusCode::NOT_FOUND));
     };
@@ -864,6 +887,10 @@ async fn email_signin(State(hub): State<AppState>, Address(address): Address, by
     };
     if let Some(zone) = &time_zone {
         crate::hub::logged(tasks::set_time_zone(st.store.connection(), &person, zone).map_err(crate::hub::db_error));
+    }
+    // The language the app signs in with is the one of this person's e-mails from now on.
+    if let Some(lang) = request_lang(&data, &headers) {
+        crate::hub::logged(tasks::set_person_lang(st.store.connection(), &person, lang).map_err(crate::hub::db_error));
     }
     let devices = hub.devices_of(&st, &person);
     if devices >= cloud.limits.devices {
@@ -974,13 +1001,8 @@ async fn account_delete_code(State(hub): State<AppState>, headers: HeaderMap) ->
     }
     let key = format!("delete:{}", device.user_id);
     let code = st.mailed.issue(&key, joining::Purpose::Delete);
-    let text = format!(
-        "Your code for deleting your Ondaero account:\n\n{code}\n\n\
-         Entering it deletes the account, its devices and everything only it has. It works once, for 10 minutes.\n\n\
-         If you did not ask for it, someone has one of your devices: remove it in Settings and keep this code to \
-         yourself.\n"
-    );
-    if !hub.send_mail(&address, "Delete your Ondaero account", &text) {
+    let mail = letter::delete(person_letter_lang(&st, &device.user_id, None), &code);
+    if !hub.send_mail(&address, &mail.subject, &mail.text) {
         st.mailed.forget(&key);
         return Err(Failure::coded(
             StatusCode::SERVICE_UNAVAILABLE,
