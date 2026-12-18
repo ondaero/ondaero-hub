@@ -267,7 +267,7 @@ A transfer: `{id, incoming, from: {person_id, name}, to: {person_id, name}, plac
 status, created_ms, expires_ms}`, and for the recipient `device_id`, the device that said yes. `place` is a space or
 board they share, or `null`. `status` is `offered`, `accepted`, then `done`, `declined`, `cancelled` (also when they
 no longer share anything, or an account goes) or `expired` (no answer in 24 hours). Each change is told to both
-people's devices as `transfer` `{transfer}`, and `welcome.transfers` is the list of `GET /v1/transfers`.
+people's devices as `people_transfer` `{transfer}`, and `welcome.transfers` is the list of `GET /v1/transfers`.
 
 An app asks with the sender's name, `place`, the file's name and size, warns when `executable` is true, never says yes
 by itself, and checks `sha256` before it says `received`. `name` and `place` are other people's words: text only. If

@@ -78,7 +78,7 @@ async fn a_file_is_fetched_only_after_a_yes_and_only_by_that_device() {
 
     let id = offered(&client, &ann, &bob).await;
     for ws in [&mut bob_ws, &mut phone_ws] {
-        let asked = ws.next_of("transfer").await["transfer"].clone();
+        let asked = ws.next_of("people_transfer").await["transfer"].clone();
         assert_eq!(asked["id"], id.as_str());
         assert_eq!(
             (&asked["incoming"], &asked["status"]),
@@ -91,7 +91,7 @@ async fn a_file_is_fetched_only_after_a_yes_and_only_by_that_device() {
         );
         assert_eq!((&asked["size"], &asked["executable"]), (&json!(5), &json!(false)));
     }
-    assert_eq!(ann_ws.next_of("transfer").await["transfer"]["status"], "offered");
+    assert_eq!(ann_ws.next_of("people_transfer").await["transfer"]["status"], "offered");
 
     // Before the yes: to no one, and the sender cannot say it for them.
     for token in [&bob.token, &bob_phone, &ann.token, &eve.token] {
@@ -104,8 +104,11 @@ async fn a_file_is_fetched_only_after_a_yes_and_only_by_that_device() {
     assert_eq!(yes.json()["device_id"], bob.device.as_str());
     assert_eq!(act(&client, &bob.token, &id, "accept").await.status, 200);
     assert_eq!(act(&client, &bob_phone, &id, "accept").await.status, 409);
-    assert_eq!(phone_ws.next_of("transfer").await["transfer"]["status"], "accepted");
-    let told = ann_ws.next_of("transfer").await["transfer"].clone();
+    assert_eq!(
+        phone_ws.next_of("people_transfer").await["transfer"]["status"],
+        "accepted"
+    );
+    let told = ann_ws.next_of("people_transfer").await["transfer"].clone();
     assert_eq!(told["status"], "accepted");
     assert!(!told.to_string().contains(&bob.device), "the sender learns no device");
 
@@ -118,10 +121,16 @@ async fn a_file_is_fetched_only_after_a_yes_and_only_by_that_device() {
     }
     assert_eq!(act(&client, &bob_phone, &id, "received").await.status, 409);
     assert_eq!(act(&client, &bob.token, &id, "received").await.status, 200);
-    assert_eq!(ann_ws.next_of("transfer").await["transfer"]["status"], "done");
+    assert_eq!(ann_ws.next_of("people_transfer").await["transfer"]["status"], "done");
     assert_eq!(content(&client, &bob.token, &id).await.status, 404);
     assert!(!stored(&hub, &id).exists());
-    assert!(eve_ws.drain(200).await.iter().all(|message| message["t"] != "transfer"));
+    assert!(
+        eve_ws
+            .drain(200)
+            .await
+            .iter()
+            .all(|message| message["t"] != "people_transfer")
+    );
 }
 
 #[tokio::test]
@@ -277,7 +286,10 @@ async fn an_account_gone_or_blocked_takes_its_offers_along() {
         hub.hub.set_disabled(&mut st, &ann.id, true).unwrap();
         hub.hub.set_disabled(&mut st, &ann.id, false).unwrap();
     }
-    assert_eq!(bob_ws.next_of("transfer").await["transfer"]["status"], "cancelled");
+    assert_eq!(
+        bob_ws.next_of("people_transfer").await["transfer"]["status"],
+        "cancelled"
+    );
     assert!(!stored(&hub, &id).exists());
     let id = offered(&client, &ann, &bob).await;
     {

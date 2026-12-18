@@ -247,7 +247,7 @@ impl Hub {
         for person in [&transfer.from, &transfer.to] {
             match wire(db, &transfer, person) {
                 Ok(shown) => {
-                    let told = json!({"t": "transfer", "transfer": shown});
+                    let told = json!({"t": "people_transfer", "transfer": shown});
                     self.send_users(st, std::slice::from_ref(person), &told);
                 }
                 Err(error) => tracing::error!("database: {error}"),
