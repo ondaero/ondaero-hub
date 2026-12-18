@@ -136,3 +136,30 @@ mod loopback_tests {
         assert!(!is_loopback("10.0.0.5"));
     }
 }
+
+#[cfg(test)]
+mod letter_tests {
+    use super::*;
+
+    #[test]
+    fn a_mail_has_its_text_its_html_and_the_logo_the_html_shows() {
+        let message = Message::builder()
+            .to("someone@example.com".parse().unwrap())
+            .from("Ondaero <noreply@example.com>".parse().unwrap())
+            .subject("Your Ondaero sign-in code")
+            .multipart(letter("Your Ondaero sign-in code", "Your code:\n\n482913\n".into()))
+            .unwrap();
+        let raw = String::from_utf8_lossy(&message.formatted()).to_string();
+        for part in [
+            "multipart/alternative",
+            "text/plain",
+            "text/html",
+            "multipart/related",
+            "image/png",
+        ] {
+            assert!(raw.contains(part), "{part}");
+        }
+        assert!(raw.contains("Content-ID: <logo>"));
+        assert!(raw.contains("Content-Disposition: inline"));
+    }
+}
