@@ -1005,3 +1005,101 @@ async fn workspace_lifecycle_over_socket() {
         *space
     );
 }
+
+#[tokio::test]
+async fn workspace_pc_phone_rest_replay_and_restart() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let api = hub.api();
+    let web = token(&hub, None);
+    let (mut pc, _, pc_token) = device_of(&hub, "Windows", None).await;
+    let (mut phone, _, phone_token) = device_of(&hub, "Android", None).await;
+    let request = json!({"t":"team","op":"space_create","request_id":"pc-ws-1","name":"Launch"});
+    pc.send(request.clone()).await;
+    let made = pc.next_of("team_result").await;
+    assert_eq!(made["ok"], true);
+    let id = &made["result"]["space_id"];
+    let list = &made["result"]["list"]["id"];
+    assert_eq!(phone.next_of("space").await["space"]["id"], *id);
+    assert_eq!(phone.next_of("list").await["list"]["id"], *list);
+    pc.send(request.clone()).await;
+    assert_eq!(pc.next_of("team_result").await["result"], made["result"]);
+    let mut bad = request.clone();
+    bad["name"] = json!("Different");
+    pc.send(bad).await;
+    assert_eq!(pc.next_of("team_result").await["ok"], false);
+
+    phone
+        .send(json!({"t":"team","op":"space_rename","request_id":"rename","space_id":id,"name":"After"}))
+        .await;
+    assert_eq!(phone.next_of("team_result").await["ok"], true);
+    assert_eq!(pc.next_of("space").await["space"]["name"], "After");
+    let web_task = call(
+        &api,
+        "POST",
+        "/api/v1/tasks",
+        &web,
+        Some(json!({"title":"Checklist","note":"Browser","list_id":list})),
+    )
+    .await
+    .json();
+    let task = &web_task["task_id"];
+    assert!(task.is_string(), "{web_task}");
+    for ws in [&mut phone, &mut pc] {
+        let heard = ws.next_of("task").await;
+        assert_eq!(heard["task"]["id"], *task);
+        assert_eq!(heard["task"]["note"], "Browser");
+    }
+    phone.close().await;
+    let stamp = now_ms() + 30;
+    pc.send(json!({"t":"task","op":"put","task":{"id":task,"title":"Checklist","note":"Windows","updated_ms":stamp,"list_id":list,"subtasks":[{"id":"one","title":"Ready","done":true}]}})).await;
+    assert_eq!(pc.next_of("task").await["task"]["note"], "Windows");
+    let (mut phone, snapshot) = hub.plain().connect_ws(&phone_token).await;
+    let received = snapshot["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == *task)
+        .unwrap();
+    assert_eq!(received["note"], "Windows");
+    assert_eq!(received["subtasks"][0]["done"], true);
+    let edit = |note: &str, time: i64| json!({"t":"task","op":"put","task":{"id":task,"title":"Checklist","note":note,"updated_ms":time,"list_id":list}});
+    tokio::join!(
+        pc.send(edit("older", stamp + 1)),
+        phone.send(edit("Android", stamp + 2))
+    );
+    next_where(&mut pc, "task", |v| v["task"]["note"] == "Android").await;
+    pc.close().await;
+    phone.close().await;
+    let headers = vec![
+        ("Authorization".into(), format!("Bearer {web}")),
+        ("Content-Type".into(), "application/json".into()),
+        ("Idempotency-Key".into(), "web-ws-1".into()),
+    ];
+    let body = Some(json!({"name":"Web"}).to_string().into_bytes());
+    let make = || api.send_with("POST", "/api/v1/spaces", &headers, body.clone());
+    let (a, b) = tokio::join!(make(), make());
+    assert_eq!(a.json()["id"], b.json()["id"]);
+    assert_eq!(a.status + b.status, 401);
+    let again = TestHub::start_in(hub.dir, None).await;
+    let (mut pc, reloaded) = again.plain().connect_ws(&pc_token).await;
+    pc.send(request).await;
+    assert_eq!(pc.next_of("team_result").await["result"]["space_id"], *id);
+    let rows: Vec<_> = reloaded["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["id"] == *task)
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["note"], "Android");
+    assert_eq!(rows[0]["list_id"], *list);
+    assert_eq!(
+        reloaded["spaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["id"] == *id)
+            .count(),
+        1
+    );
+}

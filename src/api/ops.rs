@@ -149,12 +149,21 @@ pub fn spaces(api: &Api, actor: &Actor) -> Result<Value> {
 }
 
 pub fn create_space(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
+    create_space_once(api, actor, args, None).map(|(value, _)| value)
+}
+
+pub fn create_space_once(api: &Api, actor: &Actor, args: &Object, key: Option<&str>) -> Result<(Value, bool)> {
     only(args, &["name"])?;
     let name = required(args, "name")?;
     let st = api.hub.lock();
-    let (space, list) = tasks::create_space(st.store.connection(), actor, &name)?;
-    api.hub.member_put(&st, &space, &actor.user_id, true);
-    Ok(json!({"id": space, "name": name.trim(), "list": {"id": list.id, "name": list.name}}))
+    let (space, list, replayed) = tasks::create_space_once(st.store.connection(), actor, &name, key)?;
+    if !replayed {
+        api.hub.member_put(&st, &space, &actor.user_id, true);
+    }
+    Ok((
+        json!({"id":space,"name":crate::py::clean(&name,tasks::LIST_NAME_MAX),"list":{"id":list.id,"name":list.name}}),
+        replayed,
+    ))
 }
 
 pub fn set_member(api: &Api, actor: &Actor, space: &str, person: &str, args: &Object) -> Result<Value> {

@@ -278,3 +278,34 @@ fn owner_confirms_current_team_only() {
     );
     assert_eq!(tasks::spaces(db, &owner.user_id).unwrap().len(), 1);
 }
+
+#[test]
+fn stale_workspace_targets_never_fall_back_to_personal_and_creation_rolls_back() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let db = store.connection();
+    let user = actor(store.first_user().unwrap());
+    let count = || tasks::spaces(db, &user.user_id).unwrap().len();
+    let before = count();
+    db.execute_batch(
+        "CREATE TEMP TRIGGER stop_list BEFORE INSERT ON lists BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+    )
+    .unwrap();
+    assert!(tasks::create_space_once(db, &user, "Interrupted", Some("retry")).is_err());
+    assert_eq!(count(), before);
+    db.execute_batch("DROP TRIGGER stop_list").unwrap();
+    let (_, list, again) = tasks::create_space_once(db, &user, "Restored", Some("retry")).unwrap();
+    assert!(!again);
+    let clock = tasks::Clock::utc();
+    let put =
+        |value: serde_json::Value| tasks::device_put(db, &user.user_id, &clock, value.as_object().unwrap()).unwrap();
+    assert!(put(serde_json::json!({"id":"offline","list_id":"removed","title":"A","updated_ms":1})).is_none());
+    assert!(put(serde_json::json!({"id":"legacy","title":"A","updated_ms":1})).is_some());
+    assert!(put(serde_json::json!({"id":"kept","title":"Visible","list_id":list.id,"updated_ms":1})).is_some());
+    assert!(put(serde_json::json!({"id":"kept","title":"Wrong","list_id":"removed","updated_ms":2})).is_none());
+    let all = tasks::tasks_of(db, &user.user_id).unwrap();
+    assert!(!all.iter().any(|t| t.id == "offline"));
+    assert!(
+        all.iter()
+            .any(|t| t.id == "kept" && t.title == "Visible" && t.list_id == list.id)
+    );
+}

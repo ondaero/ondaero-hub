@@ -558,6 +558,17 @@ pub fn team_of(db: &Connection, user: &str) -> Result<Value> {
 
 /// A space shared by its people, made by the caller (its owner), with a first list of the same name.
 pub fn create_space(db: &Connection, actor: &Actor, name: &str) -> Result<(String, List)> {
+    create_space_once(db, actor, name, None).map(|(space, list, _)| (space, list))
+}
+
+/// The existing request ledger stores the first list id under a separate key namespace.
+/// Replays are subject to current membership. Never recreate a deleted workspace from a retry.
+pub fn create_space_once(
+    db: &Connection,
+    actor: &Actor,
+    name: &str,
+    key: Option<&str>,
+) -> Result<(String, List, bool)> {
     if !actor.write {
         return Err(Error::Scope);
     }
@@ -565,7 +576,32 @@ pub fn create_space(db: &Connection, actor: &Actor, name: &str) -> Result<(Strin
     if name.is_empty() {
         return Err(invalid("name", "a name is needed"));
     }
+    if key.is_some_and(|k| k.is_empty() || k.len() > 200) {
+        return Err(invalid("idempotency_key", "from 1 to 200 characters"));
+    }
+    let tx = db.unchecked_transaction()?;
+    let db = &*tx;
     let now = now_ms();
+    let key = key.map(|k| format!("space:{k}"));
+    if let Some(key) = &key {
+        db.execute("DELETE FROM idempotency WHERE created_ms < ?", [now - KEY_KEPT_MS])?;
+        let previous: Option<(String, String)> = db
+            .query_row(
+                "SELECT fingerprint,task_id FROM idempotency WHERE principal=? AND key=?",
+                params![actor.principal, key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((fingerprint, id)) = previous {
+            if fingerprint != crate::store::digest(&name) {
+                return Err(Error::KeyReused);
+            }
+            let list = list_row(db, &id)?.ok_or(Error::NotFound("space"))?;
+            owns(db, actor, &list.space_id)?;
+            tx.commit()?;
+            return Ok((list.space_id.clone(), list, true));
+        }
+    }
     let space = crate::random::id();
     db.execute(
         "INSERT INTO spaces (id, name, created_ms) VALUES (?, ?, ?)",
@@ -576,7 +612,14 @@ pub fn create_space(db: &Connection, actor: &Actor, name: &str) -> Result<(Strin
         params![space, actor.user_id],
     )?;
     let list = create_list(db, actor, &name, Some(&space))?;
-    Ok((space, list))
+    if let Some(key) = key {
+        db.execute(
+            "INSERT INTO idempotency(principal,key,fingerprint,task_id,created_ms) VALUES (?,?,?,?,?)",
+            params![actor.principal, key, crate::store::digest(&name), list.id, now],
+        )?;
+    }
+    tx.commit()?;
+    Ok((space, list, false))
 }
 
 /// A preview is bound to the owner's exact workspace and its current contents.
@@ -2777,17 +2820,24 @@ pub fn device_put(db: &Connection, user: &str, clock: &Clock, put: &Object) -> R
     if let Some(Value::String(note)) = put.get("note") {
         task.note = py::cut(note.trim(), NOTE_MAX);
     }
-    if let Some(Value::String(list_id)) = put.get("list_id")
-        && *list_id != task.list_id
-        && let Some(list) = list_row(db, list_id)?
-    {
-        if write_board(db, &actor, &list.id).is_err() {
+    // A disconnected device may have missed removal of the destination. Do not
+    // silently put its data in a personal list or edit the previous workspace.
+    if let Some(target) = put.get("list_id").filter(|v| !v.is_null()) {
+        let Some(list_id) = target.as_str() else {
             return Ok(None);
+        };
+        if !list_id.is_empty() && list_id != task.list_id {
+            let Some(list) = list_row(db, list_id)? else {
+                return Ok(None);
+            };
+            if write_board(db, &actor, &list.id).is_err() {
+                return Ok(None);
+            }
+            task.list_id = list.id;
+            task.space_id = list.space_id;
+            // Its column was one of the old list's.
+            task.column_id = None;
         }
-        task.list_id = list.id;
-        task.space_id = list.space_id;
-        // Its column was one of the old list's.
-        task.column_id = None;
     }
     if put.contains_key("column_id") {
         // One of its list's columns, else none.

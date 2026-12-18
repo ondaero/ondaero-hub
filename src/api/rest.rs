@@ -138,13 +138,27 @@ async fn spaces(State(api): Shared, headers: HeaderMap) -> Answer {
     Ok(reply(StatusCode::OK, &ops::spaces(&api, &actor).map_err(fail(&api))?))
 }
 
+fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, Problem> {
+    let key = headers
+        .get("idempotency-key")
+        .map(|value| value.to_str().map(str::to_string))
+        .transpose()
+        .map_err(|_| Problem::invalid("Idempotency-Key", "printable ASCII"))?;
+    Ok(key)
+}
+
 async fn create_space(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answer {
     let actor = actor(&api, &headers, Door::Rest)?;
     let args = body(&bytes)?;
-    Ok(reply(
-        StatusCode::CREATED,
-        &ops::create_space(&api, &actor, &args).map_err(fail(&api))?,
-    ))
+    let key = idempotency_key(&headers)?;
+    let (value, replayed) = ops::create_space_once(&api, &actor, &args, key.as_deref()).map_err(fail(&api))?;
+    let mut response = reply(if replayed { StatusCode::OK } else { StatusCode::CREATED }, &value);
+    if replayed {
+        response
+            .headers_mut()
+            .insert("idempotent-replayed", HeaderValue::from_static("true"));
+    }
+    Ok(response)
 }
 
 async fn set_member(
@@ -215,11 +229,7 @@ async fn create_task(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> An
             "over REST the key goes in the Idempotency-Key header",
         ));
     }
-    let key = headers
-        .get("idempotency-key")
-        .map(|value| value.to_str().map(str::to_string))
-        .transpose()
-        .map_err(|_| Problem::invalid("Idempotency-Key", "printable ASCII"))?;
+    let key = idempotency_key(&headers)?;
     let (value, replayed) = ops::create_task(&api, &actor, &args, key.as_deref()).map_err(fail(&api))?;
     let status = if replayed { StatusCode::OK } else { StatusCode::CREATED };
     let mut response = reply(status, &value);

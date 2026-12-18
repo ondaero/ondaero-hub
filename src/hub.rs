@@ -1223,8 +1223,12 @@ impl Hub {
                 Ok(json!({"space_id":space}))
             }
             "space_create" => {
-                let (space, list) = tasks::create_space(db, &actor, field("name")?)?;
-                self.member_put(st, &space, &actor.user_id, true);
+                let mut caller = tasks::device_actor(&device.user_id);
+                caller.principal = format!("device:{}", device.id);
+                let (space, list, replayed) = tasks::create_space_once(db, &caller, field("name")?, Some(request_id))?;
+                if !replayed {
+                    self.member_put(st, &space, &actor.user_id, true);
+                }
                 Ok(json!({"space_id": space, "list": list.wire()}))
             }
             "invite_email" => {
@@ -1300,6 +1304,7 @@ impl Hub {
                 let code = match error {
                     tasks::Error::NotFound(_) => "not_found",
                     tasks::Error::Scope | tasks::Error::Forbidden(_) => "forbidden",
+                    tasks::Error::KeyReused => "invalid",
                     tasks::Error::EmailTaken => "email_taken",
                     tasks::Error::Invalid { field, .. } => match field.as_str() {
                         "mail_unavailable" => "mail_unavailable",
