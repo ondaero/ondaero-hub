@@ -248,6 +248,15 @@ pub fn board_invite(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
     )? {
         api.hub.send_users(&st, &[person], &json!({"t":"team_invites_changed"}));
     }
+    if let Some(email) = text(args, "email")? {
+        api.hub.mail_board_invite(
+            st.store.connection(),
+            actor,
+            &required(args, "list_id")?,
+            &email,
+            &required(args, "role")?,
+        )?;
+    }
     Ok(json!({"status":"processed"}))
 }
 

@@ -47,6 +47,8 @@ impl Default for Limits {
 pub struct Cloud {
     /// `https://host[:port]`, as the apps reach the hub: e-mailed codes are proven against it.
     pub public_url: String,
+    /// The website's address (`ONDAERO_HUB_APP_URL`; the hub's own if not given): links in e-mails open there.
+    pub app_url: String,
     /// Whether an e-mail with no account yet may make one (`ONDAERO_HUB_SIGNUP=open`); closed by default.
     pub signup_open: bool,
     /// A verified, single-use sign-in code suffices even for an account with existing devices.
@@ -63,8 +65,10 @@ pub struct Cloud {
 impl Cloud {
     /// A cloud hub at `public_url` with the default limits, sign-up open: for tests.
     pub fn new(public_url: &str) -> Cloud {
+        let public_url = normal_url(public_url).unwrap_or_else(|_| public_url.trim_end_matches('/').to_string());
         Cloud {
-            public_url: normal_url(public_url).unwrap_or_else(|_| public_url.trim_end_matches('/').to_string()),
+            app_url: public_url.clone(),
+            public_url,
             signup_open: true,
             email_code_only: false,
             limits: Limits::default(),
@@ -248,8 +252,15 @@ impl Config {
                 if !admin_token.is_empty() && admin_token.chars().count() < 24 {
                     return Err("ONDAERO_HUB_ADMIN_TOKEN is too short (24 characters at least)".into());
                 }
+                let app_url = match setting("APP_URL", "").as_str() {
+                    "" => public_url.clone(),
+                    given => {
+                        normal_url(given).map_err(|_| format!("ONDAERO_HUB_APP_URL is not an address: {given}"))?
+                    }
+                };
                 Some(Cloud {
                     public_url: public_url.clone(),
+                    app_url,
                     signup_open,
                     email_code_only,
                     limits: Limits {

@@ -133,6 +133,7 @@ with devices does not start as a cloud one unless `ondaero-hub --force-mode` is 
 |---|---|---|
 | `ONDAERO_HUB_MODE` | `selfhost` | `cloud` for a cloud hub |
 | `ONDAERO_HUB_PUBLIC_URL` | — | required: the hub's `https://` address, no path or query. Taken in one spelling (scheme and host in lower case, no `:443`, no trailing `/`): `/v1/info`'s `url` and the codes' proofs use that, so `https://Hub.example.com:443/` is `https://hub.example.com` |
+| `ONDAERO_HUB_APP_URL` | `ONDAERO_HUB_PUBLIC_URL` | the website's address, where links in invitation e-mails open (`<it>/join#<code>`) |
 | `ONDAERO_HUB_HTTP_PORT` | `8080` | the one plain port: devices, the socket and REST |
 | `ONDAERO_HUB_SMTP_HOST`, `…_FROM`, … | — | required: codes go by e-mail. `ONDAERO_HUB_SMTP_PASSWORD` may hold the password instead of `…_PASSWORD_FILE` |
 | `ONDAERO_HUB_SIGNUP` | `closed` | `open` lets new addresses make accounts |

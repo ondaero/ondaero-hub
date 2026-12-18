@@ -327,7 +327,7 @@ impl Store {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 15] = [
+const MIGRATIONS: [&str; 16] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -556,6 +556,8 @@ const MIGRATIONS: [&str; 15] = [
         PRIMARY KEY(user_id, blocked_id)
     );
     ",
+    // 16: whom a mailed invitation is for, and the list it shares if not the whole space (`mailed_invites`).
+    "",
 ];
 
 /// How many steps `MIGRATIONS` has: a migrated file's `PRAGMA user_version`.
@@ -574,6 +576,7 @@ fn migrate(db: &Connection) -> Result<()> {
                 9 => cloud_accounts(db),
                 10 => people_lang(db),
                 14 => token_devices(db),
+                15 => mailed_invites(db),
                 _ => Ok(()),
             })
             .and_then(|()| db.execute_batch(&format!("PRAGMA user_version = {}", number + 1)));
@@ -670,6 +673,21 @@ fn token_devices(db: &Connection) -> Result<()> {
         db.execute("ALTER TABLE api_tokens ADD COLUMN device_id TEXT", [])?;
     }
     Ok(())
+}
+
+/// Migration 16: `email` (the address a mailed invitation went to, lower case) and `list_id` (the one list it shares;
+/// none: the space), each added only if it is missing. Invitations from before it have neither.
+fn mailed_invites(db: &Connection) -> Result<()> {
+    let have = columns(db, "email_space_invites")?;
+    for (name, column) in [
+        ("email", "email TEXT"),
+        ("list_id", "list_id TEXT REFERENCES lists(id) ON DELETE CASCADE"),
+    ] {
+        if !have.iter().any(|kept| kept == name) {
+            db.execute(&format!("ALTER TABLE email_space_invites ADD COLUMN {column}"), [])?;
+        }
+    }
+    db.execute_batch("CREATE INDEX IF NOT EXISTS email_space_invites_email ON email_space_invites(email, created_ms)")
 }
 
 /// Migration 10: what cloud accounts need, each added only if it is missing.

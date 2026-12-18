@@ -393,6 +393,35 @@ impl Hub {
         taken
     }
 
+    fn mail_invite(
+        &self,
+        db: &rusqlite::Connection,
+        actor: &tasks::Actor,
+        shared: tasks::Shared,
+        email: &str,
+        role: &str,
+    ) -> tasks::Result<()> {
+        let app_url = self.cloud().map(|cloud| cloud.app_url.as_str());
+        let queue = self.invite_mail.get().map(|queue| queue.as_ref());
+        tasks::queue_email_invite(db, actor, shared, email, role, app_url, queue)
+    }
+
+    /// An invitation to a list goes by e-mail too, so it reaches someone with no account yet: on a cloud hub with
+    /// mail, from a person's own device (an API key or an assistant mails nobody).
+    pub fn mail_board_invite(
+        &self,
+        db: &rusqlite::Connection,
+        actor: &tasks::Actor,
+        list: &str,
+        email: &str,
+        role: &str,
+    ) -> tasks::Result<()> {
+        if !self.is_cloud() || !self.invite_email_available() || !actor.principal.starts_with("device:") {
+            return Ok(());
+        }
+        self.mail_invite(db, actor, tasks::Shared::List(list), email, role)
+    }
+
     /// Cloud mode's settings, if the hub runs in it.
     pub fn cloud(&self) -> Option<&crate::config::Cloud> {
         self.config.cloud.as_ref()
@@ -1247,14 +1276,8 @@ impl Hub {
                 Ok(json!({"space_id": space, "list": list.wire()}))
             }
             "invite_email" => {
-                tasks::queue_email_invite(
-                    db,
-                    &actor,
-                    field("space_id")?,
-                    field("email")?,
-                    field("role")?,
-                    self.invite_mail.get().map(|queue| queue.as_ref()),
-                )?;
+                let space = tasks::Shared::Space(field("space_id")?);
+                self.mail_invite(db, &actor, space, field("email")?, field("role")?)?;
                 Ok(json!({"status":"queued"}))
             }
             "invite_email_claim" => {
@@ -1275,6 +1298,9 @@ impl Hub {
                     field("role")?,
                 )? {
                     self.send_users(st, &[user], &json!({"t":"team_invites_changed"}));
+                }
+                if let Some(email) = message.get("email").and_then(Value::as_str) {
+                    self.mail_board_invite(db, &actor, field("list_id")?, email, field("role")?)?;
                 }
                 Ok(json!({"status":"processed"}))
             }

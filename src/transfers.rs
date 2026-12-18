@@ -332,6 +332,8 @@ impl Hub {
             self.transfers_end(&st, select(db, "expires_ms <= ?", &[&now_ms()]), "expired");
             self.transfers_check(&st);
             logged(db.execute("DELETE FROM transfers WHERE ended_ms < ?", [now_ms() - ENDED_MS]));
+            // The other thing kept only for a time: whom invitations were mailed to.
+            logged(crate::tasks::forget_mailed_invites(db).map_err(crate::hub::db_error));
             match select(db, "1", &[]) {
                 Ok(live) => live.into_iter().map(|transfer| transfer.id).collect(),
                 Err(error) => {

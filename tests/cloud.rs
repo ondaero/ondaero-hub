@@ -77,9 +77,9 @@ fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         };
         let store = Store::open(&path).unwrap();
         let db = store.connection();
-        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 15);
+        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 16);
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 15, "{fixture}");
+        assert_eq!(version, 16, "{fixture}");
         let users = columns(db, "users");
         for column in [
             "id",
@@ -133,7 +133,7 @@ fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         let store = Store::open(&path).unwrap();
         let db = store.connection();
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
         assert_eq!(count_in(db, "person_state"), 1);
         assert_eq!(count_in(db, "devices"), devices_before);
     }
@@ -1781,7 +1781,7 @@ enum Case {
     SelfHost,
 }
 
-const CASES: [(&str, Case); 56] = [
+const CASES: [(&str, Case); 59] = [
     ("/mcp", Case::Test("a_cloud_hub_serves_mcp_to_api_tokens_only")),
     ("/api/v1/spaces/{space}/overview", Case::Probe),
     (
@@ -1801,6 +1801,10 @@ const CASES: [(&str, Case); 56] = [
     ("/healthz", Case::Open),
     ("/v1/info", Case::Open),
     ("/v1/guest", Case::Open),
+    // The holder of a mailed code, whoever they are (tests/email_invites.rs).
+    ("/v1/invite-look", Case::Open),
+    ("/v1/invite-signin", Case::Open),
+    ("/v1/invite-claim", Case::Own),
     (
         "/v1/qr-signin",
         Case::Test("pc_qr_requires_phone_consent_and_separate_single_use_pc_secret"),

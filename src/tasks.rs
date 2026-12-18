@@ -841,6 +841,7 @@ fn remove_guest(db: &Connection, actor: &Actor, list: &str, person: &str) -> Res
     if gone == 0 {
         return Err(Error::NotFound("member"));
     }
+    void_mailed_invites(db, &board.space_id, Some(list), person)?;
     let tasks = tasks_in_space(db, &board.space_id)?;
     unassign(db, tasks.into_iter().filter(|task| task.list_id == list), person)
 }
@@ -952,15 +953,17 @@ pub fn accept_space_invite(db: &Connection, actor: &Actor, id: &str) -> Result<(
 /// Revoke a pending invitation as a current owner.
 pub fn revoke_space_invite(db: &Connection, actor: &Actor, id: &str) -> Result<()> {
     if id.starts_with("board:") {
-        let space: String = db
+        let (space, list, person): (String, String, String) = db
             .query_row(
-                "SELECT l.space_id FROM board_access a JOIN lists l ON a.list_id=l.id WHERE a.id=? AND a.accepted=0",
+                "SELECT l.space_id,l.id,a.user_id FROM board_access a JOIN lists l ON a.list_id=l.id
+                 WHERE a.id=? AND a.accepted=0",
                 [id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?
             .ok_or(Error::NotFound("invite"))?;
         owns(db, actor, &space)?;
+        void_mailed_invites(db, &space, Some(&list), &person)?;
         db.execute("DELETE FROM board_access WHERE id=?", [id])?;
         return Ok(());
     }
@@ -973,9 +976,29 @@ pub fn revoke_space_invite(db: &Connection, actor: &Actor, id: &str) -> Result<(
     Ok(())
 }
 
-/// Trusted, non-blocking acceptance into a private delivery queue. Do not log or expose the code.
+/// An invitation as it is mailed. `code` is a secret: never log or expose it, nor the link that holds it.
+pub struct InviteMail<'a> {
+    /// As it is typed: `ABCD-EFGH-JKLM-NPQR`.
+    pub code: &'a str,
+    /// The website's page that takes the code (a cloud hub only).
+    pub link: Option<&'a str>,
+    pub inviter: &'a str,
+    pub place: &'a str,
+    /// One list is shared, not a whole space.
+    pub list: bool,
+    pub lang: crate::letter::Lang,
+}
+
+/// Trusted, non-blocking acceptance into a private delivery queue (the address, the invitation).
 /// A positive acknowledgement means queued, never delivered.
-pub type InviteMailSink = dyn Fn(&str, &str, crate::letter::Lang) -> bool + Send + Sync;
+pub type InviteMailSink = dyn Fn(&str, &InviteMail) -> bool + Send + Sync;
+
+/// What a mailed invitation shares.
+#[derive(Clone, Copy)]
+pub enum Shared<'a> {
+    Space(&'a str),
+    List(&'a str),
+}
 
 fn invite_mail_address(email: &str) -> Option<String> {
     let email = email.trim();
@@ -1003,85 +1026,240 @@ fn invite_mail_address(email: &str) -> Option<String> {
     Some(format!("{local}@{}", domain.to_ascii_lowercase()))
 }
 
-/// Never resolves input against people; possession of the emailed code proves access to the mailbox.
-/// The database stores only the high-entropy code hash, no email address.
+/// Letters of a mailed invitation's code (80 bits).
+const MAIL_CODE_LENGTH: usize = 16;
+/// Invitations one person mails in a day, and those one address gets in a day from everyone.
+const MAILS_PER_INVITER: i64 = 20;
+const MAILS_PER_ADDRESS: i64 = 5;
+
+/// A name someone gave themselves or a space, in a letter to a stranger: one line and nothing a mail program would
+/// make a link of. Empty if it is not fit.
+fn mailed_name(name: &str) -> String {
+    let name = crate::hub::one_line(name);
+    let chars: Vec<char> = name.chars().collect();
+    let domain = chars
+        .windows(4)
+        .any(|part| part[0].is_alphanumeric() && part[1] == '.' && part[2].is_alphabetic() && part[3].is_alphabetic());
+    if domain || name.contains(['/', '\\', '@']) {
+        return String::new();
+    }
+    chars.into_iter().take(60).collect()
+}
+
+/// Mails a one-time invitation to `email`: to a space, or to one list of it. The answer is the same whether the
+/// address has an account or not. The database keeps the code's hash, never the code, and the address until the
+/// invitation runs out (it is who the code lets in). A newer invitation of the address to the same place replaces
+/// the one before. `app_url`: the website, for the link.
 pub fn queue_email_invite(
     db: &Connection,
     actor: &Actor,
-    space: &str,
+    shared: Shared,
     email: &str,
     role: &str,
+    app_url: Option<&str>,
     queue: Option<&InviteMailSink>,
 ) -> Result<()> {
     let queue = queue.ok_or_else(|| invalid("mail_unavailable", "no email provider configured"))?;
-    owns(db, actor, space)?;
+    let (space, list, place) = match shared {
+        Shared::Space(space) => {
+            owns(db, actor, space)?;
+            let name: String = db.query_row("SELECT name FROM spaces WHERE id=?", [space], |r| r.get(0))?;
+            (space.to_owned(), None, name)
+        }
+        Shared::List(list) => {
+            let board = list_row(db, list)?.ok_or(Error::NotFound("list"))?;
+            owns(db, actor, &board.space_id)?;
+            if board.is_default || is_personal(db, &board.space_id, &actor.user_id)? {
+                return Err(invalid("list_id", "choose a shared board"));
+            }
+            (board.space_id, Some(list), board.name)
+        }
+    };
     let email = invite_mail_address(email).ok_or_else(|| invalid("email", "unsupported email address"))?;
+    let kept = email.to_lowercase();
     if !matches!(role, "editor" | "viewer") {
         return Err(invalid("role", "editor or viewer"));
     }
+    if let (Some(list), Some(person)) = (list, person_by_email(db, &kept)?)
+        && list_role(db, &person, list)?.is_some()
+    {
+        return Ok(()); // they have it already
+    }
     let now = now_ms();
+    let day = now - 24 * 3600 * 1000;
     let tx = db.unchecked_transaction()?;
-    tx.execute("DELETE FROM email_space_invites WHERE expires_ms < ?", [now])?;
-    let sent: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM email_space_invites WHERE invited_by=? AND created_ms>?",
-        params![actor.user_id, now - 24 * 3600 * 1000],
-        |r| r.get(0),
-    )?;
-    if sent >= 20 {
+    forget_mailed_invites(&tx)?;
+    let count = |column: &str, value: &str| {
+        tx.query_row(
+            &format!("SELECT COUNT(*) FROM email_space_invites WHERE {column}=? AND created_ms>?"),
+            params![value, day],
+            |r| r.get::<_, i64>(0),
+        )
+    };
+    if count("invited_by", &actor.user_id)? >= MAILS_PER_INVITER || count("email", &kept)? >= MAILS_PER_ADDRESS {
         return Err(invalid("mail_rate_limit", "too many invitations"));
     }
-    let code = crate::random::token_urlsafe(32);
-    let hash = hex::encode(sha256(&SHA256, code.as_bytes()).as_ref());
+    let code = crate::joining::code_of(MAIL_CODE_LENGTH);
+    let hash = mailed_hash(&code);
     tx.execute(
-        "INSERT INTO email_space_invites (code_hash,space_id,invited_by,role,created_ms,expires_ms)
-         VALUES (?,?,?,?,?,?)",
-        params![hash, space, actor.user_id, role, now, now + SPACE_INVITE_MS],
+        "INSERT INTO email_space_invites (code_hash,space_id,list_id,email,invited_by,role,created_ms,expires_ms)
+         VALUES (?,?,?,?,?,?,?,?)",
+        params![hash, space, list, kept, actor.user_id, role, now, now + SPACE_INVITE_MS],
     )?;
     // Publish only once the claim is durable. A full/closed provider queue has not
     // taken ownership of the code, so invalidate that unused hash immediately.
     tx.commit()?;
-    let lang = person_lang(db, &actor.user_id)?.unwrap_or_default();
-    if !queue(&email, &code, lang) {
+    // In the language of who reads it, if they have an account, else of who invites.
+    let reader = match person_by_email(db, &kept)? {
+        Some(person) => person_lang(db, &person)?,
+        None => None,
+    };
+    let lang = match reader {
+        Some(lang) => lang,
+        None => person_lang(db, &actor.user_id)?.unwrap_or_default(),
+    };
+    // After `#`: the code stays in the browser, out of every server's log and of `Referer`.
+    let link = app_url.map(|url| format!("{url}/join#{code}"));
+    let mail = InviteMail {
+        code: &crate::joining::shown(&code),
+        link: link.as_deref(),
+        inviter: &mailed_name(&user_name(db, &actor.user_id)?.unwrap_or_default()),
+        place: &mailed_name(&place),
+        list: list.is_some(),
+        lang,
+    };
+    if !queue(&email, &mail) {
         db.execute("DELETE FROM email_space_invites WHERE code_hash=?", [&hash])?;
         return Err(invalid("mail_failed", "email could not be queued"));
     }
+    db.execute(
+        "UPDATE email_space_invites SET used_ms=?1 WHERE used_ms IS NULL AND email=?2 AND space_id=?3 AND list_id IS ?4
+         AND code_hash<>?5",
+        params![now, kept, space, list, hash],
+    )?;
     Ok(())
 }
 
+/// Mailed invitations that ran out go, with their addresses.
+pub fn forget_mailed_invites(db: &Connection) -> Result<()> {
+    db.execute("DELETE FROM email_space_invites WHERE expires_ms < ?", [now_ms()])?;
+    Ok(())
+}
+
+fn mailed_hash(code: &str) -> String {
+    hex::encode(sha256(&SHA256, code.as_bytes()).as_ref())
+}
+
+/// The hash of a code as given: letters in any case and with any dashes, or one mailed before codes were letters
+/// (43 characters, as they are).
+fn given_hash(code: &str) -> Option<String> {
+    let code = code.trim();
+    if code.len() == 43 {
+        return Some(mailed_hash(code));
+    }
+    let code = (code.len() <= 64).then(|| crate::joining::normal(code))?;
+    (code.len() == MAIL_CODE_LENGTH).then(|| mailed_hash(&code))
+}
+
+/// A mailed invitation that is still good: not used, not out of time, its inviter still an owner and its list there.
+pub struct MailedInvite {
+    hash: String,
+    space: String,
+    list: Option<String>,
+    role: String,
+    /// Whom it was mailed to; none for one from before this was kept.
+    pub email: Option<String>,
+    pub inviter: String,
+    pub place: String,
+}
+
+impl MailedInvite {
+    pub fn kind(&self) -> &'static str {
+        if self.list.is_some() { "list" } else { "space" }
+    }
+
+    pub fn role(&self) -> &str {
+        &self.role
+    }
+}
+
+pub fn mailed_invite(db: &Connection, code: &str) -> Result<MailedInvite> {
+    let hash = given_hash(code).ok_or(Error::NotFound("invite"))?;
+    db.query_row(
+        "SELECT i.code_hash, i.space_id, i.list_id, i.role, i.email, u.name, COALESCE(l.name, s.name)
+         FROM email_space_invites i
+         JOIN spaces s ON s.id=i.space_id
+         JOIN users u ON u.id=i.invited_by
+         JOIN space_members m ON m.space_id=i.space_id AND m.user_id=i.invited_by AND m.role='owner'
+         LEFT JOIN lists l ON l.id=i.list_id AND l.space_id=i.space_id AND l.deleted=0
+         WHERE i.code_hash=? AND i.used_ms IS NULL AND i.expires_ms>? AND (i.list_id IS NULL OR l.id IS NOT NULL)",
+        params![hash, now_ms()],
+        |r| {
+            Ok(MailedInvite {
+                hash: r.get(0)?,
+                space: r.get(1)?,
+                list: r.get(2)?,
+                role: r.get(3)?,
+                email: r.get(4)?,
+                inviter: r.get(5)?,
+                place: r.get(6)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or(Error::NotFound("invite"))
+}
+
+/// Uses a mailed invitation up for the caller: the space they are in now (`board:<list>` for one list), and whether
+/// they were not before.
 pub fn claim_email_invite(db: &Connection, actor: &Actor, code: &str) -> Result<(String, bool)> {
     if !actor.write {
         return Err(Error::Scope);
     }
-    if code.len() != 43
-        || !code
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-    {
-        return Err(Error::NotFound("invite"));
-    }
-    let hash = hex::encode(sha256(&SHA256, code.as_bytes()).as_ref());
     let tx = db.unchecked_transaction()?;
-    let (space, role): (String, String) = tx
-        .query_row(
-            "SELECT i.space_id,i.role FROM email_space_invites i JOIN space_members m
-         ON m.space_id=i.space_id AND m.user_id=i.invited_by AND m.role='owner'
-         WHERE i.code_hash=? AND i.used_ms IS NULL AND i.expires_ms>?",
-            params![hash, now_ms()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?
-        .ok_or(Error::NotFound("invite"))?;
-    let new = tx.execute(
-        "INSERT INTO space_members (space_id,user_id,role) VALUES (?,?,?)
-         ON CONFLICT(space_id,user_id) DO NOTHING",
-        params![space, actor.user_id, role],
-    )? > 0;
+    let invite = mailed_invite(&tx, code)?;
+    let now = now_ms();
+    let (place, new) = match &invite.list {
+        None => {
+            let new = tx.execute(
+                "INSERT INTO space_members (space_id,user_id,role) VALUES (?,?,?)
+                 ON CONFLICT(space_id,user_id) DO NOTHING",
+                params![invite.space, actor.user_id, invite.role],
+            )? > 0;
+            (invite.space.clone(), new)
+        }
+        // In the whole space already.
+        Some(_) if self::role(&tx, &actor.user_id, &invite.space)?.is_some() => (invite.space.clone(), false),
+        Some(list) => {
+            let new = list_role(&tx, &actor.user_id, list)?.is_none();
+            if new {
+                tx.execute(
+                    "INSERT INTO board_access(id,list_id,user_id,invited_by,role,expires_ms,accepted)
+                     SELECT ?1,list_id,?2,invited_by,role,expires_ms,1 FROM email_space_invites WHERE code_hash=?3
+                     ON CONFLICT(list_id,user_id) DO UPDATE SET role=excluded.role,invited_by=excluded.invited_by,
+                     accepted=1",
+                    params![format!("board:{}", crate::random::id()), actor.user_id, invite.hash],
+                )?;
+            }
+            (format!("board:{list}"), new)
+        }
+    };
     tx.execute(
         "UPDATE email_space_invites SET used_ms=? WHERE code_hash=?",
-        params![now_ms(), hash],
+        params![now, invite.hash],
     )?;
     tx.commit()?;
-    Ok((space, new))
+    Ok((place, new))
+}
+
+/// Someone taken out of a space (or off one list): the invitations mailed to them before no longer let them in.
+fn void_mailed_invites(db: &Connection, space: &str, list: Option<&str>, person: &str) -> Result<()> {
+    db.execute(
+        "UPDATE email_space_invites SET used_ms=?1 WHERE used_ms IS NULL AND space_id=?2
+         AND (?3 IS NULL OR list_id=?3) AND email=(SELECT lower(email) FROM users WHERE id=?4)",
+        params![now_ms(), space, list, person],
+    )?;
+    Ok(())
 }
 
 /// Takes a person out of a space (an owner does it, or they leave): the tasks that had them assigned, as they
@@ -1105,6 +1283,7 @@ pub fn remove_member(db: &Connection, actor: &Actor, space: &str, person: &str) 
     if is_personal(db, space, person)? {
         return Err(invalid("person_id", "a person keeps their own space"));
     }
+    void_mailed_invites(db, space, None, person)?;
     db.execute(
         "DELETE FROM space_members WHERE space_id = ? AND user_id = ?",
         params![space, person],
@@ -3622,6 +3801,11 @@ pub fn delete_account(db: &Connection, person: &str) -> Result<Option<DeletedAcc
     if known == 0 {
         return Ok(None);
     }
+    // Invitations waiting for this address go with it.
+    tx.execute(
+        "DELETE FROM email_space_invites WHERE email = (SELECT lower(email) FROM users WHERE id = ?)",
+        [person],
+    )?;
     let mut gone = DeletedAccount::default();
     let spaces: Vec<(String, String)> = {
         let mut query = tx.prepare("SELECT space_id, role FROM space_members WHERE user_id = ? ORDER BY rowid")?;

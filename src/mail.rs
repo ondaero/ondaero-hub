@@ -97,8 +97,8 @@ pub fn install(hub: &Hub, plain: bool) -> Result<(), &'static str> {
         tx.try_send(message).is_ok()
     });
     let invites = Arc::clone(&queue);
-    if !hub.set_invite_mail_sink(Arc::new(move |address, code, lang| {
-        let mail = crate::letter::workspace_invite(lang, code);
+    if !hub.set_invite_mail_sink(Arc::new(move |address, invite| {
+        let mail = crate::letter::workspace_invite(invite);
         invites(address, &mail.subject, mail.text)
     })) {
         return Err("SMTP invite provider already configured");

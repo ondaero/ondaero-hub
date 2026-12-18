@@ -184,6 +184,27 @@ tasks, comments and files. In a space shared with others its comments, tasks and
 account"; if it was the space's last owner, the member longest in the space becomes its owner. `GET
 /api/v1/me/export` (a device's token, see `docs/api.md`) gives everything the account can read first.
 
+### Coming in by a mailed invitation
+
+`invite_email` (a space) and `board_invite_create` / `POST /api/v1/board-invites` with an `email` (one list) mail the
+address an invitation: a code `ABCD-EFGH-JKLM-NPQR` and a link `<ONDAERO_HUB_APP_URL>/join#<code>`. Both are the same
+secret, good once, for 7 days; a newer invitation of that address to the same place replaces it, and taking the
+person out of the place ends it. The answer does not tell whether the address has an account. For a list this is
+only on a cloud hub, and only asked from a device: an API token shares as before, with no letter.
+
+- `POST /v1/invite-look` `{"code"}` → `{"kind": "space"|"list", "place", "role", "inviter", "email", "account",
+  "signup"}`. It uses nothing up. `email` is null for an invitation from before addresses were kept.
+- `POST /v1/invite-signin` `{"code", "person_name"?, "name", "kind", "platform", "app_version", "tz"?, "lang"?}`, for an
+  `email` with no account: makes it, with this device its first, in the space or list at once. The answer is that of
+  `/v1/email-signin` with `space_id` (`board:<list>` for a list) and `joined`. An address that has an account is 409
+  `account_exists`, and the code stays good: a letter that lasts days and may be forwarded never opens an existing
+  account. 403 `signup_closed` while sign-up is closed.
+- Someone signed in claims the code with `invite_email_claim` `{"code"}`, or on a cloud hub `POST /v1/invite-claim`
+  `{"code"}` with the device's token → `{"space_id", "joined"}`, whatever their address.
+
+A wrong, used or expired code is 403 `wrong_code`, counted with wrong sign-in codes (20 from one client in ten
+minutes: 429). Send the code only in a body: the page reads it from after `#`, which browsers send to no server.
+
 ## Inviting a new person
 
 A `team` op over the socket (see Team and assistant): `person_invite_create`

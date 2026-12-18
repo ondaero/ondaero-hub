@@ -32,6 +32,9 @@ pub fn routes(cloud: bool) -> Router<AppState> {
     if cloud {
         routes
             .route("/v1/email-signin", post(email_signin))
+            .route("/v1/invite-look", post(invite_look))
+            .route("/v1/invite-signin", post(invite_signin))
+            .route("/v1/invite-claim", post(invite_claim))
             .route("/v1/qr-signin", post(qr_signin))
             .route("/v1/guest", post(guest))
             .route("/v1/account/delete-code", post(account_delete_code))
@@ -1064,21 +1067,7 @@ async fn email_signin(
             if !cloud.signup_open {
                 return Err(signup_closed());
             }
-            if !st.mailed.accounts.take(&address) {
-                return Err(Failure::coded(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "rate_limited",
-                    "too many new accounts from here, try again tomorrow",
-                ));
-            }
-            let given_name = text_field(&data, "person_name").and_then(|name| tasks::person_name(&name).ok());
-            let local = email.split('@').next().unwrap_or_default();
-            let person_name = given_name
-                .or_else(|| tasks::person_name(&py::cut(local, tasks::PERSON_NAME_MAX)).ok())
-                .unwrap_or_else(|| "Me".to_string());
-            let person = tasks::add_account(st.store.connection(), &person_name, &email, time_zone.as_deref())
-                .map_err(crate::hub::db_error)?;
-            tracing::info!("an account was made");
+            let person = new_account(&mut st, &address, &email, &data, time_zone.as_deref())?;
             (person, true)
         }
     };
@@ -1172,6 +1161,170 @@ async fn email_signin(
         "created": false,
         "recover_after_ms": since + joining::RECOVERY_MS,
     })))
+}
+
+/// A new account for a verified address, named as the app says or after the address; so many a day from one client.
+fn new_account(
+    st: &mut crate::hub::State,
+    address: &str,
+    email: &str,
+    data: &crate::py::Object,
+    time_zone: Option<&str>,
+) -> Result<String, Failure> {
+    if !st.mailed.accounts.take(address) {
+        return Err(Failure::coded(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many new accounts from here, try again tomorrow",
+        ));
+    }
+    let given_name = text_field(data, "person_name").and_then(|name| tasks::person_name(&name).ok());
+    let local = email.split('@').next().unwrap_or_default();
+    let person_name = given_name
+        .or_else(|| tasks::person_name(&py::cut(local, tasks::PERSON_NAME_MAX)).ok())
+        .unwrap_or_else(|| "Me".to_string());
+    let person =
+        tasks::add_account(st.store.connection(), &person_name, email, time_zone).map_err(crate::hub::db_error)?;
+    tracing::info!("an account was made");
+    Ok(person)
+}
+
+/// The invitation a mailed code is for. A wrong one counts as a wrong try of the client, as a sign-in code's does.
+fn invite_given(
+    st: &mut crate::hub::State,
+    address: &str,
+    data: &crate::py::Object,
+) -> Result<tasks::MailedInvite, Failure> {
+    if st.mailed.wrong.full(address) {
+        return Err(Failure::coded(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many wrong codes, wait a few minutes",
+        ));
+    }
+    match tasks::mailed_invite(st.store.connection(), &py::text_of(data, "code", "")) {
+        Ok(invite) => Ok(invite),
+        Err(tasks::Error::NotFound(_)) => {
+            st.mailed.wrong.take(address);
+            Err(wrong_code())
+        }
+        Err(error) => Err(Failure::from(crate::hub::db_error(error))),
+    }
+}
+
+/// What a mailed invitation is, to whoever holds its code; nothing is used up (a mail scanner may open the link).
+async fn invite_look(State(hub): State<AppState>, Address(address): Address, bytes: Bytes) -> Answer {
+    let Some(cloud) = hub.cloud() else {
+        return Err(Failure::status(StatusCode::NOT_FOUND));
+    };
+    let data = body(&bytes)?;
+    let mut st = hub.lock();
+    let invite = invite_given(&mut st, &address, &data)?;
+    let account = match &invite.email {
+        Some(email) => tasks::person_by_email(st.store.connection(), email)
+            .map_err(crate::hub::db_error)?
+            .is_some(),
+        None => false,
+    };
+    Ok(json(&json!({
+        "kind": invite.kind(),
+        "place": invite.place,
+        "role": invite.role(),
+        "inviter": invite.inviter,
+        "email": invite.email,
+        "account": account,
+        "signup": cloud.signup_open,
+    })))
+}
+
+/// Someone with no account comes in by the invitation mailed to them: the code was in their mailbox, so the address
+/// is theirs. Their account is made, this is its first device, and they are in the space or list at once. An address
+/// that has an account is 409 `account_exists`: an invitation lasts days and may be forwarded, so it never opens an
+/// existing account; they sign in as always and then claim it (`invite_email_claim`).
+async fn invite_signin(
+    State(hub): State<AppState>,
+    Address(address): Address,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Answer {
+    let Some(cloud) = hub.cloud().cloned() else {
+        return Err(Failure::status(StatusCode::NOT_FOUND));
+    };
+    let data = body(&bytes)?;
+    let mut st = hub.lock();
+    let invite = invite_given(&mut st, &address, &data)?;
+    let Some(email) = invite.email else {
+        return Err(wrong_code());
+    };
+    let known = tasks::person_by_email(st.store.connection(), &email).map_err(crate::hub::db_error)?;
+    Intent::SignUp.check(known.is_some())?;
+    if !cloud.signup_open {
+        return Err(signup_closed());
+    }
+    let time_zone = text_field(&data, "tz").filter(|zone| tasks::valid_time_zone(zone));
+    let person = new_account(&mut st, &address, &email, &data, time_zone.as_deref())?;
+    if let Some(lang) = request_lang(&data, &headers) {
+        crate::hub::logged(tasks::set_person_lang(st.store.connection(), &person, lang).map_err(crate::hub::db_error));
+    }
+    let (device, token) = st.store.add_device(
+        &py::cut(&py::text_of(&data, "name", ""), 40),
+        &py::text_of(&data, "kind", ""),
+        "owner",
+        &py::cut(&py::text_of(&data, "platform", ""), 60),
+        &py::cut(&py::text_of(&data, "app_version", ""), 20),
+        Some(&person),
+    )?;
+    st.devices.insert(device.id.clone(), device.clone());
+    let actor = tasks::Actor {
+        user_id: person.clone(),
+        write: true,
+        principal: format!("device:{}", device.id),
+    };
+    let (space, joined) = tasks::claim_email_invite(st.store.connection(), &actor, &py::text_of(&data, "code", ""))
+        .map_err(crate::hub::db_error)?;
+    if joined {
+        hub.member_put(&st, &space, &person, true);
+    }
+    hub.signed_in(&mut st, &device, "invite");
+    hub.device_changed(&st, &device.id);
+    tracing::info!("someone came in by a mailed invitation ({})", device.kind);
+    Ok(json(&json!({
+        "status": "approved",
+        "token": token,
+        "device_id": device.id,
+        "person_id": person,
+        "created": true,
+        "device": device.public(false),
+        "server": cloud_server(&hub, &st),
+        "space_id": space,
+        "joined": joined,
+    })))
+}
+
+/// `invite_email_claim` as a request: the website has no socket yet as someone comes in.
+async fn invite_claim(
+    State(hub): State<AppState>,
+    Address(address): Address,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Answer {
+    let device = authorized(&hub, &headers)?;
+    let data = body(&bytes)?;
+    let mut st = hub.lock();
+    invite_given(&mut st, &address, &data)?;
+    let actor = tasks::Actor {
+        user_id: device.user_id.clone(),
+        write: true,
+        principal: format!("device:{}", device.id),
+    };
+    let (space, joined) = tasks::claim_email_invite(st.store.connection(), &actor, &py::text_of(&data, "code", ""))
+        .map_err(crate::hub::db_error)?;
+    if joined {
+        hub.member_put(&st, &space, &device.user_id, true);
+    }
+    // The same invitation may wait in the app too.
+    hub.send_users(&st, &[device.user_id], &json!({"t":"team_invites_changed"}));
+    Ok(json(&json!({"space_id": space, "joined": joined})))
 }
 
 /// A cloud account's own deletion, step one (a device of it asks): a code to the account's address, purpose
