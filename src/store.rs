@@ -236,8 +236,16 @@ impl Store {
         query.query_map([], device_of)?.collect()
     }
 
+    /// A device gone, and with it the API tokens made on it.
     pub fn remove_device(&self, device_id: &str) -> Result<bool> {
-        Ok(self.db.execute("DELETE FROM devices WHERE id = ?", [device_id])? > 0)
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE api_tokens SET revoked_ms = ? WHERE device_id = ? AND revoked_ms IS NULL",
+            params![now_ms(), device_id],
+        )?;
+        let gone = tx.execute("DELETE FROM devices WHERE id = ?", [device_id])? > 0;
+        tx.commit()?;
+        Ok(gone)
     }
 
     pub fn rename_device(&self, device_id: &str, name: &str) -> Result<()> {
@@ -319,7 +327,7 @@ impl Store {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 13] = [
+const MIGRATIONS: [&str; 14] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -515,6 +523,31 @@ const MIGRATIONS: [&str; 13] = [
         person TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
         key_hash TEXT UNIQUE NOT NULL
     );",
+    // 14: files offered by one person to another (kept until taken, refused or out of time), whom a person takes no
+    // files from, and the device each API token was made on (`token_devices`), so it ends with that device.
+    "
+    CREATE TABLE IF NOT EXISTS transfers (
+        id TEXT PRIMARY KEY,
+        from_user TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        to_user TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('offered','accepted','done','declined','cancelled','expired')),
+        device_id TEXT,
+        created_ms INTEGER NOT NULL,
+        expires_ms INTEGER NOT NULL,
+        ended_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS transfers_to ON transfers(to_user, status);
+    CREATE INDEX IF NOT EXISTS transfers_from ON transfers(from_user, status);
+    CREATE TABLE IF NOT EXISTS transfer_blocks (
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        blocked_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_ms INTEGER NOT NULL,
+        PRIMARY KEY(user_id, blocked_id)
+    );
+    ",
 ];
 
 /// How many steps `MIGRATIONS` has: a migrated file's `PRAGMA user_version`.
@@ -532,6 +565,7 @@ fn migrate(db: &Connection) -> Result<()> {
                 8 => people_email(db),
                 9 => cloud_accounts(db),
                 10 => people_lang(db),
+                13 => token_devices(db),
                 _ => Ok(()),
             })
             .and_then(|()| db.execute_batch(&format!("PRAGMA user_version = {}", number + 1)));
@@ -617,6 +651,15 @@ fn people_email(db: &Connection) -> Result<()> {
 fn people_lang(db: &Connection) -> Result<()> {
     if !columns(db, "users")?.iter().any(|kept| kept == "lang") {
         db.execute("ALTER TABLE users ADD COLUMN lang TEXT", [])?;
+    }
+    Ok(())
+}
+
+/// Migration 14: the device an API token was made on, added only if it is missing. Tokens from before it (and those of
+/// `ondaero-hub token add`) have none.
+fn token_devices(db: &Connection) -> Result<()> {
+    if !columns(db, "api_tokens")?.iter().any(|kept| kept == "device_id") {
+        db.execute("ALTER TABLE api_tokens ADD COLUMN device_id TEXT", [])?;
     }
     Ok(())
 }

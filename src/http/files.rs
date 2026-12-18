@@ -11,13 +11,11 @@ use axum::extract::{DefaultBodyLimit, Path as UrlPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use futures_util::StreamExt;
 use serde_json::json;
-use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
-use super::{Answer, AppState, Failure, authorized, json, query};
+use super::{Answer, AppState, Failure, authorized, json, query, room};
 use crate::py;
 
 /// One file at most this big.
@@ -46,7 +44,8 @@ pub fn clean_files(folder: &Path, hours: u64) -> u64 {
         let Ok(meta) = entry.metadata() else { continue };
         if meta.modified().is_ok_and(|modified| modified < old) {
             let _ = std::fs::remove_file(entry.path());
-        } else {
+        } else if entry.path().extension().is_none_or(|end| end != "part") {
+            // One still coming in is counted by the room taken for it (`room`).
             kept += meta.len();
         }
     }
@@ -80,7 +79,7 @@ pub fn file_name(raw: &str) -> String {
     if name.is_empty() { "file".into() } else { name }
 }
 
-fn too_large(limit: u64, actual: u64) -> Failure {
+pub fn too_large(limit: u64, actual: u64) -> Failure {
     Failure::new(
         StatusCode::PAYLOAD_TOO_LARGE,
         format!("Maximum request body size {limit} exceeded, actual body size {actual}"),
@@ -90,59 +89,12 @@ fn too_large(limit: u64, actual: u64) -> Failure {
 async fn file_put(State(hub): State<AppState>, request: Request) -> Answer {
     let device = authorized(&hub, request.headers())?;
     let folder = files_dir(hub.config.data_dir.as_deref())?;
-    let scanned = folder.clone();
-    let used = tokio::task::spawn_blocking(move || clean_files(&scanned, FILE_HOURS))
-        .await
-        .unwrap_or(0);
-    let mut room = FILES_TOTAL.saturating_sub(used);
-    let mut limit = FILE_MAX.min(room);
-    if let Some(cloud) = hub.cloud() {
-        // A cloud account's sent files and attachments share its storage.
-        let left = storage_left(&hub, &device.user_id, cloud.limits.storage).await;
-        limit = limit.min(cloud.limits.file).min(left);
-        room = room.min(left);
-    }
-    let length = request
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(0);
-    if length > limit || room == 0 {
-        return Err(too_large(limit, length));
-    }
+    let length = room::length_of(&request);
+    let room = room::take(&hub, &device.user_id, length, FILE_MAX, true, too_large).await?;
     let name = file_name(query(request.uri()).get("name").map_or("", String::as_str));
     let file_id = crate::random::token_urlsafe(18);
     let path = folder.join(&file_id);
-    let mut body = request.into_body().into_data_stream();
-    let written = async {
-        let mut out = tokio::fs::File::create(&path)
-            .await
-            .map_err(|_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR))?;
-        let mut size: u64 = 0;
-        while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|_| Failure::status(StatusCode::BAD_REQUEST))?;
-            size += chunk.len() as u64;
-            if size > limit {
-                return Err(too_large(limit, size));
-            }
-            out.write_all(&chunk)
-                .await
-                .map_err(|_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR))?;
-        }
-        out.flush()
-            .await
-            .map_err(|_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR))?;
-        Ok(size)
-    }
-    .await;
-    let size = match written {
-        Ok(size) => size,
-        Err(failure) => {
-            let _ = tokio::fs::remove_file(&path).await;
-            return Err(failure);
-        }
-    };
+    let partial = room::receive(request, &path, &room, too_large).await?;
     let mut named = path.clone().into_os_string();
     named.push(".name");
     tokio::fs::write(&named, name.as_bytes())
@@ -150,13 +102,14 @@ async fn file_put(State(hub): State<AppState>, request: Request) -> Answer {
         .map_err(|_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR))?;
     if hub.is_cloud() {
         // Whose it is: only that account's devices fetch it.
-        let mut owner = path.into_os_string();
+        let mut owner = path.clone().into_os_string();
         owner.push(".owner");
         tokio::fs::write(&owner, device.user_id.as_bytes())
             .await
             .map_err(|_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR))?;
     }
-    Ok(json(&json!({"id": file_id, "name": name, "size": size})))
+    partial.keep()?;
+    Ok(json(&json!({"id": file_id, "name": name, "size": partial.size})))
 }
 
 fn read(path: &Path) -> String {
@@ -272,23 +225,6 @@ pub fn remove_owned(folder: &Path, person: &str) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
-}
-
-/// What is left of a cloud account's storage (`storage` bytes): its attachments and sent files take from it.
-pub async fn storage_left(hub: &AppState, person: &str, storage: u64) -> u64 {
-    let attachments = {
-        let st = hub.lock();
-        crate::hub::logged(crate::tasks::attachment_bytes(st.store.connection(), person).map_err(crate::hub::db_error))
-    };
-    let folder = hub.config.data_dir.as_deref().map(|data| data.join("files"));
-    let person = person.to_string();
-    let files = match folder {
-        Some(folder) => tokio::task::spawn_blocking(move || owned_bytes(&folder, &person))
-            .await
-            .unwrap_or(0),
-        None => 0,
-    };
-    storage.saturating_sub(attachments + files)
 }
 
 #[cfg(test)]

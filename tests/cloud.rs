@@ -77,9 +77,9 @@ fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         };
         let store = Store::open(&path).unwrap();
         let db = store.connection();
-        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 13);
+        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 14);
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 13, "{fixture}");
+        assert_eq!(version, 14, "{fixture}");
         let users = columns(db, "users");
         for column in [
             "id",
@@ -133,7 +133,7 @@ fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         let store = Store::open(&path).unwrap();
         let db = store.connection();
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
         assert_eq!(count_in(db, "person_state"), 1);
         assert_eq!(count_in(db, "devices"), devices_before);
     }
@@ -277,6 +277,11 @@ async fn act(ws: &mut Ws, others: &[String]) {
             "board_invite_create",
             json!({"list_id": SECRET,"email":"guest@example.org","role":"editor"}),
         ),
+        (
+            "member_role",
+            json!({"space_id": SECRET, "person_id": SECRET, "role": "editor"}),
+        ),
+        ("member_remove", json!({"space_id": SECRET, "person_id": SECRET})),
         ("invites_list", json!({})),
         ("invite_accept", json!({"invite_id": SECRET})),
         ("invite_revoke", json!({"invite_id": SECRET})),
@@ -1233,17 +1238,15 @@ async fn a_self_hosted_hub_still_shares_its_files() {
     assert!(!hub.path().join("files").join(format!("{id}.owner")).exists());
 }
 
-// 10: no MCP or OAuth on a cloud hub
+// 10: MCP with an API token, and no OAuth, on a cloud hub
 
 #[tokio::test]
-async fn a_cloud_hub_serves_no_mcp_or_oauth() {
+async fn a_cloud_hub_serves_mcp_to_api_tokens_only() {
     let hub = TestHub::start_cloud().await;
     let world = world(&hub).await;
     let client = hub.client();
     let token = &world.a.tokens[0];
     for (method, path) in [
-        ("POST", "/mcp"),
-        ("GET", "/mcp"),
         ("GET", "/.well-known/oauth-protected-resource"),
         ("GET", "/.well-known/oauth-protected-resource/mcp"),
         ("GET", "/.well-known/oauth-authorization-server"),
@@ -1256,7 +1259,7 @@ async fn a_cloud_hub_serves_no_mcp_or_oauth() {
         assert_eq!(reply.status, 404, "{method} {path}");
     }
     let (_ws, welcome) = client.connect_ws(token).await;
-    assert_eq!(welcome["team_capabilities"]["mcp"], false);
+    assert_eq!(welcome["team_capabilities"]["mcp"], true);
     assert_eq!(welcome["team_capabilities"]["account"], true);
     // REST stays, with a device's token or an API token made from a device.
     let made = client
@@ -1269,6 +1272,48 @@ async fn a_cloud_hub_serves_no_mcp_or_oauth() {
     assert_eq!(made.status, 201, "{}", made.text());
     let api_token = made.json()["token"].as_str().unwrap().to_string();
     assert_eq!(client.get("/api/v1/me", Some(&api_token)).await.status, 200);
+    // MCP: no token, an unknown one and a device's own are refused, with no OAuth server pointed to.
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "list_spaces", "arguments": {}}});
+    for refused in [None, Some("odt_unknown"), Some(token.as_str())] {
+        let reply = client.post("/mcp", refused, call.clone()).await;
+        assert_eq!(reply.status, 401, "{}", reply.text());
+        assert_eq!(reply.headers["www-authenticate"], "Bearer");
+    }
+    let reply = client.post("/mcp", Some(&api_token), call).await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert!(reply.text().contains(&world.a.person));
+    nothing_of(&world.b, &[reply.json()], "MCP list_spaces");
+    // Another account's space is an unknown one, and a token that only reads changes nothing.
+    let theirs: String = hub
+        .hub
+        .lock()
+        .store
+        .connection()
+        .query_row(
+            "SELECT space_id FROM space_members WHERE user_id = ?",
+            [&world.b.person],
+            |row| row.get(0),
+        )
+        .unwrap();
+    for (name, arguments) in [
+        ("team_overview", json!({"space_id": theirs})),
+        ("list_tasks", json!({"space_id": theirs})),
+        ("create_space", json!({"name": "No"})),
+    ] {
+        let reply = client
+            .post(
+                "/mcp",
+                Some(&api_token),
+                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": arguments}}),
+            )
+            .await;
+        assert!(
+            reply.status == 403 || reply.json()["result"]["isError"] == true,
+            "{name}: {}",
+            reply.text()
+        );
+    }
 }
 
 #[tokio::test]
@@ -1647,7 +1692,7 @@ async fn a_self_hosted_hub_has_no_account_deletion_or_export() {
 
 // Every route and every message has an isolation case: read from the sources, so a new one without a case fails.
 
-const SOURCES: [&str; 7] = [
+const SOURCES: [&str; 9] = [
     include_str!("../src/http/mod.rs"),
     include_str!("../src/http/v1.rs"),
     include_str!("../src/http/files.rs"),
@@ -1655,6 +1700,8 @@ const SOURCES: [&str; 7] = [
     include_str!("../src/http/legacy.rs"),
     include_str!("../src/http/ws.rs"),
     include_str!("../src/api/rest.rs"),
+    include_str!("../src/http/transfers.rs"),
+    include_str!("../src/api/mcp.rs"),
 ];
 
 /// Each `.route("path", …)` of `source` with its methods.
@@ -1730,7 +1777,23 @@ enum Case {
     SelfHost,
 }
 
-const CASES: [(&str, Case); 48] = [
+const CASES: [(&str, Case); 55] = [
+    ("/mcp", Case::Test("a_cloud_hub_serves_mcp_to_api_tokens_only")),
+    ("/api/v1/spaces/{space}/overview", Case::Probe),
+    (
+        "/v1/transfers",
+        Case::Test("a_transfer_is_known_to_its_two_people_only"),
+    ),
+    (
+        "/v1/transfers/{id}/content",
+        Case::Test("a_transfer_is_known_to_its_two_people_only"),
+    ),
+    (
+        "/v1/transfers/{id}/{action}",
+        Case::Test("a_transfer_is_known_to_its_two_people_only"),
+    ),
+    ("/v1/transfer-blocks", Case::Own),
+    ("/v1/transfer-blocks/{person}", Case::Probe),
     ("/healthz", Case::Open),
     ("/v1/info", Case::Open),
     ("/v1/guest", Case::Open),
@@ -2010,6 +2073,59 @@ async fn no_route_reaches_another_account() {
             .get(&format!("/v1/attachments/{attachment}"), Some(b))
             .await
             .status,
+        200
+    );
+}
+
+/// A file C (who shares a space with A) is offered by A: to B, who shares nothing with them, it is an unknown one.
+#[tokio::test]
+async fn a_transfer_is_known_to_its_two_people_only() {
+    let hub = TestHub::start_cloud().await;
+    let world = world(&hub).await;
+    let client = hub.client();
+    let (a, b, c) = (&world.a.tokens[0], &world.b.tokens[0], &world.c.tokens[0]);
+    let (mut b_ws, _) = client.connect_ws(b).await;
+    let path = format!("/v1/transfers?to={}&name={SECRET}", world.c.person);
+    let sent = put(&client, &path, a, 10).await;
+    assert_eq!(sent.status, 201, "{}", sent.text());
+    let id = sent.json()["id"].as_str().unwrap().to_string();
+    let try_all = async || {
+        for action in ["accept", "decline", "block", "received", "cancel", "other"] {
+            let theirs = client
+                .post(&format!("/v1/transfers/{id}/{action}"), Some(b), json!({}))
+                .await;
+            let nobody = client
+                .post(&format!("/v1/transfers/AAAA/{action}"), Some(b), json!({}))
+                .await;
+            assert_eq!(
+                (theirs.status, theirs.text()),
+                (nobody.status, nobody.text()),
+                "{action}"
+            );
+            assert_eq!(theirs.status, 404, "{action}");
+        }
+        let theirs = client.get(&format!("/v1/transfers/{id}/content"), Some(b)).await;
+        let nobody = client.get("/v1/transfers/AAAA/content", Some(b)).await;
+        assert_eq!((theirs.status, theirs.text()), (nobody.status, nobody.text()));
+        assert_eq!(theirs.status, 404);
+    };
+    try_all().await;
+    let yes = client
+        .post(&format!("/v1/transfers/{id}/accept"), Some(c), json!({}))
+        .await;
+    assert_eq!(yes.status, 200, "{}", yes.text());
+    try_all().await;
+    let listed = client.get("/v1/transfers", Some(b)).await.json();
+    assert_eq!(listed, json!({"transfers": []}));
+    nothing_of(&world.a, &b_ws.drain(300).await, "B");
+    for (method, path) in [
+        ("GET", format!("/v1/transfers/{id}/content")),
+        ("GET", "/v1/transfers".into()),
+    ] {
+        assert_eq!(client.request(method, &path, None, None).await.status, 401);
+    }
+    assert_eq!(
+        client.get(&format!("/v1/transfers/{id}/content"), Some(c)).await.status,
         200
     );
 }

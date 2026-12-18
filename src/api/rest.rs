@@ -34,6 +34,7 @@ pub fn routes() -> Router<Arc<Api>> {
             "/api/v1/spaces/{space}/members/{person}",
             put(set_member).delete(remove_member),
         )
+        .route("/api/v1/spaces/{space}/overview", get(team_overview))
         .route("/api/v1/personal-plan", get(list_personal_plan))
         .route("/api/v1/personal-plan/{id}", put(set_personal_plan))
         .route("/api/v1/board-invites", post(board_invite))
@@ -161,6 +162,23 @@ async fn create_space(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> A
     Ok(response)
 }
 
+async fn team_overview(State(api): Shared, Path(space): Path<String>, headers: HeaderMap, uri: Uri) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest)?;
+    let args = query_args(&uri);
+    Ok(reply(
+        StatusCode::OK,
+        &ops::team_overview(&api, &actor, &space, &args).map_err(fail(&api))?,
+    ))
+}
+
+/// The address's query as a JSON object of strings.
+fn query_args(uri: &Uri) -> Object {
+    crate::http::query(uri)
+        .into_iter()
+        .map(|(key, value)| (key, Value::String(value)))
+        .collect()
+}
+
 async fn set_member(
     State(api): Shared,
     headers: HeaderMap,
@@ -209,11 +227,7 @@ async fn delete_list(State(api): Shared, headers: HeaderMap, Path(id): Path<Stri
 
 async fn list_tasks(State(api): Shared, headers: HeaderMap, uri: Uri) -> Answer {
     let actor = actor(&api, &headers, Door::Rest)?;
-    let args: Object = crate::http::query(&uri)
-        .into_iter()
-        .map(|(key, value)| (key, Value::String(value)))
-        .collect();
-    let query = ops::query_of(&args).map_err(fail(&api))?;
+    let query = ops::query_of(&query_args(&uri)).map_err(fail(&api))?;
     Ok(reply(
         StatusCode::OK,
         &ops::list_tasks(&api, &actor, &query).map_err(fail(&api))?,

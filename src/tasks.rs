@@ -196,7 +196,7 @@ pub fn valid_repeat(text: &str) -> Option<String> {
     REPEATS.contains(&text).then(|| text.to_string())
 }
 
-fn utc(ms: i64) -> Value {
+pub fn utc(ms: i64) -> Value {
     match Timestamp::from_millisecond(ms) {
         Ok(at) => json!(at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()),
         Err(_) => Value::Null,
@@ -762,6 +762,77 @@ pub fn set_member(db: &Connection, actor: &Actor, space: &str, person: &str, rol
     Ok(before.is_none())
 }
 
+/// Changes the role of someone already in a space (or a guest of `board:<list>`); no one is put in by it. On a cloud
+/// hub people come in only by accepting an invitation.
+pub fn change_role(db: &Connection, actor: &Actor, space: &str, person: &str, role_name: &str) -> Result<()> {
+    if let Some(list) = space.strip_prefix("board:") {
+        return change_guest(db, actor, list, person, role_name);
+    }
+    owns(db, actor, space)?;
+    if role(db, person, space)?.is_none() {
+        return Err(if shares_a_space(db, &actor.user_id, person)? {
+            invalid(
+                "person_id",
+                "not in the space yet: invite them, they join once they accept",
+            )
+        } else {
+            Error::NotFound("person")
+        });
+    }
+    set_member(db, actor, space, person, role_name).map(|_| ())
+}
+
+/// The space's owner gives a board's guest another role.
+fn change_guest(db: &Connection, actor: &Actor, list: &str, person: &str, role_name: &str) -> Result<()> {
+    let board = list_row(db, list)?.ok_or(Error::NotFound("space"))?;
+    owns(db, actor, &board.space_id)?;
+    if !matches!(role_name, "editor" | "viewer") {
+        return Err(invalid("role", "editor or viewer"));
+    }
+    let changed = db.execute(
+        "UPDATE board_access SET role = ? WHERE list_id = ? AND user_id = ? AND accepted = 1",
+        params![role_name, list, person],
+    )?;
+    if changed == 0 {
+        return Err(Error::NotFound("member"));
+    }
+    Ok(())
+}
+
+/// Takes a guest off a board (an owner of its space does it, or the guest leaves): the board's tasks that had them
+/// assigned, as they are now.
+fn remove_guest(db: &Connection, actor: &Actor, list: &str, person: &str) -> Result<Vec<Task>> {
+    let board = list_row(db, list)?.ok_or(Error::NotFound("space"))?;
+    if person != actor.user_id {
+        owns(db, actor, &board.space_id)?;
+    } else if !actor.write {
+        return Err(Error::Scope);
+    }
+    let gone = db.execute(
+        "DELETE FROM board_access WHERE list_id = ? AND user_id = ? AND accepted = 1",
+        [list, person],
+    )?;
+    if gone == 0 {
+        return Err(Error::NotFound("member"));
+    }
+    let tasks = tasks_in_space(db, &board.space_id)?;
+    unassign(db, tasks.into_iter().filter(|task| task.list_id == list), person)
+}
+
+/// `person` taken off these tasks: those that had them, as they are now.
+fn unassign(db: &Connection, tasks: impl Iterator<Item = Task>, person: &str) -> Result<Vec<Task>> {
+    let mut changed = Vec::new();
+    for mut task in tasks {
+        if task.assignees.iter().any(|assigned| assigned == person) {
+            task.assignees.retain(|assigned| assigned != person);
+            task.touched();
+            save(db, &task)?;
+            changed.push(task);
+        }
+    }
+    Ok(changed)
+}
+
 const SPACE_INVITE_MS: i64 = 7 * 24 * 3600 * 1000;
 
 fn space_invite_wire(row: &Row<'_>) -> rusqlite::Result<Value> {
@@ -990,6 +1061,9 @@ pub fn claim_email_invite(db: &Connection, actor: &Actor, code: &str) -> Result<
 /// Takes a person out of a space (an owner does it, or they leave): the tasks that had them assigned, as they
 /// are now.
 pub fn remove_member(db: &Connection, actor: &Actor, space: &str, person: &str) -> Result<Vec<Task>> {
+    if let Some(list) = space.strip_prefix("board:") {
+        return remove_guest(db, actor, list, person);
+    }
     if person != actor.user_id {
         owns(db, actor, space)?;
     } else {
@@ -1009,16 +1083,7 @@ pub fn remove_member(db: &Connection, actor: &Actor, space: &str, person: &str) 
         "DELETE FROM space_members WHERE space_id = ? AND user_id = ?",
         params![space, person],
     )?;
-    let mut changed = Vec::new();
-    for mut task in tasks_in_space(db, space)? {
-        if task.assignees.iter().any(|assigned| assigned == person) {
-            task.assignees.retain(|assigned| assigned != person);
-            task.touched();
-            save(db, &task)?;
-            changed.push(task);
-        }
-    }
-    Ok(changed)
+    unassign(db, tasks_in_space(db, space)?.into_iter(), person)
 }
 
 /// A space of the person's own (made with them, with a default list) that they own.
@@ -1981,10 +2046,15 @@ pub fn tasks_of(db: &Connection, user: &str) -> Result<Vec<Task>> {
 #[derive(Clone, Debug, Default)]
 pub struct Query {
     pub list_id: Option<String>,
-    /// `open` (the default), `done` or `all`.
+    /// Only those of this space (or `board:<list>`).
+    pub space_id: Option<String>,
+    /// `open` (the default), `done` (the default with `done_from` or `done_to`) or `all`.
     pub status: Option<String>,
     pub due_from: Option<String>,
     pub due_to: Option<String>,
+    /// Done on or after, and on or before, these days here.
+    pub done_from: Option<String>,
+    pub done_to: Option<String>,
     /// Only those planned for this day ("My day").
     pub my_day: Option<String>,
     /// In the title or the note, letter case aside.
@@ -1992,7 +2062,7 @@ pub struct Query {
     /// Only those with this tag (letter case aside).
     pub tag: Option<String>,
     pub pinned: Option<bool>,
-    /// Only those assigned to this person (`me`: the caller).
+    /// Only those assigned to this person (`me`: the caller; `none`: to nobody).
     pub assignee: Option<String>,
     /// `created` (the default) or `due`.
     pub sort: Option<String>,
@@ -2019,7 +2089,8 @@ fn sort_key(task: &Task, sort: &str) -> String {
 }
 
 pub fn list_tasks(db: &Connection, actor: &Actor, clock: &Clock, query: &Query) -> Result<Page> {
-    let status = query.status.as_deref().unwrap_or("open");
+    let by_done = query.done_from.is_some() || query.done_to.is_some();
+    let status = query.status.as_deref().unwrap_or(if by_done { "done" } else { "open" });
     if !["open", "done", "all"].contains(&status) {
         return Err(invalid("status", "open, done or all"));
     }
@@ -2042,6 +2113,7 @@ pub fn list_tasks(db: &Connection, actor: &Actor, clock: &Clock, query: &Query) 
         date("due_to", &query.due_to)?,
         date("my_day", &query.my_day)?,
     );
+    let (done_from, done_to) = (date("done_from", &query.done_from)?, date("done_to", &query.done_to)?);
     let limit = query.limit.unwrap_or(PAGE_DEFAULT);
     if !(1..=PAGE_MAX).contains(&limit) {
         return Err(invalid("limit", format!("from 1 to {PAGE_MAX}")));
@@ -2063,6 +2135,11 @@ pub fn list_tasks(db: &Connection, actor: &Actor, clock: &Clock, query: &Query) 
         let found = list_row(db, list)?.ok_or(Error::NotFound("list"))?;
         list_role(db, &actor.user_id, &found.id)?.ok_or(Error::NotFound("list"))?;
     }
+    if let Some(space) = &query.space_id
+        && !spaces(db, &actor.user_id)?.iter().any(|(id, _, _)| id == space)
+    {
+        return Err(Error::NotFound("space"));
+    }
     let text = query
         .text
         .as_deref()
@@ -2071,6 +2148,14 @@ pub fn list_tasks(db: &Connection, actor: &Actor, clock: &Clock, query: &Query) 
     let mut found: Vec<(String, Task)> = tasks_of(db, &actor.user_id)?
         .into_iter()
         .filter(|task| query.list_id.as_ref().is_none_or(|list| *list == task.list_id))
+        .filter(|task| query.space_id.as_ref().is_none_or(|space| *space == task.space_id))
+        .filter(|task| {
+            let day = || task.done_at_ms.filter(|_| task.done).and_then(|at| clock.split(at));
+            !by_done
+                || day().is_some_and(|(day, _)| {
+                    done_from.as_ref().is_none_or(|from| day >= *from) && done_to.as_ref().is_none_or(|to| day <= *to)
+                })
+        })
         .filter(|task| match status {
             "open" => !task.done,
             "done" => task.done,
@@ -2094,6 +2179,9 @@ pub fn list_tasks(db: &Connection, actor: &Actor, clock: &Clock, query: &Query) 
         .filter(|task| query.pinned.is_none_or(|pinned| task.pinned == pinned))
         .filter(|task| {
             query.assignee.as_ref().is_none_or(|person| {
+                if person == "none" {
+                    return task.assignees.is_empty();
+                }
                 let person = if person == "me" { &actor.user_id } else { person };
                 task.assignees.contains(person)
             })

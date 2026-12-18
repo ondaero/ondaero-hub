@@ -19,6 +19,8 @@ use crate::py::{self, Object};
 mod attachments;
 pub(crate) mod files;
 mod legacy;
+pub(crate) mod room;
+mod transfers;
 mod v1;
 mod ws;
 
@@ -35,6 +37,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .merge(ws::routes())
         .merge(files::routes())
         .merge(attachments::routes())
+        .merge(transfers::routes())
         .merge(legacy::routes())
         .fallback(|| async { Failure::status(StatusCode::NOT_FOUND) })
         .layer(DefaultBodyLimit::max(BODY_MAX))
@@ -49,6 +52,7 @@ pub fn cloud_routes(hub: Arc<Hub>) -> Router {
         .merge(ws::routes())
         .merge(files::routes())
         .merge(attachments::routes())
+        .merge(transfers::routes())
         .route("/healthz", axum::routing::get(healthz))
         .layer(DefaultBodyLimit::max(BODY_MAX))
         .with_state(hub)

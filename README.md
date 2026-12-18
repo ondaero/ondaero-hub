@@ -125,8 +125,8 @@ All optional, as environment variables:
 
 `ONDAERO_HUB_MODE=cloud` runs the hub as a public service: accounts by e-mail, each seeing only its own devices
 and spaces ([docs/protocol.md](docs/protocol.md#a-cloud-hub)). It is meant for a hosting platform: plain HTTP on
-one port behind the platform's HTTPS proxy, mail required, no discovery, no setup code, no hub owner, no MCP or
-OAuth yet. A database keeps the mode it was first started in (`kv` `hub_mode`): a self-hosted hub's database
+one port behind the platform's HTTPS proxy, mail required, no discovery, no setup code, no hub owner; MCP with
+an API token, no OAuth yet. A database keeps the mode it was first started in (`kv` `hub_mode`): a self-hosted hub's database
 with devices does not start as a cloud one unless `ondaero-hub --force-mode` is given once.
 
 | Variable | Default | |

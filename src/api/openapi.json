@@ -152,10 +152,18 @@
         "responses": {"201": {"description": "{id, name, list: {id, name}}"}, "422": {"$ref": "#/components/responses/Problem"}}
       }
     },
+    "/spaces/{space}/overview": {
+      "parameters": [{"name": "space", "in": "path", "required": true, "schema": {"type": "string"}}],
+      "get": {
+        "summary": "How a team is doing: its people and lists with their open, overdue, soon due and lately done tasks, those tasks and the newest comments (at most 20 of each)",
+        "parameters": [{"name": "days", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 90, "default": 7}, "description": "How many days back done tasks and comments go, today included."}],
+        "responses": {"200": {"description": "{space, today, since, tasks, people, lists, overdue, due_in_7_days, unassigned, done, comments}"}, "404": {"$ref": "#/components/responses/Problem"}, "422": {"$ref": "#/components/responses/Problem"}}
+      }
+    },
     "/spaces/{space}/members/{person}": {
       "parameters": [{"name": "space", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "person", "in": "path", "required": true, "schema": {"type": "string"}}],
       "put": {
-        "summary": "Puts a person in the space, or changes their role (owners only). Only someone who already shares a space with the caller; anyone else, like an unknown id, is 404",
+        "summary": "Puts a person in the space, or changes their role (owners only). Only someone who already shares a space with the caller; anyone else, like an unknown id, is 404. On a cloud hub, and for a board's guests (space board:<list_id>), it only changes the role of someone already in",
         "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["role"], "properties": {"role": {"type": "string", "enum": ["owner", "editor", "viewer"]}}}}}},
         "responses": {"200": {"description": "{space_id, person_id, name, role}"}, "403": {"$ref": "#/components/responses/Problem"}, "404": {"$ref": "#/components/responses/Problem"}, "422": {"$ref": "#/components/responses/Problem"}}
       },
@@ -192,6 +200,9 @@
           {"name": "status", "in": "query", "schema": {"type": "string", "enum": ["open", "done", "all"], "default": "open"}},
           {"name": "due_from", "in": "query", "schema": {"type": "string"}, "description": "Due on or after (YYYY-MM-DD, today, tomorrow)."},
           {"name": "due_to", "in": "query", "schema": {"type": "string"}},
+          {"name": "space_id", "in": "query", "schema": {"type": "string"}, "description": "Only this space."},
+          {"name": "done_from", "in": "query", "schema": {"type": "string"}, "description": "Done on or after; status is done then unless given."},
+          {"name": "done_to", "in": "query", "schema": {"type": "string"}},
           {"name": "my_day", "in": "query", "schema": {"type": "string"}, "description": "Only those in My day of this date."},
           {"name": "query", "in": "query", "schema": {"type": "string"}, "description": "Text in the title or note, letter case aside."},
           {"name": "tag", "in": "query", "schema": {"type": "string"}, "description": "Only those with this tag."},

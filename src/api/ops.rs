@@ -148,6 +148,13 @@ pub fn spaces(api: &Api, actor: &Actor) -> Result<Value> {
     reading(api, |db, _| tasks::team_of(db, &actor.user_id))
 }
 
+/// How a team is doing (`team::overview`), over the last `days` days.
+pub fn team_overview(api: &Api, actor: &Actor, space: &str, args: &Object) -> Result<Value> {
+    only(args, &["days"])?;
+    let days = integer(args, "days")?;
+    reading(api, |db, clock| super::team::overview(db, actor, clock, space, days))
+}
+
 pub fn create_space(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
     create_space_once(api, actor, args, None).map(|(value, _)| value)
 }
@@ -171,7 +178,12 @@ pub fn set_member(api: &Api, actor: &Actor, space: &str, person: &str, args: &Ob
     let role = required(args, "role")?;
     let st = api.hub.lock();
     let db = st.store.connection();
-    let new = tasks::set_member(db, actor, space, person, &role)?;
+    let new = if api.hub.is_cloud() || space.starts_with("board:") {
+        tasks::change_role(db, actor, space, person, &role)?;
+        false
+    } else {
+        tasks::set_member(db, actor, space, person, &role)?
+    };
     api.hub.member_put(&st, space, person, new);
     Ok(tasks::member_wire(db, space, person)?.unwrap_or_default())
 }
@@ -288,8 +300,21 @@ pub fn add_comment(api: &Api, actor: &Actor, id: &str, args: &Object) -> Result<
         .send_space(&st, &space, &json!({"t": "comment", "op": "put", "comment": comment}));
     Ok(comment)
 }
-pub const QUERY_FIELDS: [&str; 12] = [
-    "list_id", "status", "due_from", "due_to", "my_day", "query", "tag", "pinned", "assignee", "sort", "limit",
+pub const QUERY_FIELDS: [&str; 15] = [
+    "list_id",
+    "space_id",
+    "status",
+    "due_from",
+    "due_to",
+    "done_from",
+    "done_to",
+    "my_day",
+    "query",
+    "tag",
+    "pinned",
+    "assignee",
+    "sort",
+    "limit",
     "cursor",
 ];
 
@@ -298,9 +323,12 @@ pub fn query_of(args: &Object) -> Result<Query> {
     let limit = integer(args, "limit")?;
     Ok(Query {
         list_id: text(args, "list_id")?,
+        space_id: text(args, "space_id")?,
         status: text(args, "status")?,
         due_from: text(args, "due_from")?,
         due_to: text(args, "due_to")?,
+        done_from: text(args, "done_from")?,
+        done_to: text(args, "done_to")?,
         my_day: text(args, "my_day")?,
         text: text(args, "query")?,
         tag: text(args, "tag")?,
@@ -507,11 +535,11 @@ pub fn update_me(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
 /// A token for the caller's own person (`write` only if the caller itself writes).
 pub fn create_token(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
     only(args, &["name", "scopes", "expires_in_days"])?;
-    if !actor.principal.starts_with("device:") {
+    let Some(device) = actor.principal.strip_prefix("device:") else {
         return Err(Error::Forbidden(
             "tokens are made from a device or with `ondaero-hub token add`".into(),
         ));
-    }
+    };
     let write = match args.get("scopes") {
         None | Some(Value::Null) => false,
         Some(Value::Array(scopes)) => {
@@ -533,7 +561,14 @@ pub fn create_token(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
     };
     let name = text(args, "name")?.unwrap_or_default();
     let st = api.hub.lock();
-    let (mut shown, token) = tasks::add_token(st.store.connection(), &actor.user_id, &name, write, expires)?;
+    // Made on this device, it stops working when the device is removed.
+    let tx = st.store.connection().unchecked_transaction()?;
+    let (mut shown, token) = tasks::add_token(&tx, &actor.user_id, &name, write, expires)?;
+    tx.execute(
+        "UPDATE api_tokens SET device_id = ? WHERE id = ?",
+        [Some(device), shown["id"].as_str()],
+    )?;
+    tx.commit()?;
     shown["token"] = json!(token);
     Ok(shown)
 }

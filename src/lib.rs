@@ -4,6 +4,7 @@
 //! - `hub`: the devices, their connections and what they share; everything changes through it.
 //! - `http`: the HTTP side (`/v1`, the socket, files, the first hub's requests), calling into `hub`.
 //! - `net`: listening, TLS with the hub's own certificate (`identity`); `discovery`: the local network.
+//! - `transfers`: files people offer each other.
 //! - `store`: the SQLite file; `joining`, `pomodoro`: what they say.
 
 pub mod admin;
@@ -22,6 +23,7 @@ pub mod py;
 pub mod random;
 pub mod store;
 pub mod tasks;
+pub mod transfers;
 
 use std::sync::Arc;
 
@@ -93,6 +95,7 @@ pub async fn serve(config: config::Config) -> Result<(), String> {
     }
     hub.start();
     tokio::spawn(http::clean_every_hour(Some(config.data_dir.clone())));
+    tokio::spawn(transfers::sweep(Arc::clone(&hub)));
 
     tokio::spawn(setup_codes(Arc::clone(&hub), config.data_dir.join("first-code.txt")));
 
@@ -160,6 +163,7 @@ async fn serve_cloud(config: config::Config, store: store::Store) -> Result<(), 
     }
     hub.start();
     tokio::spawn(http::clean_every_hour(Some(config.data_dir.clone())));
+    tokio::spawn(transfers::sweep(Arc::clone(&hub)));
     stopped().await;
     tracing::info!("stopping");
     hub.shutdown();

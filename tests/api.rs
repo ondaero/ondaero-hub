@@ -762,6 +762,7 @@ async fn mcp_follows_the_transport_rules() {
         names,
         [
             "list_spaces",
+            "team_overview",
             "create_space",
             "create_list",
             "delete_list",
@@ -1211,4 +1212,158 @@ async fn team_space_and_list_from_mcp_are_visible_to_rest_members_only() {
     assert_eq!(viewer.status, 403, "{}", viewer.text());
     let stranger = call(&api, "POST", &format!("{path}/comments"), &outsider, body, &[]).await;
     assert_eq!(stranger.status, 404, "{}", stranger.text());
+}
+
+#[tokio::test]
+async fn an_assistant_sees_how_the_team_is_doing() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let api = hub.api();
+    let owner = token(&hub, true);
+    let outsider = stranger(&hub);
+    let (space, _) = tool(&api, &owner, "create_space", json!({"name": "Team"})).await;
+    let (space_id, board) = (space["id"].as_str().unwrap(), space["list"]["id"].as_str().unwrap());
+    let (second, _) = tool(
+        &api,
+        &owner,
+        "create_list",
+        json!({"name": "Private board", "space_id": space_id}),
+    )
+    .await;
+    let second = second["id"].as_str().unwrap();
+    // Vera only views the team; Gil is a guest of its first board alone. Both tokens only read.
+    let (vera, vera_token, gil_token) = {
+        let st = hub.hub.lock();
+        let db = st.store.connection();
+        let (vera, _, _) = tasks::add_user(db, "Vera").unwrap();
+        let (gil, _, _) = tasks::add_user(db, "Gil").unwrap();
+        db.execute(
+            "INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, 'viewer')",
+            [space_id, &vera],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO board_access (list_id, user_id, invited_by, role, accepted, expires_ms) VALUES (?1, ?2, ?2, 'viewer', 1, 9999999999999)",
+            [board, &gil],
+        )
+        .unwrap();
+        let read = |id: &str| tasks::add_token(db, id, "reads", false, None).unwrap().1;
+        let tokens = (read(&vera), read(&gil));
+        (vera, tokens.0, tokens.1)
+    };
+    let (me, _) = tool(&api, &owner, "list_people", json!({})).await;
+    let me = me["me"]["person_id"]
+        .as_str()
+        .or(me["me"]["id"].as_str())
+        .unwrap()
+        .to_string();
+    let mut ids = Vec::new();
+    for (title, list, due, mine) in [
+        ("Late", board, Some("2020-01-01"), true),
+        ("Soon", board, Some("today"), false),
+        ("Finished", board, Some("2020-01-01"), true),
+        ("Hidden", second, None, true),
+    ] {
+        let mut args = json!({"title": title, "list_id": list});
+        if let Some(due) = due {
+            args["due_date"] = json!(due);
+        }
+        if mine {
+            args["assignee_ids"] = json!([me]);
+        }
+        let (made, error) = tool(&api, &owner, "create_task", args).await;
+        assert!(!error, "{made}");
+        ids.push(made["task"]["id"].as_str().unwrap().to_string());
+    }
+    tool(&api, &owner, "complete_task", json!({"task_id": ids[2]})).await;
+    for (task, text) in [(&ids[0], "waiting for Bob"), (&ids[3], "hidden words")] {
+        let (_, error) = tool(&api, &owner, "add_comment", json!({"task_id": task, "text": text})).await;
+        assert!(!error);
+    }
+
+    let titles = |value: &Value| -> Vec<String> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|task| task["title"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (seen, error) = tool(&api, &vera_token, "team_overview", json!({"space_id": space_id})).await;
+    assert!(!error, "{seen}");
+    assert_eq!(
+        seen["tasks"],
+        json!({"open": 3, "overdue": 1, "due_in_7_days": 1, "done": 1, "unassigned": 1})
+    );
+    assert_eq!(titles(&seen["overdue"]), ["Late"]);
+    assert_eq!(titles(&seen["due_in_7_days"]), ["Soon"]);
+    assert_eq!(titles(&seen["unassigned"]), ["Soon"]);
+    assert_eq!(titles(&seen["done"]), ["Finished"]);
+    assert_eq!(seen["comments"].as_array().unwrap().len(), 2);
+    let of = |id: &str| {
+        seen["people"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|person| person["person_id"] == id)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(
+        of(&me)["tasks"],
+        json!({"open": 2, "overdue": 1, "due_in_7_days": 0, "done": 1})
+    );
+    assert_eq!(
+        (of(&vera)["me"].clone(), of(&vera)["tasks"]["open"].clone()),
+        (json!(true), json!(0))
+    );
+    assert!(
+        seen["people"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "Gil" && p["guest"] == true)
+    );
+
+    // A guest: their board only, and nothing of the rest of the team.
+    let (_, denied) = tool(&api, &gil_token, "team_overview", json!({"space_id": space_id})).await;
+    assert!(denied);
+    let (guest, error) = tool(
+        &api,
+        &gil_token,
+        "team_overview",
+        json!({"space_id": format!("board:{board}")}),
+    )
+    .await;
+    assert!(!error, "{guest}");
+    assert_eq!(guest["tasks"]["open"], 2);
+    assert!(!guest.to_string().to_lowercase().contains("hidden") && !guest.to_string().contains(second));
+
+    let (_, denied) = tool(&api, &outsider, "team_overview", json!({"space_id": space_id})).await;
+    assert!(denied);
+    let path = format!("/api/v1/spaces/{space_id}/overview");
+    assert_eq!(call(&api, "GET", &path, &outsider, None, &[]).await.status, 404);
+    let rest = call(&api, "GET", &format!("{path}?days=1"), &vera_token, None, &[]).await;
+    assert_eq!(rest.json()["tasks"], seen["tasks"], "{}", rest.text());
+    for wrong in ["?days=0", "?days=91", "?other=1"] {
+        let reply = call(&api, "GET", &format!("{path}{wrong}"), &vera_token, None, &[]).await;
+        assert!((400..500).contains(&reply.status), "{wrong}: {}", reply.status);
+    }
+
+    // The same of the tasks, one filter at a time.
+    for (filter, expected) in [
+        (json!({"space_id": space_id}), vec!["Late", "Soon", "Hidden"]),
+        (json!({"space_id": space_id, "assignee": "none"}), vec!["Soon"]),
+        (json!({"space_id": space_id, "done_from": "today"}), vec!["Finished"]),
+        (json!({"space_id": space_id, "done_to": "2020-01-01"}), vec![]),
+        (
+            json!({"space_id": space_id, "done_to": "today", "status": "open"}),
+            vec![],
+        ),
+    ] {
+        let (page, error) = tool(&api, &vera_token, "list_tasks", filter.clone()).await;
+        assert!(!error, "{page}");
+        assert_eq!(titles(&page["tasks"]), expected, "{filter}");
+    }
+    let (_, denied) = tool(&api, &outsider, "list_tasks", json!({"space_id": space_id})).await;
+    assert!(denied);
 }

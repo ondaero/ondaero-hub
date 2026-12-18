@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- For assistants: how a team is doing in one answer (MCP `team_overview`, REST `GET /spaces/{space}/overview`), and
+  tasks by `space_id`, by `done_from` / `done_to` and of nobody (`assignee=none`).
+- A cloud hub serves MCP at `/mcp`, with an API token made on a device (no OAuth yet); `team_capabilities.mcp` is true.
+- Files to other people (`/v1/transfers`): offered to someone who shares a space or a board, and fetched only after
+  they accept, by the device that did. Decline, take back, block; 24 hours to answer. Migration 14.
+- Board guests can be given another role or taken off, and can leave (`board:<list_id>`); `member_role` and
+  `member_remove` on the device socket.
+- API tokens made on a device stop working when that device is removed. Tokens made before this are not tied to one.
+- Uploads take their room before they start, so several at once cannot pass the limits. On a cloud hub a guest account
+  keeps at most 50 MB, an account's files in transit at most 256 MB, and 1 GB of the disk stays free. An upload
+  silent for a minute is dropped.
+- On a cloud hub `PUT /spaces/{space}/members/{person}` no longer puts in people who did not accept an invitation.
 - Cloud mode (`ONDAERO_HUB_MODE=cloud`), a hub run as a public service: accounts by six-digit e-mail codes (sign-up
   closed unless `ONDAERO_HUB_SIGNUP=open`); a new device of an account needs the code and a yes from one of the
   account's devices (or a second code a day later); every sign-in is mailed. Each account sees only its own

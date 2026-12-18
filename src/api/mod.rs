@@ -24,6 +24,7 @@ mod mcp;
 pub mod oauth;
 pub mod ops;
 mod rest;
+mod team;
 
 /// A request body is at most this big.
 pub const BODY_MAX: usize = 256 * 1024;
@@ -65,12 +66,13 @@ pub fn router(api: Arc<Api>) -> Router {
         .with_state(api)
 }
 
-/// The API's routes for a cloud hub, without a fallback (they are merged with the device side's): REST only. MCP
-/// and the OAuth server assistants sign in with are not served there (yet).
+/// The API's routes for a cloud hub, without a fallback (they are merged with the device side's): REST, and MCP with
+/// an API token a person made on a device of theirs. The OAuth server is not served there (yet).
 pub fn cloud_routes(api: Arc<Api>) -> Router {
     Router::new()
         .merge(rest::routes())
         .merge(rest::cloud_routes())
+        .merge(mcp::routes())
         .layer(DefaultBodyLimit::max(BODY_MAX))
         .with_state(api)
 }
@@ -154,12 +156,13 @@ impl Problem {
     pub fn unauthorized(api: &Api, door: Door, message: &str) -> Problem {
         let mut problem = Problem::new(StatusCode::UNAUTHORIZED, "unauthorized", message);
         problem.challenge = Some(match door {
-            Door::Mcp => format!(
+            // A cloud hub has no OAuth server to point to.
+            Door::Mcp if !api.hub.is_cloud() => format!(
                 "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\", scope=\"{}\"",
                 api.public_url,
                 tasks::READ
             ),
-            Door::Rest => "Bearer".into(),
+            _ => "Bearer".into(),
         });
         problem
     }
@@ -170,6 +173,10 @@ impl Problem {
             "insufficient_scope",
             "this token only reads: changes need a token given tasks:write",
         );
+        if api.hub.is_cloud() {
+            problem.challenge = Some("Bearer error=\"insufficient_scope\"".into());
+            return problem;
+        }
         problem.challenge = Some(format!(
             "Bearer error=\"insufficient_scope\", scope=\"{} {}\", resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\"",
             tasks::READ,

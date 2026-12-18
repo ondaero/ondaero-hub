@@ -10,11 +10,9 @@ use axum::extract::{DefaultBodyLimit, Path as UrlPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::IntoResponse;
 use axum::routing::{delete, post};
-use futures_util::StreamExt;
-use tokio::io::AsyncWriteExt;
 
 use super::files::{file_name, served};
-use super::{Answer, AppState, Failure, authorized, json, query};
+use super::{Answer, AppState, Failure, authorized, json, query, room};
 use crate::hub::{Hub, db_error};
 use crate::tasks;
 
@@ -62,40 +60,28 @@ fn plain(id: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
 }
 
+fn too_large(room: u64, size: u64) -> Failure {
+    Failure::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!("at most {room} bytes more fit here (25 MB a file, 100 MB a task); this is {size}"),
+    )
+}
+
 async fn attachment_put(State(hub): State<AppState>, UrlPath(task_id): UrlPath<String>, request: Request) -> Answer {
     let device = authorized(&hub, request.headers())?;
     let folder = folder(&hub)?;
-    let room = {
+    // A cloud hub has no pool for everyone: each account's storage is its own.
+    let pool = if hub.is_cloud() {
+        u64::MAX
+    } else {
+        tasks::ATTACHMENTS_TOTAL
+    };
+    let most = {
         let st = hub.lock();
-        // A cloud hub has no pool for everyone: each account's storage is its own.
-        let pool = if hub.is_cloud() {
-            u64::MAX
-        } else {
-            tasks::ATTACHMENTS_TOTAL
-        };
         tasks::attachment_room_in(st.store.connection(), &device.user_id, &task_id, pool).map_err(failure)?
     };
-    let room = match hub.cloud() {
-        Some(cloud) => room
-            .min(cloud.limits.file)
-            .min(super::files::storage_left(&hub, &device.user_id, cloud.limits.storage).await),
-        None => room,
-    };
-    let length = request
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(0);
-    let too_large = |size: u64| {
-        Failure::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("at most {room} bytes more fit here (25 MB a file, 100 MB a task); this is {size}"),
-        )
-    };
-    if length > room {
-        return Err(too_large(length));
-    }
+    let length = room::length_of(&request);
+    let room = room::take(&hub, &device.user_id, length, most, false, too_large).await?;
     let name = file_name(query(request.uri()).get("name").map_or("", String::as_str));
     let mime = request
         .headers()
@@ -106,43 +92,22 @@ async fn attachment_put(State(hub): State<AppState>, UrlPath(task_id): UrlPath<S
         .unwrap_or_else(|| "application/octet-stream".into());
     let id = crate::random::token_urlsafe(18);
     let path = folder.join(&id);
-    let mut body = request.into_body().into_data_stream();
-    let written = async {
-        let mut out = tokio::fs::File::create(&path)
-            .await
-            .map_err(|_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR))?;
-        let mut size: u64 = 0;
-        while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|_| Failure::status(StatusCode::BAD_REQUEST))?;
-            size += chunk.len() as u64;
-            if size > room {
-                return Err(too_large(size));
-            }
-            out.write_all(&chunk)
-                .await
-                .map_err(|_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR))?;
-        }
-        out.flush()
-            .await
-            .map_err(|_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR))?;
-        Ok(size)
-    }
-    .await;
-    let kept = written.and_then(|size| {
+    let partial = room::receive(request, &path, &room, too_large).await?;
+    partial.keep()?;
+    let keep = || {
         let mut st = hub.lock();
-        let changed = tasks::add_attachment(
-            st.store.connection(),
-            &device.user_id,
-            &task_id,
-            &id,
-            &name,
-            size,
-            &mime,
-        )
-        .map_err(failure)?;
+        let db = st.store.connection();
+        // Asked again: others may have filled the task meanwhile.
+        let left = tasks::attachment_room_in(db, &device.user_id, &task_id, pool).map_err(failure)?;
+        if partial.size > left {
+            return Err(too_large(left, partial.size));
+        }
+        let changed =
+            tasks::add_attachment(db, &device.user_id, &task_id, &id, &name, partial.size, &mime).map_err(failure)?;
         hub.task_changed(&mut st, &changed);
         Ok(changed)
-    });
+    };
+    let kept = keep();
     match kept {
         Ok(changed) => {
             let attachment = changed

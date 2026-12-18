@@ -204,6 +204,8 @@ pub struct State {
     pub pc_ips: Window,
     pub guest_ips: Window,
     pub guest_total: Window,
+    /// Files offered to other people, per person.
+    pub transfers: Window,
     pub email_ips: Window,
     /// A cloud hub's mailed codes (six digits) and their limits.
     pub mailed: joining::MailedCodes,
@@ -237,6 +239,8 @@ pub struct Hub {
     pub config: HubConfig,
     state: Mutex<State>,
     ids: AtomicU64,
+    /// Room taken by uploads under way.
+    pub uploads: crate::http::room::Uploads,
     invite_mail: std::sync::OnceLock<Arc<tasks::InviteMailSink>>,
     mail: std::sync::OnceLock<Arc<MailSink>>,
     /// Mails handed to the queue and mails it refused (full, or no mail set up), for the operator.
@@ -329,6 +333,7 @@ impl Hub {
             pc_ips: Window::new(20, 300),
             guest_ips: Window::new(5, 3600),
             guest_total: Window::new(120, 3600),
+            transfers: Window::new(60, 3600),
             email_ips: Window::new(joining::EMAIL_CODES_PER_IP, joining::EMAIL_CODES_SECONDS),
             mailed: joining::MailedCodes::default(),
             hub_name,
@@ -346,6 +351,7 @@ impl Hub {
             config,
             state: Mutex::new(state),
             ids: AtomicU64::new(1),
+            uploads: Default::default(),
             invite_mail: std::sync::OnceLock::new(),
             mail: std::sync::OnceLock::new(),
             mails_queued: AtomicU64::new(0),
@@ -1074,7 +1080,10 @@ impl Hub {
                 }
                 "team" => {
                     self.team(&st, &device, &message);
-                    if message.get("op").and_then(Value::as_str) == Some("space_delete") {
+                    if matches!(
+                        message.get("op").and_then(Value::as_str),
+                        Some("space_delete" | "member_remove")
+                    ) {
                         self.schedule_reminders(&mut st);
                     }
                     None
@@ -1220,6 +1229,7 @@ impl Hub {
                         &json!({"t":"member","op":"delete","space_id":scope,"person_id":person}),
                     );
                 }
+                self.transfers_check(st);
                 Ok(json!({"space_id":space}))
             }
             "space_create" => {
@@ -1268,6 +1278,18 @@ impl Hub {
                 let invite = tasks::create_space_invite(db, &actor, field("space_id")?, person, field("role")?)?;
                 self.send_users(st, &[person.to_string()], &json!({"t":"team_invites_changed"}));
                 Ok(invite)
+            }
+            "member_role" => {
+                let (space, person) = (field("space_id")?, field("person_id")?);
+                tasks::change_role(db, &actor, space, person, field("role")?)?;
+                self.member_put(st, space, person, false);
+                Ok(json!({"space_id":space,"person_id":person}))
+            }
+            "member_remove" => {
+                let (space, person) = (field("space_id")?, field("person_id")?);
+                let changed = tasks::remove_member(db, &actor, space, person)?;
+                self.member_gone(st, space, person, &changed);
+                Ok(json!({"space_id":space,"person_id":person}))
             }
             "invites_list" => Ok(json!(tasks::space_invites(db, &actor)?)),
             "invite_accept" => {
@@ -1749,13 +1771,21 @@ impl Hub {
 
     /// A person left a space: they and everyone there hear of it, and the tasks they were assigned to are sent again.
     pub fn member_removed(self: &Arc<Self>, st: &mut State, space: &str, person: &str, changed: &[tasks::Task]) {
+        self.member_gone(st, space, person, changed);
+        self.schedule_reminders(st);
+    }
+
+    /// `member_removed` but for the reminders (the caller moves them).
+    fn member_gone(&self, st: &State, space: &str, person: &str, changed: &[tasks::Task]) {
         let gone = json!({"t": "member", "op": "delete", "space_id": space, "person_id": person});
         self.send_space(st, space, &gone);
         self.send_users(st, &[person.to_string()], &gone);
         for task in changed {
-            self.send_space(st, space, &json!({"t": "task", "op": "put", "task": task.wire()}));
+            // The task's own space: `space` may be a board of it (`board:<list>`).
+            let told = json!({"t": "task", "op": "put", "task": task.wire()});
+            self.send_space(st, &task.space_id, &told);
         }
-        self.schedule_reminders(st);
+        self.transfers_check(st);
     }
 
     /// A list (and its tasks) deleted: the space's devices hear of each task and then the list, the reminders move,
@@ -1763,6 +1793,7 @@ impl Hub {
     pub fn list_deleted(self: &Arc<Self>, st: &mut State, gone: &tasks::DeletedList) {
         let members = logged(tasks::members(st.store.connection(), &gone.space_id).map_err(db_error));
         self.notify_removed_list(st, gone, &members);
+        self.transfers_check(st);
         self.schedule_reminders(st);
         self.remove_files(gone.attachments.clone());
     }
@@ -2041,6 +2072,7 @@ impl Hub {
         }
         st.devices.shift_remove(device_id);
         st.media.shift_remove(device_id);
+        self.transfers_released(st, device_id);
         for peer in st.sockets.shift_remove(device_id).unwrap_or_default().values() {
             let _ = peer.send(Outgoing::Close(code, reason));
         }
@@ -2059,6 +2091,7 @@ impl Hub {
     /// spaces it shared hear that it left (and who owns them now), and its files and those of spaces gone with it
     /// are removed. Whether there was such a person.
     pub fn delete_account(self: &Arc<Self>, st: &mut State, person: &str) -> rusqlite::Result<bool> {
+        self.transfers_of_end(st, person);
         let gone = match tasks::delete_account(st.store.connection(), person) {
             Ok(Some(gone)) => gone,
             Ok(None) => return Ok(false),
@@ -2117,6 +2150,7 @@ impl Hub {
             return Ok(true);
         }
         st.disabled.insert(person.to_string());
+        self.transfers_of_end(st, person);
         let devices: Vec<String> = st
             .devices
             .values()

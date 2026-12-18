@@ -167,11 +167,12 @@ kind and platform).
   new address; `profile {email_code}` (the code as typed) makes it the account's e-mail. An address someone else
   has is `invalid` only then. An account's e-mail is never removed.
 - `person_invite_create` is `forbidden` (people sign up themselves), `welcome.team_capabilities` has
-  `person_invites: false`, `mcp: false` and `account: true`. `account: true` (absent on a self-hosted hub) tells an app
+  `person_invites: false`, `mcp: true` (at `/mcp`, with an API token) and `account: true`. `account: true` (absent on a self-hosted hub) tells an app
   it is on an account hub: a device is its account's, signs in by e-mail code, and may delete the account; `/v1/info`
   says the same with `"cloud": true`.
 - Sent files (`/v1/files`) are only the account's devices' to fetch; another account's id is 404. A file is at
-  most 25 MB, and an account's files and attachments at most 1 GB in all (413).
+  most 25 MB, and an account's files, offered files and attachments at most 1 GB in all, of which files in transit
+  256 MB; a guest account (no e-mail) keeps at most 50 MB (413).
 - A device of an account the operator disabled is closed with 4003 `disabled`, and its token answers 401.
 
 ### Leaving
@@ -241,6 +242,36 @@ Files on a task (with the device's token; kept with the task):
 | `DELETE /v1/attachments/<id>` | 204; by anyone who may change the task |
 
 After each, the task's devices get it again with its `attachments`.
+
+### Files to other people
+
+`/v1/files` is for a person's own devices. Someone else gets a file only after they say yes
+(`welcome.team_capabilities.people_transfers`). Only people who share a space, or a board as a guest, may offer each
+other files; that is asked again at the yes and at the download. Everything about another's transfer is 404.
+
+| Request | Answer |
+|---|---|
+| `POST /v1/transfers?to=<person>&name=<name>` (body: the file; the limits of `/v1/files`) | 201, the transfer. 404 `not_found`: no one you share with; 403 `blocked`; 429 `too_many`: 20 of yours or 100 in all wait for this person, or over 60 offered in an hour; 413 if it does not fit |
+| `GET /v1/transfers` | `{"transfers": […]}`: to and from this person, those ended in the last 7 days included |
+| `POST /v1/transfers/<id>/accept` | the recipient says yes: only the device that asked fetches it, for 24 hours from then. 409 `taken` if another device was first or it is over |
+| `GET /v1/transfers/<id>/content` | the file, to that device only, until it says `received` |
+| `POST /v1/transfers/<id>/received` | it is kept: the transfer is `done` and the hub drops the file |
+| `POST /v1/transfers/<id>/decline` | the recipient says no |
+| `POST /v1/transfers/<id>/block` | declines this and all else from the sender, and takes no more from them |
+| `POST /v1/transfers/<id>/cancel` | the sender takes it back, even after a yes |
+| `GET /v1/transfer-blocks`, `DELETE /v1/transfer-blocks/<person>` | `{"people": [{person_id, name}]}`; 204, they may offer again |
+
+Errors are `{"error": {"code", "message"}}`, but for 401 and 413 (plain text).
+
+A transfer: `{id, incoming, from: {person_id, name}, to: {person_id, name}, place, name, size, sha256, executable,
+status, created_ms, expires_ms}`, and for the recipient `device_id`, the device that said yes. `place` is a space or
+board they share, or `null`. `status` is `offered`, `accepted`, then `done`, `declined`, `cancelled` (also when they
+no longer share anything, or an account goes) or `expired` (no answer in 24 hours). Each change is told to both
+people's devices as `transfer` `{transfer}`, and `welcome.transfers` is the list of `GET /v1/transfers`.
+
+An app asks with the sender's name, `place`, the file's name and size, warns when `executable` is true, never says yes
+by itself, and checks `sha256` before it says `received`. `name` and `place` are other people's words: text only. If
+the accepting device is removed before it fetched the file, the file is `offered` again to the person's others.
 
 ## The Android app's own updates (outside Google Play)
 
@@ -429,6 +460,8 @@ this, so a device keeps these features off:
 | `space_create` | `name` | `{space_id, list}`: the person owns the new space; `space` and `member` follow |
 | `invite_create` | `space_id`, `person_id`, `role` (`editor` or `viewer`) | the invite `{id, space_id, person_id, invited_by, role, expires_ms, space_name}`; the invitee's devices get `team_invites_changed`. Only space owners, and only people who already share a space with the inviter; anyone else, or no such person, is `not_found` |
 | `board_invite_create` | `list_id`, `email` or known contact `person_id`, `role` (`editor` or `viewer`) | Requires `team_capabilities.board_invites` and workspace ownership. Returns `{"status":"processed"}`. Matching accounts receive `team_invites_changed`. Never substitute `invite_create`. |
+| `member_role` | `space_id` (or `board:<list_id>`), `person_id`, `role` | Requires `team_capabilities.member_manage`. `{space_id, person_id}`; a space owner gives a member, or a board's guest (`editor` or `viewer`), another role; `member` follows. It never puts anyone in |
+| `member_remove` | `space_id` (or `board:<list_id>`), `person_id` | `{space_id, person_id}`; a space owner takes a member or a board's guest out, or the person leaves; `member` `op: "delete"` follows |
 | `invites_list` | — | the person's pending invites. Board invitations have a `list_id` and the board title in `space_name`. Accept with `invite_accept` to receive a group scoped to one board (`board:<list_id>`) |
 | `invite_accept` | `invite_id` | `{space_id, joined}` |
 | `invite_revoke` | `invite_id` | `{}` (the space's owners) |

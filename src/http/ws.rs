@@ -118,6 +118,8 @@ async fn connected(hub: Arc<Hub>, device_id: String, host: Option<String>, socke
                 "space_manage": true,
                 "board_columns": true,
                 "board_invites": true,
+                "member_manage": true,
+                "people_transfers": true,
                 "profile": true,
                 "person_invites": !hub.is_cloud(),
                 "invite_email": hub.invite_email_available(),
@@ -141,12 +143,13 @@ async fn connected(hub: Arc<Hub>, device_id: String, host: Option<String>, socke
             "members": team["members"],
             "media": Value::Object(hub.media_of(&st, &mesh)),
             "settings": Value::Object(st.mesh(&mesh).settings.clone()),
+            "transfers": crate::hub::logged(crate::transfers::list(st.store.connection(), &user)),
             "focus_log": Value::Array(st.mesh(&mesh).focus_log.clone()),
         });
         if hub.is_cloud() {
-            // No MCP or OAuth for assistants on a cloud hub (a self-hosted one says nothing: its API listener may
-            // or may not be on).
-            welcome["team_capabilities"]["mcp"] = json!(false);
+            // MCP for assistants, with an API token (a self-hosted hub says nothing: its API listener may or may not
+            // be on).
+            welcome["team_capabilities"]["mcp"] = json!(true);
             // An account hub (cloud): a device is its account's, signs in by e-mail, may delete the account.
             welcome["team_capabilities"]["account"] = json!(true);
         }
