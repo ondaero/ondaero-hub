@@ -2263,3 +2263,90 @@ async fn an_account_s_e_mails_are_in_the_language_its_app_asked_in() {
     assert_eq!(asked.status, 202);
     assert_eq!(last("other@example.test").0, "Create your Ondaero account");
 }
+
+#[tokio::test]
+async fn browser_pc_phone_sync_and_board_guest_isolation() {
+    let hub = TestHub::start_cloud().await;
+    let c = hub.client();
+    let inbox = mail_on(&hub);
+    let email = "primary@example.test";
+    let web = email_signin(&hub, &inbox, email, json!({"kind":"web","name":"Browser"}))
+        .await
+        .json();
+    let token = web["token"].as_str().unwrap();
+    let (mut browser, _) = c.connect_ws(token).await;
+    let mut sessions = vec![];
+    for (kind, name) in [("windows", "Desktop"), ("phone", "Android")] {
+        let joining = email_signin(&hub, &inbox, email, json!({"kind":kind,"name":name}))
+            .await
+            .json();
+        assert_eq!(joining["status"], "pending");
+        let request = browser.next_of("join_request").await;
+        assert_eq!(request["kind"], kind);
+        assert_eq!(request["check"], joining["check"]);
+        let path = format!("/v1/joins/{}", joining["join"].as_str().unwrap());
+        assert_eq!(c.post(&path, Some(token), json!({"allow":true})).await.status, 200);
+        let reply = c.get(&path, None).await.json();
+        sessions.push(c.connect_ws(reply["token"].as_str().unwrap()).await.0);
+    }
+    let mut phone = sessions.pop().unwrap();
+    let mut pc = sessions.pop().unwrap();
+    let space = c
+        .post("/api/v1/spaces", Some(token), json!({"name":"Team"}))
+        .await
+        .json();
+    let list = &space["list"]["id"];
+    let task = c
+        .post("/api/v1/tasks", Some(token), json!({"title":"Web","list_id":list}))
+        .await
+        .json();
+    let id = &task["task_id"];
+    assert!(id.is_string());
+    assert_eq!(pc.next_of("task").await["task"]["id"], *id);
+    assert_eq!(phone.next_of("task").await["task"]["id"], *id);
+    let now = ondaero_hub::store::now_ms();
+    pc.send(json!({"t":"task","op":"put","task":{"id":id,"title":"Windows","updated_ms":now+500}}))
+        .await;
+    assert_eq!(phone.next_of("task").await["task"]["title"], "Windows");
+    phone
+        .send(json!({"t":"task","op":"put","task":{"id":id,"title":"Android","done":true,"updated_ms":now+1000}}))
+        .await;
+    assert_eq!(phone.next_of("task").await["task"]["done"], true);
+    let path = format!("/api/v1/tasks/{}", id.as_str().unwrap());
+    let updated = c.get(&path, Some(token)).await.json();
+    assert_eq!(updated["title"], "Android");
+    assert_eq!(updated["status"], "done");
+    let other = account_with_devices(&hub, "guest@example.test", &["phone"]).await;
+    let guest = &other.tokens[0];
+    let (mut mobile, _) = c.connect_ws(guest).await;
+    let secret = c
+        .post(
+            "/api/v1/lists",
+            Some(token),
+            json!({"space_id":space["id"],"name":"Hidden"}),
+        )
+        .await
+        .json();
+    assert!(secret["id"].is_string());
+    pc.send(json!({"t":"team","op":"board_invite_create","request_id":"invite","list_id":list,"email":"guest@example.test","role":"viewer"})).await;
+    assert_eq!(pc.next_of("team_result").await["result"]["status"], "processed");
+    mobile.next_of("team_invites_changed").await;
+    let invite = c.get("/api/v1/invites", Some(guest)).await.json();
+    let invite_id = &invite["invites"][0]["id"];
+    assert!(invite_id.is_string());
+    mobile
+        .send(json!({"t":"team","op":"invite_accept","request_id":"accept","invite_id":invite_id}))
+        .await;
+    assert_eq!(mobile.next_of("team_result").await["result"]["joined"], true);
+    let lists = c.get("/api/v1/lists", Some(guest)).await.json();
+    let rows = lists["lists"].as_array().unwrap();
+    assert!(rows.iter().any(|l| l["id"] == *list && l["role"] == "viewer"));
+    assert!(!rows.iter().any(|l| l["id"] == secret["id"]));
+    assert_eq!(c.get(&path, Some(guest)).await.json()["title"], "Android");
+    assert_eq!(
+        c.post("/api/v1/tasks", Some(guest), json!({"title":"Blocked","list_id":list}))
+            .await
+            .status,
+        403
+    );
+}
