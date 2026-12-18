@@ -319,7 +319,7 @@ impl Store {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 13] = [
+const MIGRATIONS: [&str; 14] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -515,6 +515,14 @@ const MIGRATIONS: [&str; 13] = [
         person TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
         key_hash TEXT UNIQUE NOT NULL
     );",
+    // 14: a person's view of a list, independent of the shared columns.
+    "CREATE TABLE IF NOT EXISTS member_list_layout (
+        person_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        list_id TEXT NOT NULL REFERENCES lists(id) ON DELETE CASCADE,
+        layout TEXT NOT NULL CHECK(layout IN ('list','board')),
+        PRIMARY KEY(person_id,list_id)
+    );
+    CREATE INDEX IF NOT EXISTS member_layout_list ON member_list_layout(list_id);",
 ];
 
 /// How many steps `MIGRATIONS` has: a migrated file's `PRAGMA user_version`.

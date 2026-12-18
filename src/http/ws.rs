@@ -114,6 +114,7 @@ async fn connected(hub: Arc<Hub>, device_id: String, host: Option<String>, socke
             "team_capabilities": {
                 "team": true,
                 "personal_plan": true,
+                "list_layouts": true,
                 "list_delete": true,
                 "space_manage": true,
                 "board_columns": true,
@@ -134,6 +135,7 @@ async fn connected(hub: Arc<Hub>, device_id: String, host: Option<String>, socke
             "timer": st.mesh(&mesh).timer.state(now_ms()),
             "tasks": crate::hub::logged(tasks::tasks_of(st.store.connection(), &user).map_err(crate::hub::db_error))
                 .iter().map(tasks::Task::wire).collect::<Vec<_>>(),
+            "layouts": crate::hub::logged(tasks::list_layouts(st.store.connection(), &user).map_err(crate::hub::db_error)),
             "lists": crate::hub::logged(tasks::lists_of(st.store.connection(), &user).map_err(crate::hub::db_error))
                 .iter().map(tasks::List::wire).collect::<Vec<_>>(),
             "me": team["me"],

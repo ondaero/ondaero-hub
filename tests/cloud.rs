@@ -77,9 +77,9 @@ fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         };
         let store = Store::open(&path).unwrap();
         let db = store.connection();
-        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 13);
+        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 14);
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 13, "{fixture}");
+        assert_eq!(version, 14, "{fixture}");
         let users = columns(db, "users");
         for column in [
             "id",
@@ -133,7 +133,7 @@ fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         let store = Store::open(&path).unwrap();
         let db = store.connection();
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
         assert_eq!(count_in(db, "person_state"), 1);
         assert_eq!(count_in(db, "devices"), devices_before);
     }
@@ -263,6 +263,10 @@ async fn act(ws: &mut Ws, others: &[String]) {
             json!({"space_id":SECRET,"name":SECRET,"revision":SECRET}),
         ),
         ("plan_list", json!({})),
+        (
+            "layout_set",
+            json!({"list_id":format!("{SECRET}-list"),"layout":"board"}),
+        ),
         ("plan_set", json!({"task_id": task, "day": "2026-12-18"})),
         (
             "invite_email",
@@ -1730,7 +1734,7 @@ enum Case {
     SelfHost,
 }
 
-const CASES: [(&str, Case); 48] = [
+const CASES: [(&str, Case); 49] = [
     ("/healthz", Case::Open),
     ("/v1/info", Case::Open),
     ("/v1/guest", Case::Open),
@@ -1759,6 +1763,7 @@ const CASES: [(&str, Case); 48] = [
     ("/v1/tasks/{task_id}/attachments", Case::Probe),
     ("/v1/attachments/{id}", Case::Probe),
     ("/api/v1/lists/{id}", Case::Probe),
+    ("/api/v1/lists/{id}/layout", Case::Probe),
     ("/api/v1/spaces/{space}/members/{person}", Case::Probe),
     ("/api/v1/personal-plan/{id}", Case::Probe),
     ("/api/v1/invites/{id}/accept", Case::Probe),
@@ -1940,6 +1945,7 @@ async fn no_route_reaches_another_account() {
             "{device_id}" | "{id}" if path.contains("lists") || path.contains("devices") => json!({"name": "taken"}),
             "{person}" => json!({"role": "viewer"}),
             "board-invites" => json!({"list_id":list,"role":"viewer","email":"guest@example.org"}),
+            "layout" => json!({"layout":"board"}),
             "my-day" => json!({"date": "2026-12-18"}),
             "reminder" => json!({"at": "2026-12-19T10:00:00Z"}),
             "comments" => json!({"text": "taken"}),

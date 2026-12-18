@@ -529,3 +529,71 @@ async fn columns_over_rest() {
     let elsewhere = edit(&api, &task_path, &owner, Some(json!({"column_id": done}))).await;
     assert_eq!(elsewhere.status, 422, "{}", elsewhere.text());
 }
+
+#[tokio::test]
+async fn layouts_are_private_and_independent_of_board_permissions() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let api = hub.api();
+    let owner = token(&hub, None);
+    let bob = teammate(&hub, "Bob");
+    let carol = teammate(&hub, "Carol");
+    let viewer = token(&hub, Some(&carol));
+    let space = team(&api, &owner, &bob, &carol).await;
+    let list = call(
+        &api,
+        "POST",
+        "/api/v1/lists",
+        &owner,
+        Some(json!({"name":"A","space_id":space})),
+    )
+    .await
+    .json();
+    let id = list["id"].as_str().unwrap();
+    let path = format!("/api/v1/lists/{id}/layout");
+    let (mut ws, _) = device_of(&hub, "Phone", Some(&carol)).await;
+    assert_eq!(
+        call(&api, "PUT", &path, &viewer, Some(json!({"layout":"board"})))
+            .await
+            .status,
+        200
+    );
+    assert_eq!(ws.next_of("team_layout_changed").await["layout"], "board");
+    let (_, welcome) = device_of(&hub, "Laptop", Some(&carol)).await;
+    assert_eq!(welcome["layouts"][id], "board");
+    assert!(call(&api, "GET", "/api/v1/lists", &owner, None).await.json()["layouts"][id].is_null());
+    assert_eq!(
+        call(&api, "PUT", &path, &owner, Some(json!({"layout":"x"})))
+            .await
+            .status,
+        422
+    );
+    assert_eq!(
+        call(
+            &api,
+            "PUT",
+            "/api/v1/lists/missing/layout",
+            &viewer,
+            Some(json!({"layout":"board"}))
+        )
+        .await
+        .status,
+        404
+    );
+    ws.send(json!({"t":"team","op":"layout_set","request_id":"x","list_id":id,"layout":"list"}))
+        .await;
+    assert_eq!(ws.next_of("team_layout_changed").await["layout"], "list");
+    assert_eq!(
+        call(&api, "GET", "/api/v1/lists", &viewer, None).await.json()["layouts"][id],
+        "list"
+    );
+    call(&api, "DELETE", &format!("/api/v1/lists/{id}"), &owner, None).await;
+    let st = hub.hub.lock();
+    let n: i64 = st
+        .store
+        .connection()
+        .query_row("SELECT COUNT(*) FROM member_list_layout WHERE list_id=?", [id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(n, 0);
+}
