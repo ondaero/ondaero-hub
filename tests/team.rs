@@ -692,7 +692,7 @@ async fn the_welcome_tells_what_the_hub_offers_this_device() {
         let (_ws, welcome, _) = device_of(&hub, "Device", who).await;
         assert_eq!(
             welcome["team_capabilities"],
-            json!({"team": true, "personal_plan": true, "list_delete": true, "board_columns": true, "board_invites":true, "profile": true,
+            json!({"team": true, "personal_plan": true, "list_delete": true, "space_manage":true, "board_columns": true, "board_invites":true, "profile": true,
                    "person_invites": true, "invite_email": false, "assistant_chat": false})
         );
     }
@@ -847,11 +847,12 @@ async fn a_list_is_deleted_with_its_tasks() {
         let st = hub.hub.lock();
         let db = st.store.connection();
         let count = |sql: &str| -> i64 { db.query_row(sql, [&task], |row| row.get(0)).unwrap() };
-        assert_eq!(count("SELECT deleted FROM tasks WHERE id = ?"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM tasks WHERE id = ?"), 0);
         assert_eq!(
-            count("SELECT COUNT(*) FROM comments WHERE task_id = ? AND deleted = 0"),
-            0
+            count("SELECT COUNT(*) FROM retired_objects WHERE kind='task' AND id = ?"),
+            1
         );
+        assert_eq!(count("SELECT COUNT(*) FROM comments WHERE task_id = ?"), 0);
         assert_eq!(count("SELECT COUNT(*) FROM attachments WHERE task_id = ?"), 0);
         assert_eq!(count("SELECT COUNT(*) FROM member_task_plan WHERE task_id = ?"), 0);
     }
@@ -976,4 +977,31 @@ async fn board_invites_cross_rest_and_device_boundaries() {
                 .any(|l| l["id"] == *id && l["role"] == role)
         );
     }
+}
+#[tokio::test]
+async fn workspace_lifecycle_over_socket() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let (mut pc, _, _) = device_of(&hub, "PC", None).await;
+    let (mut phone, _, _) = device_of(&hub, "Android", None).await;
+    pc.send(json!({"t":"team","op":"space_create","request_id":"c","name":"Project"}))
+        .await;
+    let made = pc.next_of("team_result").await;
+    let space = &made["result"]["space_id"];
+    phone.next_of("space").await;
+    pc.send(json!({"t":"team","op":"space_rename","request_id":"r","space_id":space,"name":"🚀 Launch"}))
+        .await;
+    assert_eq!(pc.next_of("team_result").await["ok"], true);
+    let changed = phone.next_of("space").await;
+    assert_eq!(changed["space"]["name"], "🚀 Launch");
+    assert_eq!(changed["space"]["role"], "owner");
+    pc.send(json!({"t":"team","op":"space_preview","request_id":"p","space_id":space}))
+        .await;
+    let review = pc.next_of("team_result").await;
+    assert_eq!(review["result"]["lists"], 1);
+    pc.send(json!({"t":"team","op":"space_delete","request_id":"d","space_id":space,"name":"🚀 Launch","revision":review["result"]["revision"]})).await;
+    assert_eq!(pc.next_of("team_result").await["ok"], true);
+    assert_eq!(
+        next_where(&mut phone, "member", |m| m["op"] == "delete").await["space_id"],
+        *space
+    );
 }

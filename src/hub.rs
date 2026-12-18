@@ -408,6 +408,11 @@ impl Hub {
     /// The timer's wake-up and the reminders, as the hub starts.
     pub fn start(self: &Arc<Self>) {
         let mut st = self.lock();
+        let pending = logged((|| {
+            let mut q = st.store.connection().prepare("SELECT id FROM pending_file_removal")?;
+            q.query_map([], |r| r.get(0))?.collect()
+        })());
+        self.remove_files(pending);
         if self.is_cloud() {
             // Each person's running timer, so it moves on while none of their devices is connected.
             let running: Vec<String> = logged((|| {
@@ -1069,6 +1074,9 @@ impl Hub {
                 }
                 "team" => {
                     self.team(&st, &device, &message);
+                    if message.get("op").and_then(Value::as_str) == Some("space_delete") {
+                        self.schedule_reminders(&mut st);
+                    }
                     None
                 }
                 "profile" => {
@@ -1132,7 +1140,7 @@ impl Hub {
     }
 
     /// A command from `device` to others; `Some((name, sent))` when the first hub's phone is still to be asked.
-    fn team(&self, st: &State, device: &Device, message: &Object) {
+    fn team(self: &Arc<Self>, st: &State, device: &Device, message: &Object) {
         let Some(request_id) = message
             .get("request_id")
             .and_then(Value::as_str)
@@ -1174,6 +1182,46 @@ impl Hub {
                 Ok(json!({"task_id":task_id,"day":day}))
             }
 
+            "space_preview" => tasks::space_preview(db, &actor, field("space_id")?),
+            "space_rename" => {
+                let space = field("space_id")?;
+                let name = tasks::rename_space(db, &actor, space, field("name")?)?;
+                for person in tasks::members(db, space)? {
+                    if let Some(member) = tasks::member_wire(db, space, &person)? {
+                        self.send_users(
+                            st,
+                            &[person],
+                            &json!({"t":"space","op":"put","space":{"id":space,"name":name,"role":member["role"]}}),
+                        );
+                    }
+                }
+                Ok(json!({"space_id":space}))
+            }
+            "space_delete" => {
+                let space = field("space_id")?;
+                let removed = tasks::delete_space(db, &actor, space, field("name")?, field("revision")?)?;
+                let owners: Vec<_> = removed
+                    .recipients
+                    .iter()
+                    .filter(|(_, scope)| scope == space)
+                    .map(|(p, _)| p.clone())
+                    .collect();
+                for list in &removed.lists {
+                    self.notify_removed_list(st, list, &owners);
+                    self.remove_files(list.attachments.clone());
+                }
+                for (person, scope) in removed.recipients {
+                    if scope != space {
+                        continue;
+                    }
+                    self.send_users(
+                        st,
+                        std::slice::from_ref(&person),
+                        &json!({"t":"member","op":"delete","space_id":scope,"person_id":person}),
+                    );
+                }
+                Ok(json!({"space_id":space}))
+            }
             "space_create" => {
                 let (space, list) = tasks::create_space(db, &actor, field("name")?)?;
                 self.member_put(st, &space, &actor.user_id, true);
@@ -1708,24 +1756,62 @@ impl Hub {
     /// A list (and its tasks) deleted: the space's devices hear of each task and then the list, the reminders move,
     /// and the files of its tasks' attachments are removed.
     pub fn list_deleted(self: &Arc<Self>, st: &mut State, gone: &tasks::DeletedList) {
-        for (task, updated) in &gone.tasks {
-            let told = json!({"t": "task", "op": "delete", "id": task, "updated_ms": updated});
-            self.send_space(st, &gone.space_id, &told);
-        }
-        let told = json!({"t": "list", "op": "delete", "id": gone.id, "updated_ms": gone.updated_ms});
-        self.send_space(st, &gone.space_id, &told);
+        let members = logged(tasks::members(st.store.connection(), &gone.space_id).map_err(db_error));
+        self.notify_removed_list(st, gone, &members);
         self.schedule_reminders(st);
-        if let (false, Some(data)) = (gone.attachments.is_empty(), self.config.data_dir.clone()) {
-            let ids = gone.attachments.clone();
-            tokio::task::spawn_blocking(move || {
-                for id in ids {
-                    let _ = std::fs::remove_file(data.join("attachments").join(id));
-                }
-            });
+        self.remove_files(gone.attachments.clone());
+    }
+
+    fn notify_removed_list(&self, st: &State, gone: &tasks::DeletedList, members: &[String]) {
+        for (task, updated) in &gone.tasks {
+            let told = json!({"t":"task","op":"delete","id":task,"updated_ms":updated});
+            self.send_users(st, members, &told);
+            self.send_users(st, &gone.board_guests, &told);
+        }
+        let told = json!({"t":"list","op":"delete","id":gone.id,"updated_ms":gone.updated_ms});
+        self.send_users(st, members, &told);
+        self.send_users(st, &gone.board_guests, &told);
+        for person in &gone.board_guests {
+            self.send_users(
+                st,
+                std::slice::from_ref(person),
+                &json!({"t":"member","op":"delete","space_id":format!("board:{}",gone.id),"person_id":person}),
+            );
         }
     }
 
-    /// `{"t":"list","op":"delete"}` from a device. It always hears back with `list_result`. A delete that did not
+    fn remove_files(self: &Arc<Self>, ids: Vec<String>) {
+        let Some(data) = self.config.data_dir.clone() else {
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let hub = self.clone();
+        tokio::task::spawn_blocking(move || {
+            for id in ids {
+                if !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                {
+                    if let Err(e) = std::fs::remove_file(data.join("attachments").join(&id))
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::warn!("attachment removal deferred");
+                        continue;
+                    }
+                    let _ = hub
+                        .lock()
+                        .store
+                        .connection()
+                        .execute("DELETE FROM pending_file_removal WHERE id=?", [id]);
+                }
+            }
+        });
+    }
+
+    /// A list deletion from a device. It always hears back with `list_result`. A delete that did not
     /// take (refused, or older than the list's last change) while the list is still there sends the device the
     /// list and its tasks again, so a device that deleted them at once gets them back.
     fn device_list_delete(self: &Arc<Self>, st: &mut State, device: &Device, message: &Object) {

@@ -219,3 +219,62 @@ fn board_migration_preserves_v11_accounts_and_tasks() {
         assert!(tasks::space_invites(db, &owner).unwrap().is_empty());
     }
 }
+#[test]
+fn owner_confirms_current_team_only() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let db = store.connection();
+    let owner = actor(store.first_user().unwrap());
+    let editor = actor(tasks::add_user(db, "Editor").unwrap().0);
+    let own = tasks::spaces(db, &owner.user_id).unwrap()[0].0.clone();
+    assert!(tasks::space_preview(db, &owner, &own).is_err());
+    let (space, list) = tasks::create_space(db, &owner, "Team").unwrap();
+    db.execute(
+        "INSERT INTO space_members VALUES(?,?,'editor')",
+        [&space, &editor.user_id],
+    )
+    .unwrap();
+    let put = serde_json::json!({"id":"team-test","title":"Team task","list_id":list.id,"updated_ms":42});
+    let clock = tasks::Clock::utc();
+    assert!(
+        tasks::device_put(db, &owner.user_id, &clock, put.as_object().unwrap())
+            .unwrap()
+            .is_some()
+    );
+    assert!(tasks::rename_space(db, &editor, &space, "no").is_err());
+    assert_eq!(tasks::rename_space(db, &owner, &space, "🚀 Team").unwrap(), "🚀 Team");
+    let first = tasks::space_preview(db, &owner, &space).unwrap();
+    tasks::create_list(db, &owner, "Second", Some(&space)).unwrap();
+    assert!(tasks::delete_space(db, &owner, &space, "🚀 Team", first["revision"].as_str().unwrap()).is_err());
+    let last = tasks::space_preview(db, &owner, &space).unwrap();
+    assert_eq!(last["lists"], 2);
+    assert_eq!(last["tasks"], 1);
+    let rev = last["revision"].as_str().unwrap();
+    assert!(tasks::delete_space(db, &editor, &space, "🚀 Team", rev).is_err());
+    assert!(tasks::delete_space(db, &owner, &space, "wrong", rev).is_err());
+    let removed = tasks::delete_space(db, &owner, &space, "🚀 Team", rev).unwrap();
+    assert_eq!(removed.recipients.len(), 2);
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM tasks WHERE id='team-test'", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert!(
+        tasks::device_put(db, &owner.user_id, &clock, put.as_object().unwrap())
+            .unwrap()
+            .is_none()
+    );
+    let stale = serde_json::json!({"id":list.id,"name":"Old"});
+    assert!(
+        tasks::device_list_put(db, &owner.user_id, stale.as_object().unwrap())
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !tasks::lists_of(db, &editor.user_id)
+            .unwrap()
+            .iter()
+            .any(|l| l.id == list.id)
+    );
+    assert_eq!(tasks::spaces(db, &owner.user_id).unwrap().len(), 1);
+}

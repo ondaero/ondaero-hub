@@ -256,6 +256,12 @@ async fn act(ws: &mut Ws, others: &[String]) {
     ws.send(json!({"t": "team", "op": "space_create", "request_id": "1", "name": SECRET}))
         .await;
     for (op, extra) in [
+        ("space_preview", json!({"space_id":SECRET})),
+        ("space_rename", json!({"space_id":SECRET,"name":SECRET})),
+        (
+            "space_delete",
+            json!({"space_id":SECRET,"name":SECRET,"revision":SECRET}),
+        ),
         ("plan_list", json!({})),
         ("plan_set", json!({"task_id": task, "day": "2026-12-18"})),
         (
@@ -1828,7 +1834,7 @@ fn every_route_and_message_has_an_isolation_case() {
     let act = &this[this.find("async fn act(").unwrap()..];
     let act = &act[..act.find("\n}\n").unwrap()];
     let said = arms(hub, "pub async fn received(", 16);
-    let ops = arms(hub, "    fn team(&self", 12);
+    let ops = arms(hub, "    fn team(", 12);
     assert!(said.len() > 10 && ops.len() > 10, "{said:?} {ops:?}");
     for kind in said {
         assert!(act.contains(&format!("\"t\": \"{kind}\"")), "act() never says {kind}");

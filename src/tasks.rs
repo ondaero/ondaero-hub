@@ -579,6 +579,89 @@ pub fn create_space(db: &Connection, actor: &Actor, name: &str) -> Result<(Strin
     Ok((space, list))
 }
 
+/// A preview is bound to the owner's exact workspace and its current contents.
+pub fn space_preview(db: &Connection, actor: &Actor, space: &str) -> Result<Value> {
+    owns(db, actor, space)?;
+    if space.starts_with("board:")
+        || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM lists WHERE space_id=? AND is_default=1)",
+            [space],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Err(Error::DefaultList);
+    }
+    let name: String = db.query_row("SELECT name FROM spaces WHERE id=?", [space], |r| r.get(0))?;
+    let mut q=db.prepare("SELECT 'l',id,updated_ms FROM lists WHERE space_id=?1 AND deleted=0
+        UNION ALL SELECT 't',t.id,t.version FROM tasks t JOIN lists l ON t.list_id=l.id WHERE l.space_id=?1 AND t.deleted=0
+        UNION ALL SELECT 'm',user_id,role FROM space_members WHERE space_id=?1
+        UNION ALL SELECT 'c',c.id,c.updated_ms FROM comments c JOIN tasks t ON c.task_id=t.id JOIN lists l ON t.list_id=l.id WHERE l.space_id=?1 AND c.deleted=0
+        UNION ALL SELECT 'a',a.id,0 FROM attachments a JOIN tasks t ON a.task_id=t.id JOIN lists l ON t.list_id=l.id WHERE l.space_id=?1
+        ORDER BY 1,2")?;
+    let mut hash = ring::digest::Context::new(&SHA256);
+    hash.update(json!([space, name, actor.user_id]).to_string().as_bytes());
+    let (mut lists, mut tasks) = (0, 0);
+    let mut rows = q.query([space])?;
+    while let Some(row) = rows.next()? {
+        let kind: String = row.get(0)?;
+        lists += i64::from(kind == "l");
+        tasks += i64::from(kind == "t");
+        let id: String = row.get(1)?;
+        let stamp = if kind == "m" {
+            row.get::<_, String>(2)?
+        } else {
+            row.get::<_, i64>(2)?.to_string()
+        };
+        hash.update(json!([kind, id, stamp]).to_string().as_bytes());
+    }
+    Ok(json!({"space_id":space,"name":name,"lists":lists,"tasks":tasks,"revision":hex::encode(hash.finish().as_ref())}))
+}
+
+pub fn rename_space(db: &Connection, actor: &Actor, space: &str, name: &str) -> Result<String> {
+    space_preview(db, actor, space)?;
+    let name = py::clean(name, LIST_NAME_MAX);
+    if name.is_empty() {
+        return Err(invalid("name", "a name is needed"));
+    }
+    db.execute("UPDATE spaces SET name=? WHERE id=?", params![name, space])?;
+    Ok(name)
+}
+
+pub struct RemovedSpace {
+    pub recipients: Vec<(String, String)>,
+    pub lists: Vec<DeletedList>,
+}
+
+pub fn delete_space(db: &Connection, actor: &Actor, space: &str, name: &str, revision: &str) -> Result<RemovedSpace> {
+    let tx = db.unchecked_transaction()?;
+    let current = space_preview(&tx, actor, space)?;
+    if current["name"] != name || current["revision"] != revision {
+        return Err(invalid("revision", "workspace changed"));
+    }
+    let mut recipients: Vec<_> = members(&tx, space)?
+        .into_iter()
+        .map(|p| (p, space.to_owned()))
+        .collect();
+    let lists = {
+        let mut q = tx.prepare("SELECT id,updated_ms FROM lists WHERE space_id=?")?;
+        q.query_map([space], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut removed = Vec::new();
+    for (id, stamp) in lists {
+        recipients.extend(guests(&tx, &id)?.into_iter().map(|p| (p, format!("board:{id}"))));
+        let gone = erase_list(&tx, &id, space.to_string(), now_ms().max(stamp.saturating_add(1)))?;
+        removed.push(gone);
+    }
+    tx.execute("DELETE FROM person_invites WHERE space_id=?", [space])?;
+    tx.execute("DELETE FROM spaces WHERE id=?", [space])?;
+    tx.commit()?;
+    Ok(RemovedSpace {
+        recipients,
+        lists: removed,
+    })
+}
+
 /// The caller owns `space` (to change who is in it).
 fn owns(db: &Connection, actor: &Actor, space: &str) -> Result<()> {
     let role = readable(db, actor, space, "space")?;
@@ -2636,6 +2719,13 @@ pub fn reminders_after(db: &Connection, after: i64) -> Result<Vec<(i64, Task)>> 
 /// Fields it does not carry stay as they are (a device from before lists keeps a task's list, note and day).
 pub fn device_put(db: &Connection, user: &str, clock: &Clock, put: &Object) -> Result<Option<Changed>> {
     let id = py::cut(&py::text_of(put, "id", ""), 64);
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM retired_objects WHERE kind='task' AND id=?)",
+        [&id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(None);
+    }
     let title = py::clean(&py::text_of(put, "title", ""), TITLE_MAX);
     if id.is_empty() || title.is_empty() {
         return Ok(None);
@@ -2793,6 +2883,13 @@ pub fn device_delete(db: &Connection, user: &str, id: &str, updated: i64) -> Res
 /// first one left; without one (or with something else) they stay as they are.
 pub fn device_list_put(db: &Connection, user: &str, put: &Object) -> Result<Option<ListChanged>> {
     let id = py::cut(&py::text_of(put, "id", ""), 64);
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM retired_objects WHERE kind='list' AND id=?)",
+        [&id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(None);
+    }
     let name = py::clean(&py::text_of(put, "name", ""), LIST_NAME_MAX);
     if id.is_empty() || name.is_empty() {
         return Ok(None);
@@ -2887,10 +2984,11 @@ pub struct DeletedList {
     /// Its tasks that were not deleted yet, with their tombstones' `updated_ms`.
     pub tasks: Vec<(String, i64)>,
     pub attachments: Vec<String>,
+    pub board_guests: Vec<String>,
 }
 
 /// Deletes a list and its tasks (their comments, attachments and personal plan entries too), in one transaction,
-/// leaving tombstones as a task delete does. `None`, and nothing done, if there is no such list for the caller
+/// keeping only retired identifiers. `None`, and nothing done, if there is no such list for the caller
 /// (deleted already, never there, or in a space they are not in: told apart from none of these) or the delete is
 /// not newer than the list's last change. Viewers are forbidden; a person's default list is `Error::DefaultList`.
 pub fn delete_list(db: &Connection, actor: &Actor, id: &str, updated: i64) -> Result<Option<DeletedList>> {
@@ -2921,10 +3019,14 @@ pub fn delete_list(db: &Connection, actor: &Actor, id: &str, updated: i64) -> Re
         return Ok(None);
     }
     let tx = db.unchecked_transaction()?;
-    tx.execute(
-        "UPDATE lists SET deleted = 1, updated_ms = ? WHERE id = ?",
-        params![updated, id],
-    )?;
+    let gone = erase_list(&tx, id, space, updated)?;
+    tx.commit()?;
+    Ok(Some(gone))
+}
+
+fn erase_list(tx: &Connection, id: &str, space: String, updated: i64) -> Result<DeletedList> {
+    let board_guests = guests(tx, id)?;
+    tx.execute("INSERT OR IGNORE INTO pending_file_removal SELECT id FROM attachments WHERE task_id IN (SELECT id FROM tasks WHERE list_id=?)",[id])?;
     let live: Vec<String> = {
         let mut query = tx.prepare("SELECT id FROM tasks WHERE list_id = ? AND deleted = 0")?;
         query
@@ -2953,24 +3055,26 @@ pub fn delete_list(db: &Connection, actor: &Actor, id: &str, updated: i64) -> Re
         "DELETE FROM attachments WHERE task_id IN (SELECT id FROM tasks WHERE list_id = ?)",
         [id],
     )?;
-    tx.execute("UPDATE tasks SET attachments = '[]' WHERE list_id = ?", [id])?;
+    // Offline clients can replay puts. Keep only identifiers, never the deleted content.
     tx.execute(
-        "UPDATE comments SET deleted = 1, updated_ms = ? WHERE deleted = 0
-            AND task_id IN (SELECT id FROM tasks WHERE list_id = ?)",
-        params![updated, id],
-    )?;
-    tx.execute(
-        "DELETE FROM member_task_plan WHERE task_id IN (SELECT id FROM tasks WHERE list_id = ?)",
+        "INSERT OR IGNORE INTO retired_objects SELECT 'task',id FROM tasks WHERE list_id=?",
         [id],
     )?;
-    tx.commit()?;
-    Ok(Some(DeletedList {
+    tx.execute("INSERT OR IGNORE INTO retired_objects VALUES('list',?)", [id])?;
+    tx.execute(
+        "DELETE FROM comments WHERE task_id IN (SELECT id FROM tasks WHERE list_id=?)",
+        [id],
+    )?;
+    tx.execute("DELETE FROM tasks WHERE list_id=?", [id])?;
+    tx.execute("DELETE FROM lists WHERE id=?", [id])?;
+    Ok(DeletedList {
+        board_guests,
         id: id.to_string(),
         space_id: space,
         updated_ms: updated,
         tasks,
         attachments,
-    }))
+    })
 }
 
 // Attachments: files on a task, kept by the hub (the bytes in its data folder, under the attachment's id)
