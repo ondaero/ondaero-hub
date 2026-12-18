@@ -3024,6 +3024,18 @@ pub fn device_put(db: &Connection, user: &str, clock: &Clock, put: &Object) -> R
     Ok(Some(Changed::of(before.as_ref(), task, user)))
 }
 
+/// Deletes a task for everyone who sees it: the space it was in, and when.
+pub fn delete_task(db: &Connection, actor: &Actor, id: &str) -> Result<(String, i64)> {
+    let task = task_to_change(db, actor, id)?;
+    // Newer than any copy a device may still send.
+    let updated = now_ms().max(task.updated_ms + 1);
+    db.execute(
+        "UPDATE tasks SET deleted = 1, updated_ms = ?, version = version + 1 WHERE id = ?",
+        params![updated, id],
+    )?;
+    Ok((task.space_id, updated))
+}
+
 /// A delete from a device of `user`: the space the task was in, if it was deleted.
 pub fn device_delete(db: &Connection, user: &str, id: &str, updated: i64) -> Result<Option<String>> {
     let updated = updated.min(now_ms() + CLOCK_AHEAD_MS);
@@ -3504,8 +3516,9 @@ pub fn token_user(db: &Connection, token: &str) -> Result<Option<(String, String
 
 pub fn tokens(db: &Connection, user: Option<&str>) -> Result<Vec<Value>> {
     let mut query = db.prepare(
-        "SELECT id, user_id, name, scopes, created_ms, last_used_ms, expires_ms, revoked_ms FROM api_tokens \
-         WHERE ?1 IS NULL OR user_id = ?1 ORDER BY created_ms",
+        "SELECT t.id, t.user_id, t.name, t.scopes, t.created_ms, t.last_used_ms, t.expires_ms, t.revoked_ms, d.name \
+         FROM api_tokens t LEFT JOIN devices d ON d.id = t.device_id \
+         WHERE ?1 IS NULL OR t.user_id = ?1 ORDER BY t.created_ms",
     )?;
     let rows = query.query_map([user], |row| {
         Ok(json!({
@@ -3517,9 +3530,20 @@ pub fn tokens(db: &Connection, user: Option<&str>) -> Result<Vec<Value>> {
             "last_used_at": row.get::<_, Option<i64>>(5)?.map(utc),
             "expires_at": row.get::<_, Option<i64>>(6)?.map(utc),
             "revoked_at": row.get::<_, Option<i64>>(7)?.map(utc),
+            "device": row.get::<_, Option<String>>(8)?,
         }))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// How many tokens of `user` work now.
+pub fn live_tokens(db: &Connection, user: &str) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT COUNT(*) FROM api_tokens WHERE user_id = ? AND revoked_ms IS NULL \
+         AND (expires_ms IS NULL OR expires_ms > ?)",
+        params![user, now_ms()],
+        |row| row.get(0),
+    )?)
 }
 
 /// Revokes a token of `user` (any person's when `None`); whether there was one.

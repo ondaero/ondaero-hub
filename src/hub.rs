@@ -1675,9 +1675,7 @@ impl Hub {
             let updated = py::int_or(message, "updated_ms", now_ms());
             let deleted = tasks::device_delete(st.store.connection(), &device.user_id, &task_id, updated);
             if let Some(space) = logged(deleted.map_err(db_error)) {
-                let told = json!({"t": "task", "op": "delete", "id": task_id, "updated_ms": updated});
-                self.send_space(st, &space, &told);
-                self.schedule_reminders(st);
+                self.task_deleted(st, &space, &task_id, updated);
             }
             return;
         }
@@ -1695,6 +1693,13 @@ impl Hub {
     // Tasks changed through the API, MCP or a device
 
     /// Tells the devices of the task's space (and of the space it left) and moves the reminders.
+    /// A task deleted (on a device or over the API): told to everyone who saw it.
+    pub fn task_deleted(self: &Arc<Self>, st: &mut State, space: &str, id: &str, updated: i64) {
+        let told = json!({"t": "task", "op": "delete", "id": id, "updated_ms": updated});
+        self.send_space(st, space, &told);
+        self.schedule_reminders(st);
+    }
+
     pub fn task_changed(self: &Arc<Self>, st: &mut State, changed: &tasks::Changed) {
         let (task, left) = (&changed.task, changed.left_space.as_deref());
         self.send_space(

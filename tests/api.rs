@@ -427,7 +427,7 @@ async fn access_is_checked_on_every_operation() {
             &api,
             "DELETE",
             &format!("/api/v1/tokens/{reader_id}"),
-            &writer,
+            &reader,
             None,
             &[]
         )
@@ -1366,4 +1366,46 @@ async fn an_assistant_sees_how_the_team_is_doing() {
     }
     let (_, denied) = tool(&api, &outsider, "list_tasks", json!({"space_id": space_id})).await;
     assert!(denied);
+}
+
+#[tokio::test]
+async fn a_task_is_deleted_by_those_who_may_change_it() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let api = hub.api();
+    let (write, read, other) = (token(&hub, true), token(&hub, false), stranger(&hub));
+    let made = call(
+        &api,
+        "POST",
+        "/api/v1/tasks",
+        &write,
+        Some(json!({"title": "Gone"})),
+        &[],
+    )
+    .await;
+    let path = format!("/api/v1/tasks/{}", made.json()["task"]["id"].as_str().unwrap());
+    assert_eq!(call(&api, "DELETE", &path, &read, None, &[]).await.status, 403);
+    assert_eq!(call(&api, "DELETE", &path, &other, None, &[]).await.status, 404);
+    assert_eq!(call(&api, "GET", &path, &write, None, &[]).await.status, 200);
+    assert_eq!(call(&api, "DELETE", &path, &write, None, &[]).await.status, 204);
+    assert_eq!(call(&api, "GET", &path, &write, None, &[]).await.status, 404);
+    assert_eq!(call(&api, "DELETE", &path, &write, None, &[]).await.status, 404);
+}
+
+#[tokio::test]
+async fn a_token_revokes_itself_and_no_other() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let api = hub.api();
+    let (one, two) = (token(&hub, true), token(&hub, true));
+    let listed = call(&api, "GET", "/api/v1/tokens", &one, None, &[]).await.json();
+    let ids: Vec<String> = listed["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|kept| kept["id"].as_str().unwrap().to_string())
+        .collect();
+    let path = |id: &str| format!("/api/v1/tokens/{id}");
+    assert_eq!(call(&api, "DELETE", &path(&ids[1]), &one, None, &[]).await.status, 403);
+    assert_eq!(call(&api, "GET", "/api/v1/me", &two, None, &[]).await.status, 200);
+    assert_eq!(call(&api, "DELETE", &path(&ids[0]), &one, None, &[]).await.status, 204);
+    assert_eq!(call(&api, "GET", "/api/v1/me", &one, None, &[]).await.status, 401);
 }

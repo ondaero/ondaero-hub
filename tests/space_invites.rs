@@ -309,3 +309,33 @@ fn stale_workspace_targets_never_fall_back_to_personal_and_creation_rolls_back()
             .any(|t| t.id == "kept" && t.title == "Visible" && t.list_id == list.id)
     );
 }
+
+/// A database of the version that had list views as its last step gets the transfers after it.
+#[test]
+fn a_database_with_list_views_gets_transfers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sync.db");
+    {
+        let store = Store::open(&path).unwrap();
+        store
+            .connection()
+            .execute_batch(
+                "DROP TABLE transfers; DROP TABLE transfer_blocks; ALTER TABLE api_tokens DROP COLUMN device_id; \
+                 PRAGMA user_version = 14;",
+            )
+            .unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    for sql in [
+        "SELECT COUNT(*) FROM transfers",
+        "SELECT COUNT(*) FROM transfer_blocks",
+        "SELECT COUNT(device_id) FROM api_tokens",
+        "SELECT COUNT(*) FROM member_list_layout",
+    ] {
+        assert_eq!(
+            store.connection().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap(),
+            0,
+            "{sql}"
+        );
+    }
+}

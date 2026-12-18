@@ -302,7 +302,10 @@ ondaero-hub users                                     # people; ondaero-hub user
 ondaero-hub user rename <id> NAME                     # a person's name; user email <id> EMAIL ('' removes it)
 ```
 
-A device can also make a token for its own person with `POST /api/v1/tokens`.
+A device can also make a token for its own person with `POST /api/v1/tokens`: the website's Settings and the Windows
+app's Devices page do. It ends when that device is removed or signs out. A person has at most 50 working tokens. `GET
+/api/v1/tokens` lists them with the `device` each was made on; `DELETE /api/v1/tokens/{id}` revokes one, with a
+device's token (an API token may revoke only itself).
 
 ## REST in short
 
@@ -347,8 +350,8 @@ curl -s -X PATCH -H "$T" -H "$J" -H 'If-Match: "4"' $H/tasks/<id> -d '{"assignee
 ```
 
 Dates accept `today` and `tomorrow`. Times are `HH:MM` on the 24-hour clock. A reminder is
-`2026-12-23T10:00` in the hub's time zone, or RFC 3339 with an offset, and must be in the future. A task has no
-delete in this version.
+`2026-12-23T10:00` in the hub's time zone, or RFC 3339 with an offset, and must be in the future.
+`DELETE /tasks/<id>` deletes a task for everyone who sees it and cannot be undone (REST only; assistants have no such tool).
 
 ## MCP
 

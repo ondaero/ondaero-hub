@@ -490,6 +490,14 @@ pub fn set_done(api: &Api, actor: &Actor, id: &str, done: bool) -> Result<Value>
     Ok(written(&changed.task, &api.hub.config.clock, !changed.same))
 }
 
+/// Deletes a task for everyone who sees it.
+pub fn delete_task(api: &Api, actor: &Actor, id: &str) -> Result<()> {
+    let mut st = api.hub.lock();
+    let (space, updated) = tasks::delete_task(st.store.connection(), actor, id)?;
+    api.hub.task_deleted(&mut st, &space, id, updated);
+    Ok(())
+}
+
 pub fn set_my_day(api: &Api, actor: &Actor, id: &str, date: Option<&str>) -> Result<Value> {
     let changed = changing(api, actor, |db, clock| tasks::set_my_day(db, actor, clock, id, date))?;
     Ok(written(&changed.task, &api.hub.config.clock, !changed.same))
@@ -544,6 +552,9 @@ pub fn update_me(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
 }
 
 /// A token for the caller's own person (`write` only if the caller itself writes).
+/// At most this many working tokens per person.
+const TOKENS_MAX: i64 = 50;
+
 pub fn create_token(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
     only(args, &["name", "scopes", "expires_in_days"])?;
     let Some(device) = actor.principal.strip_prefix("device:") else {
@@ -574,6 +585,12 @@ pub fn create_token(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
     let st = api.hub.lock();
     // Made on this device, it stops working when the device is removed.
     let tx = st.store.connection().unchecked_transaction()?;
+    if tasks::live_tokens(&tx, &actor.user_id)? >= TOKENS_MAX {
+        return Err(invalid(
+            "tokens",
+            format!("at most {TOKENS_MAX} working tokens: revoke one first"),
+        ));
+    }
     let (mut shown, token) = tasks::add_token(&tx, &actor.user_id, &name, write, expires)?;
     tx.execute(
         "UPDATE api_tokens SET device_id = ? WHERE id = ?",
@@ -591,8 +608,10 @@ pub fn tokens(api: &Api, actor: &Actor) -> Result<Value> {
 }
 
 pub fn revoke_token(api: &Api, actor: &Actor, id: &str) -> Result<()> {
-    if !actor.write {
-        return Err(Error::Scope);
+    // A token may end itself, never the person's others: those are the devices' to revoke.
+    let own = actor.principal.strip_prefix("token:") == Some(id);
+    if !own && !actor.principal.starts_with("device:") {
+        return Err(Error::Forbidden("other tokens are revoked from a device".into()));
     }
     reading(api, |db, _| {
         if tasks::revoke_token(db, Some(&actor.user_id), id)? {

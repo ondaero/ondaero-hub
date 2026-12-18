@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `DELETE /api/v1/tasks/{id}`. API tokens: at most 50 working ones per person, listed with the device they were made
+  on; an API token may revoke only itself.
 - For assistants: how a team is doing in one answer (MCP `team_overview`, REST `GET /spaces/{space}/overview`), and
   tasks by `space_id`, by `done_from` / `done_to` and of nobody (`assignee=none`).
 - A cloud hub serves MCP at `/mcp`, with an API token made on a device (no OAuth yet); `team_capabilities.mcp` is true.

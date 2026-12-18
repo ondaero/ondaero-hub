@@ -244,7 +244,8 @@
           "422": {"$ref": "#/components/responses/Problem"},
           "428": {"$ref": "#/components/responses/Problem"}
         }
-      }
+      },
+      "delete": {"summary": "Delete the task for everyone who sees it; it cannot be brought back (tasks:write)", "responses": {"204": {"description": "Deleted"}, "403": {"$ref": "#/components/responses/Problem"}, "404": {"$ref": "#/components/responses/Problem"}}}
     },
     "/personal-plan": {"get":{"operationId":"listPersonalPlan","summary":"List only the caller's visible personal My Day selections","responses":{"200":{"description":"Selections and hub date"}}}},
     "/personal-plan/{id}": {"parameters":[{"$ref":"#/components/parameters/id"}],"put":{"operationId":"setPersonalPlan","summary":"Set or clear a selection in the caller's My Day","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"required":["day"],"properties":{"day":{"type":["string","null"],"format":"date"}}}}}},"responses":{"200":{"description":"Selection applied"},"403":{"description":"Write scope required"},"404":{"description":"Task not visible"}}}},
@@ -272,13 +273,13 @@
       "delete": {"summary": "Take its reminder away", "responses": {"200": {"$ref": "#/components/responses/Written"}}}
     },
     "/tokens": {
-      "get": {"summary": "The person's API tokens (never the tokens themselves)", "responses": {"200": {"description": "{tokens}"}}},
+      "get": {"summary": "The person's API tokens (never the tokens themselves)", "responses": {"200": {"description": "{tokens}; device is the name of the device it was made on and ends with"}}},
       "post": {
         "summary": "A new API token for the person (only with a device's token)",
         "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"name": {"type": "string"}, "scopes": {"type": "array", "items": {"type": "string", "enum": ["tasks:read", "tasks:write"]}, "default": ["tasks:read"]}, "expires_in_days": {"type": "integer"}}}}}},
         "responses": {"201": {"description": "The token, shown this once"}, "403": {"$ref": "#/components/responses/Problem"}}
       }
     },
-    "/tokens/{id}": {"parameters": [{"$ref": "#/components/parameters/id"}], "delete": {"summary": "Revoke a token (tasks:write)", "responses": {"204": {"description": "Revoked"}, "404": {"$ref": "#/components/responses/Problem"}}}}
+    "/tokens/{id}": {"parameters": [{"$ref": "#/components/parameters/id"}], "delete": {"summary": "Revoke a token (with a device's token; an API token may revoke only itself)", "responses": {"204": {"description": "Revoked"}, "404": {"$ref": "#/components/responses/Problem"}}}}
   }
 }

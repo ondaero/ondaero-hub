@@ -43,7 +43,10 @@ pub fn routes() -> Router<Arc<Api>> {
         .route("/api/v1/invites/{id}/accept", post(invite_accept))
         .route("/api/v1/invites/{id}", axum::routing::delete(invite_revoke))
         .route("/api/v1/tasks", get(list_tasks).post(create_task))
-        .route("/api/v1/tasks/{id}", get(get_task).patch(update_task))
+        .route(
+            "/api/v1/tasks/{id}",
+            get(get_task).patch(update_task).delete(delete_task),
+        )
         .route("/api/v1/tasks/{id}/comments", get(list_comments).post(add_comment))
         .route("/api/v1/tasks/{id}/complete", post(complete))
         .route("/api/v1/tasks/{id}/reopen", post(reopen))
@@ -369,6 +372,12 @@ async fn update_task(State(api): Shared, headers: HeaderMap, Path(id): Path<Stri
     let patch = ops::patch_of(&args, &[]).map_err(fail(&api))?;
     let value = ops::update_task(&api, &actor, &id, &patch, Some(version)).map_err(fail(&api))?;
     Ok(with_etag(reply(StatusCode::OK, &value), &value))
+}
+
+async fn delete_task(State(api): Shared, headers: HeaderMap, Path(id): Path<String>) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest)?;
+    ops::delete_task(&api, &actor, &id).map_err(fail(&api))?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn complete(State(api): Shared, headers: HeaderMap, Path(id): Path<String>) -> Answer {
