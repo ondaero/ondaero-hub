@@ -427,7 +427,8 @@ this, so a device keeps these features off:
 | `plan_set` | `task_id`, `day` (`YYYY-MM-DD` or `null` to clear) | `{task_id, day}`; also `team_plan_changed` to the person's devices |
 | `space_create` | `name` | `{space_id, list}`: the person owns the new space; `space` and `member` follow |
 | `invite_create` | `space_id`, `person_id`, `role` (`editor` or `viewer`) | the invite `{id, space_id, person_id, invited_by, role, expires_ms, space_name}`; the invitee's devices get `team_invites_changed`. Only space owners, and only people who already share a space with the inviter; anyone else, or no such person, is `not_found` |
-| `invites_list` | — | the person's pending invites |
+| `board_invite_create` | `list_id`, `email` or known contact `person_id`, `role` (`editor` or `viewer`) | Requires `team_capabilities.board_invites` and workspace ownership. Returns `{"status":"processed"}`. Matching accounts receive `team_invites_changed`. Never substitute `invite_create`. |
+| `invites_list` | — | the person's pending invites. Board invitations have a `list_id` and the board title in `space_name`. Accept with `invite_accept` to receive a group scoped to one board (`board:<list_id>`) |
 | `invite_accept` | `invite_id` | `{space_id, joined}` |
 | `invite_revoke` | `invite_id` | `{}` (the space's owners) |
 | `invite_email` | `space_id`, `email`, `role` | `{status: "queued"}` |

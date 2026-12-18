@@ -315,7 +315,7 @@ impl Store {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 11] = [
+const MIGRATIONS: [&str; 12] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -481,6 +481,31 @@ const MIGRATIONS: [&str; 11] = [
     // 11: the language of a person's e-mails (`en`, `ru`), as their app last said; English when it never did.
     // Added by `people_lang`, only if it is not there yet.
     "",
+    // 12: board invitations remain separate from space membership, even on old clients.
+    "
+    CREATE TABLE IF NOT EXISTS board_access (
+        id TEXT PRIMARY KEY,
+        list_id TEXT NOT NULL REFERENCES lists(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        invited_by TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK(role IN ('editor','viewer')),
+        expires_ms INTEGER NOT NULL,
+        accepted INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(list_id,user_id)
+    );
+    CREATE INDEX IF NOT EXISTS board_access_user ON board_access(user_id,accepted);
+    CREATE TRIGGER IF NOT EXISTS board_access_superseded AFTER INSERT ON space_members BEGIN
+        DELETE FROM board_access WHERE user_id=NEW.user_id AND list_id IN
+            (SELECT id FROM lists WHERE space_id=NEW.space_id);
+    END;
+    CREATE VIEW IF NOT EXISTS list_access AS
+        SELECT l.id list_id, l.space_id, m.user_id, m.role
+        FROM lists l JOIN space_members m ON m.space_id=l.space_id WHERE l.deleted=0
+        UNION ALL
+        SELECT l.id, 'board:'||l.id, a.user_id, a.role FROM board_access a
+        JOIN lists l ON l.id=a.list_id WHERE a.accepted=1 AND l.deleted=0
+        AND NOT EXISTS (SELECT 1 FROM space_members m WHERE m.space_id=l.space_id AND m.user_id=a.user_id);
+    ",
 ];
 
 /// How many steps `MIGRATIONS` has: a migrated file's `PRAGMA user_version`.

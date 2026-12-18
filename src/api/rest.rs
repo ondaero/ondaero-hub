@@ -36,6 +36,7 @@ pub fn routes() -> Router<Arc<Api>> {
         )
         .route("/api/v1/personal-plan", get(list_personal_plan))
         .route("/api/v1/personal-plan/{id}", put(set_personal_plan))
+        .route("/api/v1/board-invites", post(board_invite))
         .route("/api/v1/invites", get(invite_list).post(invite_create))
         .route("/api/v1/invites/{id}/accept", post(invite_accept))
         .route("/api/v1/invites/{id}", axum::routing::delete(invite_revoke))
@@ -255,6 +256,14 @@ async fn invite_list(State(api): Shared, headers: HeaderMap) -> Answer {
     Ok(reply(
         StatusCode::OK,
         &ops::invite_list(&api, &actor).map_err(fail(&api))?,
+    ))
+}
+
+async fn board_invite(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest)?;
+    Ok(reply(
+        StatusCode::OK,
+        &ops::board_invite(&api, &actor, &body(&bytes)?).map_err(fail(&api))?,
     ))
 }
 

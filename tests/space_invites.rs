@@ -100,3 +100,122 @@ fn device_list_only_defaults_when_no_space_is_supplied() {
             .is_some()
     );
 }
+
+#[test]
+fn board_guest_is_isolated_and_roles_apply_on_both_transports() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let db = store.connection();
+    let owner = actor(store.first_user().unwrap());
+    let (space, board) = tasks::create_space(db, &owner, "Private team").unwrap();
+    let sibling = tasks::create_list(db, &owner, "Secret", Some(&space)).unwrap();
+    let clock = tasks::Clock::utc();
+    let new = |id: &str| tasks::NewTask {
+        list_id: Some(id.into()),
+        title: "Example".into(),
+        ..Default::default()
+    };
+    let secret = tasks::create_task(db, &owner, &clock, &new(&sibling.id), None)
+        .unwrap()
+        .task;
+    for role in ["viewer", "editor"] {
+        let guest = actor(tasks::add_user(db, role).unwrap().0);
+        let email = format!("{role}@example.org");
+        db.execute("UPDATE users SET email=? WHERE id=?", [&email, &guest.user_id])
+            .unwrap();
+        let invite = |by: &Actor, r: &str| tasks::board_invite(db, by, &board.id, None, Some(&email), r);
+        assert!(invite(&owner, "owner").is_err());
+        assert!(invite(&guest, role).is_err());
+        assert_eq!(invite(&owner, role).unwrap(), Some(guest.user_id.clone()));
+        let task = tasks::create_task(db, &owner, &clock, &new(&board.id), Some(role))
+            .unwrap()
+            .task;
+        assert!(tasks::get_task(db, &guest, &task.id).is_err());
+        let pending = tasks::space_invites(db, &guest).unwrap();
+        assert_eq!(pending[0]["list_id"], board.id);
+        let id = pending[0]["id"].as_str().unwrap();
+        assert!(tasks::accept_space_invite(db, &owner, id).is_err());
+        tasks::accept_space_invite(db, &guest, id).unwrap();
+        assert!(tasks::accept_space_invite(db, &guest, id).is_err());
+        assert!(!tasks::members(db, &space).unwrap().contains(&guest.user_id));
+        let lists = tasks::lists_of(db, &guest.user_id).unwrap();
+        assert!(
+            lists
+                .iter()
+                .any(|l| l.id == board.id && l.space_id == format!("board:{}", board.id))
+        );
+        assert!(!lists.iter().any(|l| l.id == sibling.id));
+        assert!(tasks::get_task(db, &guest, &task.id).is_ok());
+        assert!(tasks::get_task(db, &guest, &secret.id).is_err());
+        assert!(tasks::comments_of(db, &guest.user_id, &secret.id).unwrap().is_none());
+        assert!(tasks::attachment_room(db, &guest.user_id, &secret.id).is_err());
+        assert!(tasks::create_task(db, &guest, &clock, &new(&sibling.id), None).is_err());
+        assert_eq!(
+            tasks::create_task(db, &guest, &clock, &new(&board.id), None).is_ok(),
+            role == "editor"
+        );
+        let put = serde_json::json!({"id":role,"list_id":board.id,"title":"Mobile"});
+        assert_eq!(
+            tasks::device_put(db, &guest.user_id, &clock, put.as_object().unwrap())
+                .unwrap()
+                .is_some(),
+            role == "editor"
+        );
+        let moved = tasks::update_task(
+            db,
+            &owner,
+            &clock,
+            &task.id,
+            &tasks::Patch {
+                list_id: Some(sibling.id.clone()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(moved.left_list.as_ref(), Some(&board.id));
+        assert!(tasks::get_task(db, &guest, &task.id).is_err());
+    }
+}
+
+#[test]
+fn board_migration_preserves_v11_accounts_and_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sync.db");
+    let (owner, task_id) = {
+        let store = Store::open(&path).unwrap();
+        let db = store.connection();
+        let owner = actor(store.first_user().unwrap());
+        let task = tasks::create_task(
+            db,
+            &owner,
+            &tasks::Clock::utc(),
+            &tasks::NewTask {
+                title: "Before upgrade".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap()
+        .task;
+        db.execute("UPDATE users SET lang='ru' WHERE id=?", [&owner.user_id])
+            .unwrap();
+        db.execute_batch("DROP VIEW list_access; DROP TRIGGER board_access_superseded; DROP TABLE board_access; PRAGMA user_version=11;").unwrap();
+        (owner, task.id)
+    };
+    for _ in 0..2 {
+        let store = Store::open(&path).unwrap();
+        let db = store.connection();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(),
+            12
+        );
+        assert_eq!(
+            db.query_row("SELECT lang FROM users WHERE id=?", [&owner.user_id], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "ru"
+        );
+        assert_eq!(tasks::get_task(db, &owner, &task_id).unwrap().title, "Before upgrade");
+        assert!(tasks::space_invites(db, &owner).unwrap().is_empty());
+    }
+}

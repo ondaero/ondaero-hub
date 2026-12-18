@@ -282,6 +282,131 @@ impl Role {
     }
 }
 
+/// Board guests have a virtual navigation group, never a row in space_members.
+fn list_role(db: &Connection, user: &str, list: &str) -> Result<Option<Role>> {
+    Ok(db
+        .query_row(
+            "SELECT role FROM list_access WHERE user_id=? AND list_id=?",
+            [user, list],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|s| Role::of(&s)))
+}
+
+fn write_board(db: &Connection, actor: &Actor, list: &str) -> Result<()> {
+    let r = list_role(db, &actor.user_id, list)?.ok_or(Error::NotFound("list"))?;
+    if !actor.write {
+        return Err(Error::Scope);
+    }
+    if !r.writes() {
+        return Err(Error::Forbidden("read-only board".into()));
+    }
+    Ok(())
+}
+
+pub fn guests(db: &Connection, list: &str) -> Result<Vec<String>> {
+    let mut q = db.prepare("SELECT user_id FROM board_access WHERE list_id=? AND accepted=1")?;
+    Ok(q.query_map([list], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn board_invite(
+    db: &Connection,
+    actor: &Actor,
+    list: &str,
+    person: Option<&str>,
+    email: Option<&str>,
+    access: &str,
+) -> Result<Option<String>> {
+    let board = list_row(db, list)?.ok_or(Error::NotFound("list"))?;
+    owns(db, actor, &board.space_id)?;
+    if board.is_default || is_personal(db, &board.space_id, &actor.user_id)? {
+        return Err(invalid("list_id", "choose a shared board"));
+    }
+    if !matches!(access, "viewer" | "editor") {
+        return Err(invalid("role", "editor or viewer"));
+    }
+    let user = match (person, email) {
+        (Some(id), None) if shares_a_space(db, &actor.user_id, id)? => id.to_owned(),
+        (None, Some(mail)) => {
+            let addr = invite_mail_address(mail).ok_or_else(|| invalid("email", "invalid email"))?;
+            let found = db
+                .query_row("SELECT id FROM users WHERE email=? COLLATE NOCASE", [addr], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?;
+            let Some(id) = found else { return Ok(None) };
+            id
+        }
+        _ => return Err(Error::NotFound("person")),
+    };
+    if list_role(db, &user, list)?.is_some() {
+        return Ok(None);
+    }
+    let id = format!("board:{}", crate::random::id());
+    db.execute(
+        "INSERT INTO board_access(id,list_id,user_id,invited_by,role,expires_ms) VALUES(?,?,?,?,?,?)
+        ON CONFLICT(list_id,user_id) DO UPDATE SET id=excluded.id,invited_by=excluded.invited_by,
+        role=excluded.role,expires_ms=excluded.expires_ms WHERE accepted=0",
+        params![id, list, user, actor.user_id, access, now_ms() + SPACE_INVITE_MS],
+    )?;
+    Ok(Some(user))
+}
+
+fn board_invites(db: &Connection, user: &str) -> Result<Vec<Value>> {
+    let mut q = db.prepare(
+        "SELECT a.id,a.list_id,l.name,a.role,a.expires_ms FROM board_access a
+        JOIN lists l ON l.id=a.list_id JOIN space_members m ON m.space_id=l.space_id AND m.user_id=a.invited_by
+        WHERE m.role='owner' AND l.deleted=0 AND a.user_id=? AND a.accepted=0 AND a.expires_ms>?",
+    )?;
+    Ok(q.query_map(params![user, now_ms()], |r| {
+        Ok(json!({
+            "id":r.get::<_,String>(0)?,"list_id":r.get::<_,String>(1)?,"space_name":r.get::<_,String>(2)?,
+            "role":r.get::<_,String>(3)?,"expires_ms":r.get::<_,i64>(4)?
+        }))
+    })?
+    .collect::<rusqlite::Result<_>>()?)
+}
+
+fn accept_board(db: &Connection, actor: &Actor, id: &str) -> Result<(String, bool)> {
+    let tx = db.unchecked_transaction()?;
+    let list = board_invites(&tx, &actor.user_id)?
+        .into_iter()
+        .find(|v| v["id"] == id)
+        .and_then(|v| v["list_id"].as_str().map(str::to_owned))
+        .ok_or(Error::NotFound("invite"))?;
+    if list_role(&tx, &actor.user_id, &list)?.is_some() {
+        return Err(Error::NotFound("invite"));
+    }
+    tx.execute(
+        "UPDATE board_access SET accepted=1 WHERE id=? AND user_id=?",
+        params![id, actor.user_id],
+    )?;
+    tx.commit()?;
+    Ok((format!("board:{list}"), true))
+}
+
+pub fn board_for_event(db: &Connection, event: &Value) -> Result<Option<String>> {
+    match event["t"].as_str() {
+        Some("list") => Ok(event["list"]["id"]
+            .as_str()
+            .or_else(|| event["id"].as_str())
+            .map(str::to_owned)),
+        Some("task" | "comment") => {
+            let id = event["task"]["id"]
+                .as_str()
+                .or_else(|| event["comment"]["task_id"].as_str())
+                .or_else(|| event["task_id"].as_str())
+                .or_else(|| event["id"].as_str());
+            let Some(id) = id else { return Ok(None) };
+            Ok(db
+                .query_row("SELECT list_id FROM tasks WHERE id=?", [id], |r| r.get(0))
+                .optional()?)
+        }
+        _ => Ok(None),
+    }
+}
+
 fn role(db: &Connection, user: &str, space: &str) -> Result<Option<Role>> {
     Ok(db
         .query_row(
@@ -319,11 +444,24 @@ pub fn spaces(db: &Connection, user: &str) -> Result<Vec<(String, String, Role)>
     let rows = query.query_map([user], |row| {
         Ok((row.get(0)?, row.get(1)?, Role::of(&row.get::<_, String>(2)?)))
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut result: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
+    let mut guest=db.prepare("SELECT a.space_id,l.name,a.role FROM list_access a JOIN lists l ON a.list_id=l.id WHERE a.user_id=? AND a.space_id LIKE 'board:%'")?;
+    result.extend(
+        guest
+            .query_map([user], |r| {
+                Ok((r.get(0)?, r.get(1)?, Role::of(&r.get::<_, String>(2)?)))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+    );
+    Ok(result)
 }
 
 /// The users of a space: whom its tasks are told to.
 pub fn members(db: &Connection, space: &str) -> Result<Vec<String>> {
+    if let Some(list) = space.strip_prefix("board:") {
+        let mut q = db.prepare("SELECT user_id FROM list_access WHERE list_id=?")?;
+        return Ok(q.query_map([list], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?);
+    }
     let mut query = db.prepare("SELECT user_id FROM space_members WHERE space_id = ?")?;
     Ok(query
         .query_map([space], |row| row.get(0))?
@@ -381,8 +519,8 @@ pub fn users(db: &Connection) -> Result<Vec<Value>> {
 pub fn member_wire(db: &Connection, space: &str, person: &str) -> Result<Option<Value>> {
     Ok(db
         .query_row(
-            "SELECT u.name, m.role FROM space_members m JOIN users u ON u.id = m.user_id \
-             WHERE m.space_id = ? AND m.user_id = ?",
+            "SELECT u.name,m.role FROM list_access m JOIN users u ON u.id=m.user_id WHERE 'board:'||m.list_id=?1 AND m.user_id=?2 UNION ALL SELECT u.name, m.role FROM space_members m JOIN users u ON u.id = m.user_id \
+             WHERE m.space_id = ?1 AND m.user_id = ?2",
             [space, person],
             |row| {
                 Ok(
@@ -404,7 +542,13 @@ pub fn team_of(db: &Connection, user: &str) -> Result<Value> {
             members.extend(member_wire(db, space, &person)?);
         }
     }
+    let mut q = db.prepare("SELECT a.list_id,a.user_id FROM board_access a JOIN lists l ON l.id=a.list_id JOIN space_members m ON m.space_id=l.space_id WHERE a.accepted=1 AND m.user_id=? AND l.deleted=0")?;
+    for row in q.query_map([user], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (list, guest) = row?;
+        members.extend(member_wire(db, &format!("board:{list}"), &guest)?);
+    }
     Ok(json!({
+        "board_invites":true,
         "me": me_wire(db, user)?,
         "spaces": spaces.iter().map(|(id, name, role)| json!({"id": id, "name": name, "role": role.name()}))
             .collect::<Vec<_>>(),
@@ -546,15 +690,20 @@ pub fn space_invites(db: &Connection, actor: &Actor) -> Result<Vec<Value>> {
          JOIN space_members m ON m.space_id=i.space_id AND m.user_id=i.invited_by AND m.role='owner'
          WHERE i.person_id=? AND i.expires_ms>? ORDER BY i.expires_ms, i.id",
     )?;
-    Ok(query
+    let mut pending: Vec<_> = query
         .query_map(params![actor.user_id, now_ms()], space_invite_wire)?
-        .collect::<rusqlite::Result<_>>()?)
+        .collect::<rusqlite::Result<_>>()?;
+    pending.extend(board_invites(db, &actor.user_id)?);
+    Ok(pending)
 }
 
 /// Consume a live invitation atomically; never overwrite a role assigned since issuance.
 pub fn accept_space_invite(db: &Connection, actor: &Actor, id: &str) -> Result<(String, bool)> {
     if !actor.write {
         return Err(Error::Scope);
+    }
+    if id.starts_with("board:") {
+        return accept_board(db, actor, id);
     }
     let tx = db.unchecked_transaction()?;
     let (space, new_role): (String, String) = tx
@@ -579,6 +728,19 @@ pub fn accept_space_invite(db: &Connection, actor: &Actor, id: &str) -> Result<(
 
 /// Revoke a pending invitation as a current owner.
 pub fn revoke_space_invite(db: &Connection, actor: &Actor, id: &str) -> Result<()> {
+    if id.starts_with("board:") {
+        let space: String = db
+            .query_row(
+                "SELECT l.space_id FROM board_access a JOIN lists l ON a.list_id=l.id WHERE a.id=? AND a.accepted=0",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::NotFound("invite"))?;
+        owns(db, actor, &space)?;
+        db.execute("DELETE FROM board_access WHERE id=?", [id])?;
+        return Ok(());
+    }
     let space: String = db
         .query_row("SELECT space_id FROM space_invites WHERE id=?", [id], |row| row.get(0))
         .optional()?
@@ -1229,7 +1391,7 @@ pub fn update_list(
     columns: Option<&Value>,
 ) -> Result<ListChanged> {
     let mut list = list_row(db, id)?.ok_or(Error::NotFound("list"))?;
-    writable(db, actor, &list.space_id, "list")?;
+    write_board(db, actor, &list.id)?;
     if let Some(name) = name {
         let name = py::clean(name, LIST_NAME_MAX);
         if name.is_empty() {
@@ -1264,10 +1426,16 @@ fn list_row(db: &Connection, id: &str) -> Result<Option<List>> {
 /// The lists a person sees, space by space.
 pub fn lists_of(db: &Connection, user: &str) -> Result<Vec<List>> {
     let mut query = db.prepare(
-        "SELECT l.* FROM lists l JOIN space_members m ON m.space_id = l.space_id JOIN spaces s ON s.id = l.space_id \
+        "SELECT l.*,m.space_id AS visible_space FROM lists l JOIN list_access m ON m.list_id=l.id JOIN spaces s ON s.id = l.space_id \
          WHERE m.user_id = ? AND l.deleted = 0 ORDER BY s.created_ms, s.rowid, l.position, l.created_ms, l.rowid",
     )?;
-    Ok(query.query_map([user], list_of)?.collect::<rusqlite::Result<_>>()?)
+    Ok(query
+        .query_map([user], |r| {
+            let mut l = list_of(r)?;
+            l.space_id = r.get("visible_space")?;
+            Ok(l)
+        })?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// Where a task goes when no list is named: the first list of the first space the person owns.
@@ -1613,7 +1781,7 @@ impl Task {
 pub fn get_task(db: &Connection, actor: &Actor, id: &str) -> Result<Task> {
     match task_row(db, id)? {
         Some((task, false)) => {
-            readable(db, actor, &task.space_id, "task")?;
+            list_role(db, &actor.user_id, &task.list_id)?.ok_or(Error::NotFound("task"))?;
             Ok(task)
         }
         _ => Err(Error::NotFound("task")),
@@ -1630,7 +1798,7 @@ pub fn personal_plan(db: &Connection, actor: &Actor) -> Result<Vec<(String, Stri
                      AND NOT EXISTS (SELECT 1 FROM space_members o
                          WHERE o.space_id=t.space_id AND o.user_id<>m.user_id)
                 THEN t.plan_day ELSE NULL END AS day
-            FROM tasks t JOIN space_members m ON m.space_id=t.space_id AND m.user_id=?
+            FROM tasks t JOIN list_access m ON m.list_id=t.list_id AND m.user_id=?
             LEFT JOIN member_task_plan p ON p.task_id=t.id AND p.person_id=m.user_id
             WHERE t.deleted=0
          ) SELECT id, day FROM own WHERE day IS NOT NULL ORDER BY day,id",
@@ -1659,7 +1827,7 @@ pub fn set_personal_plan(db: &Connection, actor: &Actor, task_id: &str, day: Opt
 
 fn task_to_change(db: &Connection, actor: &Actor, id: &str) -> Result<Task> {
     let task = get_task(db, actor, id)?;
-    writable(db, actor, &task.space_id, "task")?;
+    write_board(db, actor, &task.list_id)?;
     Ok(task)
 }
 
@@ -1670,10 +1838,16 @@ pub fn tasks_of(db: &Connection, user: &str) -> Result<Vec<Task>> {
         [now_ms() - TOMBSTONE_MS],
     )?;
     let mut query = db.prepare(
-        "SELECT t.* FROM tasks t JOIN space_members m ON m.space_id = t.space_id \
+        "SELECT t.*,m.space_id AS visible_space FROM tasks t JOIN list_access m ON m.list_id=t.list_id \
          WHERE m.user_id = ? AND t.deleted = 0 ORDER BY t.created_ms, t.rowid",
     )?;
-    Ok(query.query_map([user], task_of)?.collect::<rusqlite::Result<_>>()?)
+    Ok(query
+        .query_map([user], |r| {
+            let mut t = task_of(r)?;
+            t.space_id = r.get("visible_space")?;
+            Ok(t)
+        })?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 // Finding tasks
@@ -1761,7 +1935,7 @@ pub fn list_tasks(db: &Connection, actor: &Actor, clock: &Clock, query: &Query) 
     };
     if let Some(list) = &query.list_id {
         let found = list_row(db, list)?.ok_or(Error::NotFound("list"))?;
-        readable(db, actor, &found.space_id, "list")?;
+        list_role(db, &actor.user_id, &found.id)?.ok_or(Error::NotFound("list"))?;
     }
     let text = query
         .text
@@ -1928,6 +2102,7 @@ pub fn create_task(db: &Connection, actor: &Actor, clock: &Clock, new: &NewTask,
                 return Err(Error::KeyReused);
             }
             if let Ok(task) = get_task(db, actor, &task_id) {
+                write_board(db, actor, &task.list_id)?;
                 return Ok(Created { task, replayed: true });
             }
         }
@@ -1948,7 +2123,7 @@ pub fn create_task(db: &Connection, actor: &Actor, clock: &Clock, new: &NewTask,
             default_list(db, &actor.user_id)?
         }
     };
-    writable(db, actor, &list.space_id, "list")?;
+    write_board(db, actor, &list.id)?;
     let column_id = new
         .column_id
         .as_deref()
@@ -1975,7 +2150,7 @@ pub fn create_task(db: &Connection, actor: &Actor, clock: &Clock, new: &NewTask,
         note,
         created_ms: now,
         updated_ms: now,
-        list_id: list.id,
+        list_id: list.id.clone(),
         space_id: list.space_id.clone(),
         created_by: actor.user_id.clone(),
         plan_day,
@@ -1991,7 +2166,7 @@ pub fn create_task(db: &Connection, actor: &Actor, clock: &Clock, new: &NewTask,
             .transpose()?
             .unwrap_or_default(),
         assignees: match &new.assignees {
-            Some(value) => assignees_field(db, &list.space_id, value)?,
+            Some(value) => assignees_field(db, &list.id, value)?,
             None => Vec::new(),
         },
         column_id,
@@ -2085,6 +2260,7 @@ pub struct Changed {
     pub same: bool,
     /// Its list moved it to another space: the devices of the old one are told it is gone there.
     pub left_space: Option<String>,
+    pub left_list: Option<String>,
     /// People newly assigned to it: their devices get a note.
     pub assigned: Vec<String>,
     /// Who changed it.
@@ -2104,6 +2280,7 @@ impl Changed {
             .cloned()
             .collect();
         Changed {
+            left_list: before.filter(|b| b.list_id != task.list_id).map(|b| b.list_id.clone()),
             task,
             same: false,
             left_space,
@@ -2120,17 +2297,20 @@ fn finish(db: &Connection, actor: &Actor, before: &Task, mut task: Task) -> Resu
         changed.assigned.clear();
         return Ok(changed);
     }
-    task.assignees = keep_assignees(db, &task.space_id, &task.assignees)?;
+    task.assignees = keep_assignees(db, &task.list_id, &task.assignees)?;
     task.touched();
     save(db, &task)?;
     Ok(Changed::of(Some(before), task, &actor.user_id))
 }
 
-/// Of `people`, those who may change tasks in `space` (each once, at most `ASSIGNEES_MAX`).
-fn keep_assignees(db: &Connection, space: &str, people: &[String]) -> Result<Vec<String>> {
+/// Of `people`, those who may change tasks in `list` (each once, at most `ASSIGNEES_MAX`).
+fn keep_assignees(db: &Connection, list: &str, people: &[String]) -> Result<Vec<String>> {
     let mut kept: Vec<String> = Vec::new();
     for person in people {
-        if kept.len() < ASSIGNEES_MAX && !kept.contains(person) && role(db, person, space)?.is_some_and(Role::writes) {
+        if kept.len() < ASSIGNEES_MAX
+            && !kept.contains(person)
+            && list_role(db, person, list)?.is_some_and(Role::writes)
+        {
             kept.push(person.clone());
         }
     }
@@ -2193,13 +2373,13 @@ fn subtasks_field(value: &Value) -> Result<Vec<Value>> {
 }
 
 /// People to assign, each of whom must be able to change tasks in `space`.
-fn assignees_field(db: &Connection, space: &str, value: &Value) -> Result<Vec<String>> {
+fn assignees_field(db: &Connection, list: &str, value: &Value) -> Result<Vec<String>> {
     let people = person_ids(value).ok_or_else(|| invalid("assignee_ids", "a list of person ids, or null"))?;
-    let kept = keep_assignees(db, space, &people)?;
+    let kept = keep_assignees(db, list, &people)?;
     match people.iter().find(|person| !kept.contains(person)) {
         Some(person) if kept.len() < ASSIGNEES_MAX => Err(invalid(
             "assignee_ids",
-            format!("{person} is not a person who may change tasks in this space"),
+            format!("{person} is not a person who may change tasks in this list"),
         )),
         Some(_) => Err(invalid("assignee_ids", format!("at most {ASSIGNEES_MAX}"))),
         None => Ok(kept),
@@ -2238,7 +2418,7 @@ pub fn update_task(
     }
     if let Some(list_id) = &patch.list_id {
         let list = list_row(db, list_id)?.ok_or(Error::NotFound("list"))?;
-        writable(db, actor, &list.space_id, "list")?;
+        write_board(db, actor, &list.id)?;
         task.list_id = list.id;
         task.space_id = list.space_id;
         if task.list_id != before.list_id {
@@ -2290,7 +2470,7 @@ pub fn update_task(
         task.subtasks = subtasks_field(subtasks)?;
     }
     if let Some(assignees) = &patch.assignees {
-        task.assignees = assignees_field(db, &task.space_id, assignees)?;
+        task.assignees = assignees_field(db, &task.list_id, assignees)?;
     }
     match &patch.column_id {
         Change::Keep => {}
@@ -2407,7 +2587,7 @@ pub fn reminded(
 /// Whom a task's reminder rings for: its assignees; with none, whoever set the reminder (for a reminder at the due
 /// time: whoever made the task); if they have left the space, all its people.
 pub fn reminded_people(db: &Connection, task: &Task) -> Result<Vec<String>> {
-    let members = members(db, &task.space_id)?;
+    let members = members(db, &format!("board:{}", task.list_id))?;
     let assigned: Vec<String> = task
         .assignees
         .iter()
@@ -2470,7 +2650,7 @@ pub fn device_put(db: &Connection, user: &str, clock: &Clock, put: &Object) -> R
     let before = match task_row(db, &id)? {
         Some((task, _)) => {
             // Someone else's task (or one this person only views): not theirs to change, and not told why.
-            if role(db, user, &task.space_id)?.is_none_or(|role| !role.writes()) {
+            if list_role(db, user, &task.list_id)?.is_none_or(|role| !role.writes()) {
                 return Ok(None);
             }
             if task.updated_ms >= updated {
@@ -2510,8 +2690,10 @@ pub fn device_put(db: &Connection, user: &str, clock: &Clock, put: &Object) -> R
     if let Some(Value::String(list_id)) = put.get("list_id")
         && *list_id != task.list_id
         && let Some(list) = list_row(db, list_id)?
-        && writable(db, &actor, &list.space_id, "list").is_ok()
     {
+        if write_board(db, &actor, &list.id).is_err() {
+            return Ok(None);
+        }
         task.list_id = list.id;
         task.space_id = list.space_id;
         // Its column was one of the old list's.
@@ -2581,7 +2763,7 @@ pub fn device_put(db: &Connection, user: &str, clock: &Clock, put: &Object) -> R
         task.assignees = people;
     }
     // Those who may not change tasks here (any more) are dropped without a word.
-    task.assignees = keep_assignees(db, &task.space_id, &task.assignees)?;
+    task.assignees = keep_assignees(db, &task.list_id, &task.assignees)?;
     task.version += 1;
     task.updated_ms = updated;
     save(db, &task)?;
@@ -2594,7 +2776,7 @@ pub fn device_delete(db: &Connection, user: &str, id: &str, updated: i64) -> Res
     let Some((task, _)) = task_row(db, id)? else {
         return Ok(None);
     };
-    if role(db, user, &task.space_id)?.is_none_or(|role| !role.writes()) || task.updated_ms >= updated {
+    if list_role(db, user, &task.list_id)?.is_none_or(|role| !role.writes()) || task.updated_ms >= updated {
         return Ok(None);
     }
     db.execute(
@@ -2628,11 +2810,13 @@ pub fn device_list_put(db: &Connection, user: &str, put: &Object) -> Result<Opti
     if let Some((mut list, gone)) = kept {
         // Someone else's list, one only viewed, a deleted one, or an older change: dropped, and not told why.
         if gone
-            || !writes(&list.space_id)?
+            || !list_role(db, user, &list.id)?.is_some_and(Role::writes)
             || list.updated_ms >= updated
-            || put
-                .get("space_id")
-                .is_some_and(|space| !space.is_null() && space.as_str() != Some(list.space_id.as_str()))
+            || put.get("space_id").is_some_and(|space| {
+                !space.is_null()
+                    && space.as_str() != Some(list.space_id.as_str())
+                    && space.as_str() != Some(&format!("board:{}", list.id))
+            })
         {
             return Ok(None);
         }
@@ -2804,7 +2988,7 @@ pub fn attachment_room(db: &Connection, user: &str, task_id: &str) -> Result<u64
 /// As `attachment_room`, with the hub's pool `hub_total` (a cloud hub counts each account's storage instead).
 pub fn attachment_room_in(db: &Connection, user: &str, task_id: &str, hub_total: u64) -> Result<u64> {
     let task = get_task(db, &device_actor(user), task_id)?;
-    if !role(db, user, &task.space_id)?.is_some_and(Role::writes) {
+    if !list_role(db, user, &task.list_id)?.is_some_and(Role::writes) {
         return Err(Error::Forbidden("you only view this task's space".into()));
     }
     let sum = |sql: &str, key: &str| -> Result<u64> {

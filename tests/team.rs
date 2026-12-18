@@ -692,7 +692,7 @@ async fn the_welcome_tells_what_the_hub_offers_this_device() {
         let (_ws, welcome, _) = device_of(&hub, "Device", who).await;
         assert_eq!(
             welcome["team_capabilities"],
-            json!({"team": true, "personal_plan": true, "list_delete": true, "board_columns": true, "profile": true,
+            json!({"team": true, "personal_plan": true, "list_delete": true, "board_columns": true, "board_invites":true, "profile": true,
                    "person_invites": true, "invite_email": false, "assistant_chat": false})
         );
     }
@@ -891,5 +891,89 @@ async fn next_where(ws: &mut Ws, kind: &str, check: impl Fn(&Value) -> bool) -> 
         if check(&message) {
             return message;
         }
+    }
+}
+
+#[tokio::test]
+async fn board_invites_cross_rest_and_device_boundaries() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let api = hub.api();
+    let owner = token(&hub, None);
+    let bob = person(&hub, "Bob");
+    let guest = token(&hub, Some(&bob));
+    let mail = "bob@example.org";
+    tasks::set_profile(hub.hub.lock().store.connection(), &bob, None, Some(mail)).unwrap();
+    let (mut phone, _, _) = device_of(&hub, "Phone", Some(&bob)).await;
+    let (mut pc, _, _) = device_of(&hub, "Desktop", None).await;
+    let space = call(&api, "POST", "/api/v1/spaces", &owner, Some(json!({"name":"First"})))
+        .await
+        .json();
+    let list = &space["list"]["id"];
+    let second = call(
+        &api,
+        "POST",
+        "/api/v1/lists",
+        &owner,
+        Some(json!({"space_id":space["id"],"name":"Second"})),
+    )
+    .await
+    .json();
+    assert!(second["id"].is_string());
+    let reply = call(
+        &api,
+        "POST",
+        "/api/v1/board-invites",
+        &owner,
+        Some(json!({"list_id":list,"email":mail,"role":"viewer"})),
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    phone.next_of("team_invites_changed").await;
+    phone
+        .send(json!({"t":"team","op":"invites_list","request_id":"get"}))
+        .await;
+    let inbox = phone.next_of("team_result").await;
+    assert_eq!(inbox["result"][0]["list_id"], *list);
+    phone
+        .send(json!({"t":"team","op":"invite_accept","invite_id":inbox["result"][0]["id"],"request_id":"accept"}))
+        .await;
+    let visible = phone.next_of("list").await;
+    assert_eq!(visible["list"]["id"], *list);
+    assert_eq!(phone.next_of("team_result").await["result"]["joined"], true);
+    for id in [&second["id"], list] {
+        assert!(
+            call(
+                &api,
+                "POST",
+                "/api/v1/tasks",
+                &owner,
+                Some(json!({"list_id":id,"title":"New"}))
+            )
+            .await
+            .status
+                < 300
+        );
+    }
+    let update = phone.next_of("task").await;
+    let path = format!("/api/v1/tasks/{}", update["task"]["id"].as_str().unwrap());
+    let detail = call(&api, "GET", &path, &guest, None).await.json();
+    assert_eq!(detail["space_id"], update["task"]["space_id"]);
+    assert_eq!(update["task"]["list_id"], *list);
+    assert_eq!(update["task"]["space_id"], format!("board:{}", list.as_str().unwrap()));
+    pc.send(json!({"t":"team","op":"board_invite_create","email":mail,"role":"editor","list_id":second["id"],"request_id":"second"})).await;
+    assert_eq!(pc.next_of("team_result").await["result"]["status"], "processed");
+    let inbox = call(&api, "GET", "/api/v1/invites", &guest, None).await.json();
+    let id = inbox["invites"][0]["id"].as_str().unwrap().replace(':', "%3A");
+    let accepted = call(&api, "POST", &format!("/api/v1/invites/{id}/accept"), &guest, None).await;
+    assert_eq!(accepted.status, 200, "{}", accepted.text());
+    let lists = call(&api, "GET", "/api/v1/lists", &guest, None).await.json();
+    for (id, role) in [(list, "viewer"), (&second["id"], "editor")] {
+        assert!(
+            lists["lists"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|l| l["id"] == *id && l["role"] == role)
+        );
     }
 }

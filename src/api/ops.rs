@@ -17,12 +17,27 @@ fn reading<T>(api: &Api, work: impl FnOnce(&Connection, &Clock) -> Result<T>) ->
 }
 
 /// A change under the hub's lock; the devices of the task's space hear of it before the lock goes.
-fn changing(api: &Api, work: impl FnOnce(&Connection, &Clock) -> Result<Changed>) -> Result<Changed> {
+fn visible_space(db: &Connection, actor: &Actor, list: &str) -> Result<String> {
+    Ok(db.query_row(
+        "SELECT space_id FROM list_access WHERE list_id=? AND user_id=?",
+        [list, &actor.user_id],
+        |row| row.get(0),
+    )?)
+}
+
+fn changing(api: &Api, actor: &Actor, work: impl FnOnce(&Connection, &Clock) -> Result<Changed>) -> Result<Changed> {
     let mut st = api.hub.lock();
-    let changed = work(st.store.connection(), &api.hub.config.clock)?;
+    let mut changed = match work(st.store.connection(), &api.hub.config.clock) {
+        Err(Error::Conflict(mut task)) => {
+            task.space_id = visible_space(st.store.connection(), actor, &task.list_id)?;
+            return Err(Error::Conflict(task));
+        }
+        result => result?,
+    };
     if !changed.same {
         api.hub.task_changed(&mut st, &changed);
     }
+    changed.task.space_id = visible_space(st.store.connection(), actor, &changed.task.list_id)?;
     Ok(changed)
 }
 
@@ -103,7 +118,9 @@ pub fn update_list(api: &Api, actor: &Actor, id: &str, args: &Object) -> Result<
     let changed = tasks::update_list(st.store.connection(), actor, id, name.as_deref(), args.get("columns"))?;
     api.hub.list_put(&st, &changed);
     let list = &changed.list;
-    Ok(json!({"id": list.id, "name": list.name, "space_id": list.space_id, "columns": list.columns_wire()}))
+    Ok(
+        json!({"id": list.id, "name": list.name, "space_id": visible_space(st.store.connection(),actor,&list.id)?, "columns": list.columns_wire()}),
+    )
 }
 
 /// Deletes a list and its tasks; nothing to do (already gone, or not the caller's to see) is fine too.
@@ -184,6 +201,22 @@ pub fn set_personal_plan(api: &Api, actor: &Actor, id: &str, args: &Object) -> R
 }
 pub fn invite_list(api: &Api, actor: &Actor) -> Result<Value> {
     reading(api, |db, _| Ok(json!({"invites": tasks::space_invites(db, actor)?})))
+}
+
+pub fn board_invite(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
+    only(args, &["list_id", "person_id", "email", "role"])?;
+    let st = api.hub.lock();
+    if let Some(person) = tasks::board_invite(
+        st.store.connection(),
+        actor,
+        &required(args, "list_id")?,
+        text(args, "person_id")?.as_deref(),
+        text(args, "email")?.as_deref(),
+        &required(args, "role")?,
+    )? {
+        api.hub.send_users(&st, &[person], &json!({"t":"team_invites_changed"}));
+    }
+    Ok(json!({"status":"processed"}))
 }
 
 pub fn invite_create(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
@@ -289,7 +322,8 @@ pub fn list_tasks(api: &Api, actor: &Actor, query: &Query) -> Result<Value> {
 
 pub fn get_task(api: &Api, actor: &Actor, id: &str) -> Result<(Value, i64)> {
     reading(api, |db, clock| {
-        let task = tasks::get_task(db, actor, id)?;
+        let mut task = tasks::get_task(db, actor, id)?;
+        task.space_id = visible_space(db, actor, &task.list_id)?;
         Ok((task.api(clock), task.version))
     })
 }
@@ -339,11 +373,12 @@ pub fn create_task(api: &Api, actor: &Actor, args: &Object, key: Option<&str>) -
         assignees: args.get("assignee_ids").cloned(),
         column_id: text(args, "column_id")?,
     };
-    let created = tasks::create_task(db, actor, &clock, &new, key)?;
+    let mut created = tasks::create_task(db, actor, &clock, &new, key)?;
     if !created.replayed {
         api.hub
             .task_changed(&mut st, &tasks::Changed::of(None, created.task.clone(), &actor.user_id));
     }
+    created.task.space_id = visible_space(st.store.connection(), actor, &created.task.list_id)?;
     Ok((written(&created.task, &clock, !created.replayed), created.replayed))
 }
 
@@ -396,24 +431,26 @@ pub fn patch_of(args: &Object, extra: &[&str]) -> Result<Patch> {
 }
 
 pub fn update_task(api: &Api, actor: &Actor, id: &str, patch: &Patch, version: Option<i64>) -> Result<Value> {
-    let changed = changing(api, |db, clock| {
+    let changed = changing(api, actor, |db, clock| {
         tasks::update_task(db, actor, clock, id, patch, version)
     })?;
     Ok(written(&changed.task, &api.hub.config.clock, !changed.same))
 }
 
 pub fn set_done(api: &Api, actor: &Actor, id: &str, done: bool) -> Result<Value> {
-    let changed = changing(api, |db, _| tasks::set_done(db, actor, id, done))?;
+    let changed = changing(api, actor, |db, _| tasks::set_done(db, actor, id, done))?;
     Ok(written(&changed.task, &api.hub.config.clock, !changed.same))
 }
 
 pub fn set_my_day(api: &Api, actor: &Actor, id: &str, date: Option<&str>) -> Result<Value> {
-    let changed = changing(api, |db, clock| tasks::set_my_day(db, actor, clock, id, date))?;
+    let changed = changing(api, actor, |db, clock| tasks::set_my_day(db, actor, clock, id, date))?;
     Ok(written(&changed.task, &api.hub.config.clock, !changed.same))
 }
 
 pub fn set_reminder(api: &Api, actor: &Actor, id: &str, at: Option<&str>, repeat: &Change<String>) -> Result<Value> {
-    let changed = changing(api, |db, clock| tasks::set_reminder(db, actor, clock, id, at, repeat))?;
+    let changed = changing(api, actor, |db, clock| {
+        tasks::set_reminder(db, actor, clock, id, at, repeat)
+    })?;
     Ok(written(&changed.task, &api.hub.config.clock, !changed.same))
 }
 

@@ -116,6 +116,7 @@ async fn connected(hub: Arc<Hub>, device_id: String, host: Option<String>, socke
                 "personal_plan": true,
                 "list_delete": true,
                 "board_columns": true,
+                "board_invites": true,
                 "profile": true,
                 "person_invites": !hub.is_cloud(),
                 "invite_email": hub.invite_email_available(),

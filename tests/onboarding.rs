@@ -116,7 +116,7 @@ fn migration_9_gives_people_an_email_on_a_database_with_data() {
         let db = store.connection();
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
         assert_eq!(version, SCHEMA_VERSION, "{fixture}");
-        assert_eq!(SCHEMA_VERSION, 11);
+        assert_eq!(SCHEMA_VERSION, 12);
         let user = store.first_user().unwrap();
         let tasks_before = tasks::tasks_of(db, &user).unwrap().len();
         assert_eq!(tasks::me_wire(db, &user).unwrap()["email"], Value::Null);

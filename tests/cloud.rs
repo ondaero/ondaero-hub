@@ -77,9 +77,9 @@ fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         };
         let store = Store::open(&path).unwrap();
         let db = store.connection();
-        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 11);
+        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 12);
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 11, "{fixture}");
+        assert_eq!(version, 12, "{fixture}");
         let users = columns(db, "users");
         for column in [
             "id",
@@ -133,7 +133,7 @@ fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         let store = Store::open(&path).unwrap();
         let db = store.connection();
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         assert_eq!(count_in(db, "person_state"), 1);
         assert_eq!(count_in(db, "devices"), devices_before);
     }
@@ -266,6 +266,10 @@ async fn act(ws: &mut Ws, others: &[String]) {
         (
             "invite_create",
             json!({"space_id": SECRET, "person_id": SECRET, "role": "editor"}),
+        ),
+        (
+            "board_invite_create",
+            json!({"list_id": SECRET,"email":"guest@example.org","role":"editor"}),
         ),
         ("invites_list", json!({})),
         ("invite_accept", json!({"invite_id": SECRET})),
@@ -1661,7 +1665,7 @@ enum Case {
     SelfHost,
 }
 
-const CASES: [(&str, Case); 45] = [
+const CASES: [(&str, Case); 46] = [
     ("/healthz", Case::Open),
     ("/v1/info", Case::Open),
     ("/v1/app", Case::Open),
@@ -1676,6 +1680,7 @@ const CASES: [(&str, Case); 45] = [
     ("/api/v1/people", Case::Own),
     ("/api/v1/spaces", Case::Own),
     ("/api/v1/personal-plan", Case::Own),
+    ("/api/v1/board-invites", Case::Probe),
     ("/api/v1/invites", Case::Own),
     ("/api/v1/tasks", Case::Own),
     ("/api/v1/tokens", Case::Own),
@@ -1864,6 +1869,7 @@ async fn no_route_reaches_another_account() {
         match path.rsplit('/').next().unwrap() {
             "{device_id}" | "{id}" if path.contains("lists") || path.contains("devices") => json!({"name": "taken"}),
             "{person}" => json!({"role": "viewer"}),
+            "board-invites" => json!({"list_id":list,"role":"viewer","email":"guest@example.org"}),
             "my-day" => json!({"date": "2026-12-18"}),
             "reminder" => json!({"at": "2026-12-19T10:00:00Z"}),
             "comments" => json!({"text": "taken"}),

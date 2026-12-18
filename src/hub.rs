@@ -1188,6 +1188,19 @@ impl Hub {
                 Ok(json!({"space_id":space,"joined":joined}))
             }
 
+            "board_invite_create" => {
+                if let Some(user) = tasks::board_invite(
+                    db,
+                    &actor,
+                    field("list_id")?,
+                    message.get("person_id").and_then(Value::as_str),
+                    message.get("email").and_then(Value::as_str),
+                    field("role")?,
+                )? {
+                    self.send_users(st, &[user], &json!({"t":"team_invites_changed"}));
+                }
+                Ok(json!({"status":"processed"}))
+            }
             "invite_create" => {
                 let person = field("person_id")?;
                 let invite = tasks::create_space_invite(db, &actor, field("space_id")?, person, field("role")?)?;
@@ -1608,6 +1621,19 @@ impl Hub {
                 .collect();
             self.send_users(st, &users, &gone);
         }
+        if let Some(old) = &changed.left_list {
+            let db = st.store.connection();
+            let current = logged(tasks::members(db, &format!("board:{}", task.list_id)).map_err(db_error));
+            let lost: Vec<_> = logged(tasks::guests(db, old).map_err(db_error))
+                .into_iter()
+                .filter(|p| !current.contains(p))
+                .collect();
+            self.send_users(
+                st,
+                &lost,
+                &json!({"t":"task","op":"delete","id":task.id,"updated_ms":task.updated_ms}),
+            );
+        }
         if !changed.assigned.is_empty() {
             let db = st.store.connection();
             let by = logged(tasks::user_name(db, &changed.by).map_err(db_error)).unwrap_or_default();
@@ -1800,8 +1826,23 @@ impl Hub {
 
     /// `message` to the devices of the people in `space`: how many sockets it went to.
     pub fn send_space(&self, st: &State, space: &str, message: &Value) -> usize {
-        let users = logged(tasks::members(st.store.connection(), space).map_err(db_error));
-        self.send_users(st, &users, message)
+        let db = st.store.connection();
+        let users = logged(tasks::members(db, space).map_err(db_error));
+        let sent = self.send_users(st, &users, message);
+        let Some(list) = logged(tasks::board_for_event(db, message).map_err(db_error)) else {
+            return sent;
+        };
+        let guests = logged(tasks::guests(db, &list).map_err(db_error));
+        if guests.is_empty() {
+            return sent;
+        }
+        let mut scoped = message.clone();
+        for field in ["task", "list"] {
+            if scoped[field].is_object() {
+                scoped[field]["space_id"] = json!(format!("board:{list}"))
+            }
+        }
+        sent + self.send_users(st, &guests, &scoped)
     }
 
     pub fn send_users(&self, st: &State, users: &[String], message: &Value) -> usize {
