@@ -13,6 +13,7 @@
 pub mod admin;
 pub mod agents;
 pub mod api;
+pub mod calendar;
 pub mod config;
 pub mod db;
 pub mod discovery;
@@ -78,6 +79,7 @@ pub async fn serve(config: config::Config) -> Result<(), String> {
             phone_url: config.phone_url.clone(),
             clock: tasks::Clock::new(&config.time_zone)?,
             cloud: config.cloud.clone(),
+            calendar: config.calendars()?,
         },
     )
     .await
@@ -155,6 +157,7 @@ async fn start_work(hub: &Arc<hub::Hub>) -> Result<(), String> {
     hub.start().await.map_err(|error| format!("the database: {error}"))?;
     tokio::spawn(http::clean_often(Arc::clone(hub)));
     tokio::spawn(transfers::sweep(Arc::clone(hub)));
+    tokio::spawn(calendar::keep(Arc::clone(hub)));
     Ok(())
 }
 
@@ -232,6 +235,7 @@ async fn serve_cloud(
             phone_url: None,
             clock: tasks::Clock::new(&config.time_zone)?,
             cloud: Some(cloud.clone()),
+            calendar: config.calendars()?,
         },
     )
     .await

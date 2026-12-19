@@ -126,6 +126,18 @@ pub struct Config {
     /// `/metrics`, `/livez` and `/readyz` for the operator's monitoring (`ONDAERO_HUB_METRICS_PORT`; 0, off).
     pub metrics_port: Option<u16>,
     pub metrics_bind: IpAddr,
+    pub calendars: Calendars,
+}
+
+/// Connected calendars (`calendar`).
+#[derive(Clone, Debug)]
+pub struct Calendars {
+    /// The key accounts' passwords are kept under (`ONDAERO_HUB_SECRETS_KEY`); empty: one in the data folder.
+    key: String,
+    /// Calendar servers on the hub's own network, and plain http (`ONDAERO_HUB_CALENDAR_PRIVATE`).
+    pub private: bool,
+    /// The OAuth client for Google Calendar (`ONDAERO_HUB_GOOGLE_CLIENT_ID`, `_SECRET`); none: no Google sign-in.
+    pub google: Option<crate::calendar::google::App>,
 }
 
 #[derive(Clone, Debug)]
@@ -278,7 +290,38 @@ fn s3(source: Source) -> Result<Option<S3Config>, String> {
     Ok(Some(config))
 }
 
+fn calendars(source: Source, mode: Mode, cloud: Option<&Cloud>) -> Result<Calendars, String> {
+    let client = setting_in(source, "GOOGLE_CLIENT_ID", "");
+    let client_secret = secret(source, "GOOGLE_CLIENT_SECRET")?;
+    // The web app's page, which hands the answer on with the person's own token.
+    let page = cloud.map(|cloud| format!("{}/app/calendar/google", cloud.app_url));
+    let redirect = setting_in(source, "GOOGLE_REDIRECT", &page.unwrap_or_default());
+    let google = match (client.is_empty(), client_secret.is_empty()) {
+        (true, true) => None,
+        (false, false) if !redirect.is_empty() => {
+            Some(crate::calendar::google::App::new(&client, &client_secret, &redirect))
+        }
+        (false, false) => return Err("Google Calendar needs ONDAERO_HUB_GOOGLE_REDIRECT, the app's page".into()),
+        _ => return Err("ONDAERO_HUB_GOOGLE_CLIENT_ID and ONDAERO_HUB_GOOGLE_CLIENT_SECRET go together".into()),
+    };
+    let private = setting_in(source, "CALENDAR_PRIVATE", if mode == Mode::Cloud { "0" } else { "1" });
+    Ok(Calendars {
+        key: secret(source, "SECRETS_KEY")?,
+        private: private == "1",
+        google,
+    })
+}
+
 impl Config {
+    /// What the hub's calendars need; makes the key the first time.
+    pub fn calendars(&self) -> Result<crate::calendar::Settings, String> {
+        Ok(crate::calendar::Settings {
+            safe: crate::calendar::Safe::of(&self.calendars.key, &self.data_dir)?,
+            private: self.calendars.private,
+            google: self.calendars.google.clone(),
+        })
+    }
+
     pub fn from_env() -> Result<Config, String> {
         Config::from_source(&|key| std::env::var(key).ok())
     }
@@ -412,6 +455,7 @@ impl Config {
                 })
             }
         };
+        let calendars = calendars(source, mode, cloud.as_ref())?;
         Ok(Config {
             mode,
             force_mode: false,
@@ -454,6 +498,7 @@ impl Config {
             metrics_bind: setting("METRICS_BIND", "127.0.0.1")
                 .parse()
                 .map_err(|_| "ONDAERO_HUB_METRICS_BIND is not an address".to_string())?,
+            calendars,
         })
     }
 }

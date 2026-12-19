@@ -794,6 +794,7 @@ async fn mcp_follows_the_transport_rules() {
             "update_list",
             "list_lists",
             "list_tasks",
+            "list_tags",
             "list_people",
             "list_personal_plan",
             "set_personal_plan",
@@ -826,7 +827,14 @@ async fn mcp_follows_the_transport_rules() {
             "update_task_preview",
             "create_subtasks",
             "update_subtask",
-            "confirm_preview"
+            "confirm_preview",
+            "cancel_preview",
+            "get_connected_calendars",
+            "get_events_for_date_range",
+            "get_calendar_event",
+            "create_calendar_events",
+            "update_calendar_events_preview",
+            "delete_calendar_events_preview"
         ]
     );
     // The current one: discover, and headers that must say what the body says.

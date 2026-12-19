@@ -86,6 +86,7 @@ pub struct HubConfig {
     pub clock: tasks::Clock,
     /// Cloud mode (`None`: self-hosted): its address, sign-up and limits.
     pub cloud: Option<crate::config::Cloud>,
+    pub calendar: crate::calendar::Settings,
 }
 
 pub use crate::live::Outgoing;
@@ -293,6 +294,7 @@ pub struct Hub {
     pub mails_queued: AtomicU64,
     pub mails_refused: AtomicU64,
     hosted_assistant: std::sync::OnceLock<crate::hosted_openai::Hosted>,
+    pub calendar: crate::calendar::Service,
 }
 
 /// A database error is logged and the work goes on, as far as it can.
@@ -408,6 +410,7 @@ impl Hub {
             disabled,
         };
         let hub = Arc::new(Hub {
+            calendar: crate::calendar::Service::new(config.calendar.clone()),
             config,
             database,
             storage,

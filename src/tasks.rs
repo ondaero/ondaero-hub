@@ -241,6 +241,8 @@ pub struct Actor {
     pub limited: bool,
     /// The token lets it change things (`tasks:write`), not only read.
     pub write: bool,
+    /// What it changes waits for the person's approval in their own app (`api::approval`).
+    pub approval: bool,
     /// Its own id (`device:…`, `token:…`, `oauth:…`): an idempotency key is one caller's.
     pub principal: String,
 }
@@ -253,6 +255,7 @@ impl Actor {
             eyes: user_id.into(),
             limited: false,
             write,
+            approval: false,
             principal: principal.into(),
         }
     }
@@ -278,12 +281,20 @@ pub enum Error {
     DefaultList,
     /// The e-mail is another person's.
     EmailTaken,
+    /// A connected calendar's provider did not do it.
+    Calendar(crate::calendar::Trouble),
     Db(crate::db::Error),
 }
 
 impl From<crate::db::Error> for Error {
     fn from(error: crate::db::Error) -> Error {
         Error::Db(error)
+    }
+}
+
+impl From<crate::calendar::Trouble> for Error {
+    fn from(trouble: crate::calendar::Trouble) -> Error {
+        Error::Calendar(trouble)
     }
 }
 
@@ -2623,6 +2634,7 @@ pub async fn forget_old(db: &mut Db) -> Result<()> {
         db.execute(query, [before]).await?;
     }
     crate::agents::forget_old(db).await?;
+    crate::api::forget_old_approvals(db).await?;
     forget_mailed_invites(db).await
 }
 
@@ -3177,6 +3189,40 @@ async fn keep_assignees(db: &mut Db, list: &str, people: &[String]) -> Result<Ve
 
 /// Tags as kept: trimmed, at most `TAG_MAX` characters, none empty or twice (letter case aside), at most
 /// `TAGS_MAX`. Null: none. Not a list: `None`.
+/// Each tag on the tasks `eyes` see, with how many open and done tasks have it, letter case aside.
+pub async fn tags_seen(db: &mut Db, eyes: &str, space: Option<&str>) -> Result<Vec<Value>> {
+    let query = format!(
+        "SELECT t.tags, t.done, a.space_id FROM tasks t JOIN {} a ON a.list_id = t.list_id AND a.user_id = ? \
+         WHERE t.deleted = 0 AND t.tags IS NOT NULL AND t.tags <> '[]'",
+        crate::agents::lists_view(eyes)
+    );
+    let rows = db
+        .query_map(&query, [eyes], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)? != 0,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .await?;
+    let rows = rows
+        .into_iter()
+        .filter(|(_, _, home)| space.is_none_or(|space| space == home));
+    let mut counts: indexmap::IndexMap<String, (String, i64, i64)> = indexmap::IndexMap::new();
+    for (tags, done, _) in rows {
+        for tag in serde_json::from_str::<Vec<String>>(&tags).unwrap_or_default() {
+            let entry = counts.entry(tag.to_lowercase()).or_insert((tag, 0, 0));
+            if done { entry.2 += 1 } else { entry.1 += 1 }
+        }
+    }
+    let mut out: Vec<_> = counts.into_values().collect();
+    out.sort_by(|a, b| (b.1 + b.2).cmp(&(a.1 + a.2)).then_with(|| a.0.cmp(&b.0)));
+    Ok(out
+        .into_iter()
+        .map(|(name, open, done)| json!({"name": name, "open": open, "done": done}))
+        .collect())
+}
+
 pub fn clean_tags(value: &Value) -> Option<Vec<String>> {
     let items = match value {
         Value::Null => return Some(Vec::new()),

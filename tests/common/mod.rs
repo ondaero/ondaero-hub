@@ -94,6 +94,7 @@ impl TestHub {
                 phone_url: None,
                 clock: ondaero_hub::tasks::Clock::utc(),
                 cloud: Some(cloud),
+                calendar: calendars(),
             },
         )
         .await
@@ -134,6 +135,7 @@ impl TestHub {
                 phone_url: None,
                 clock: ondaero_hub::tasks::Clock::utc(),
                 cloud,
+                calendar: calendars(),
             },
         )
         .await
@@ -777,5 +779,22 @@ impl Ws {
                 return code;
             }
         }
+    }
+}
+
+/// Where the tests' Google is, if one of them has it: set before the hub starts.
+pub static GOOGLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Calendar servers of the tests are on this computer.
+fn calendars() -> ondaero_hub::calendar::Settings {
+    let page = "https://app.test/calendar/google";
+    let mut google = ondaero_hub::calendar::google::App::new("client", "client secret", page);
+    let base = GOOGLE.get().map_or("http://127.0.0.1:9", String::as_str);
+    google.token = format!("{base}/token");
+    google.api = base.to_string();
+    ondaero_hub::calendar::Settings {
+        safe: ondaero_hub::calendar::Safe::new([7; 32]),
+        private: true,
+        google: Some(google),
     }
 }

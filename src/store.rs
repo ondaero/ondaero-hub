@@ -881,6 +881,7 @@ const MIGRATIONS: [&str; 20] = [
         address TEXT NOT NULL,
         username TEXT NOT NULL DEFAULT '',
         secret TEXT NOT NULL DEFAULT '',
+        emails TEXT NOT NULL DEFAULT '[]',
         invites INTEGER NOT NULL DEFAULT 0,
         state TEXT NOT NULL DEFAULT 'ok' CHECK(state IN ('ok','sign_in','failing')),
         synced_ms INTEGER,

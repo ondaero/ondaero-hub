@@ -16,10 +16,13 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
+use crate::calendar::Trouble;
 use crate::hub::Hub;
 use crate::joining::Window;
 use crate::tasks::{self, Actor};
 
+mod approval;
+mod calendar;
 mod fetch;
 mod integrations;
 mod mcp;
@@ -29,7 +32,8 @@ mod planning;
 mod rest;
 mod team;
 
-pub(crate) use fetch::connector as tls_connector;
+pub(crate) use approval::forget_old as forget_old_approvals;
+pub(crate) use fetch::{connector as tls_connector, public as is_public};
 
 /// A request body is at most this big.
 pub const BODY_MAX: usize = 256 * 1024;
@@ -44,7 +48,6 @@ pub struct Api {
     pub oauth: Mutex<oauth::Memory>,
     /// How often each integration asks, and deletes.
     limits: Mutex<Limits>,
-    previews: Mutex<planning::Previews>,
 }
 
 /// An integration's requests a minute, and the tasks it may delete in an hour: one gone wrong neither floods the hub
@@ -71,7 +74,6 @@ impl Api {
             public_url,
             origins,
             oauth: Mutex::new(oauth::Memory::default()),
-            previews: Mutex::default(),
             limits: Mutex::new(Limits {
                 calls: Window::new(CALLS_A_MINUTE, 60),
                 deletes: Window::new(DELETES_AN_HOUR, 3600),
@@ -170,7 +172,11 @@ pub async fn actor(api: &Api, headers: &HeaderMap, door: Door) -> Result<Actor, 
     } else {
         None
     };
-    if let Some(found) = found {
+    if let Some(mut found) = found {
+        if found.approval && door == Door::Rest {
+            // What needs the person's approval is asked over MCP, which keeps it for them; REST has no way around.
+            found.write = false;
+        }
         if !api.hub.lock().disabled.contains(&found.user_id) {
             if !api.limits().calls.take(&found.eyes) {
                 return Err(Problem::new(
@@ -235,7 +241,8 @@ impl Problem {
         let mut problem = Problem::new(
             StatusCode::FORBIDDEN,
             "insufficient_scope",
-            "this token only reads: changes need a token given tasks:write",
+            "this token only reads (changes need tasks:write), or the person approves its changes themselves: then ask \
+             over MCP",
         );
         problem.challenge = Some(format!(
             "Bearer error=\"insufficient_scope\", scope=\"{} {}\", resource_metadata=\"{}\"",
@@ -273,6 +280,18 @@ impl Problem {
                 );
                 problem.body["error"]["field"] = json!("email");
                 problem
+            }
+            tasks::Error::Calendar(trouble) => {
+                let (status, code) = match trouble {
+                    Trouble::Changed => (StatusCode::CONFLICT, "calendar_conflict"),
+                    Trouble::Gone => (StatusCode::NOT_FOUND, "not_found"),
+                    Trouble::Denied => (StatusCode::FORBIDDEN, "forbidden"),
+                    Trouble::SignIn => (StatusCode::CONFLICT, "calendar_sign_in"),
+                    Trouble::Address(_) | Trouble::Away | Trouble::Strange(_) => {
+                        (StatusCode::BAD_GATEWAY, "calendar_unavailable")
+                    }
+                };
+                Problem::new(status, code, trouble.text())
             }
             tasks::Error::DefaultList => Problem::new(
                 StatusCode::UNPROCESSABLE_ENTITY,

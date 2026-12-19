@@ -87,6 +87,10 @@ pub struct Grants {
     pub all_spaces: bool,
     pub create_spaces: bool,
     pub given: Vec<Grant>,
+    /// The person's connected calendars: `read`, `write`, or none.
+    pub calendar: Option<String>,
+    /// Its changes wait for the person's approval.
+    pub approval: bool,
 }
 
 impl Grants {
@@ -95,7 +99,7 @@ impl Grants {
         Grants {
             all_spaces: true,
             create_spaces: true,
-            given: Vec::new(),
+            ..Grants::default()
         }
     }
 
@@ -103,6 +107,8 @@ impl Grants {
         json!({
             "all_spaces": self.all_spaces,
             "create_spaces": self.create_spaces,
+            "calendar": self.calendar,
+            "approval": self.approval,
             "spaces": self.given.iter().map(|grant| json!({
                 "space_id": grant.space_id,
                 "list_id": (!grant.list_id.is_empty()).then_some(&grant.list_id),
@@ -139,6 +145,11 @@ pub async fn grants_of(db: &mut Db, person: &str, args: &Object) -> Result<Grant
         all_spaces: flag(args, "all_spaces")?,
         create_spaces: flag(args, "create_spaces")?,
         given: Vec::new(),
+        calendar: match args.get("calendar") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(access_word(value, "calendar")?),
+        },
+        approval: flag(args, "approval")?,
     };
     if given.is_empty() {
         return Ok(grants);
@@ -219,7 +230,7 @@ pub struct NewIntegration<'a> {
 pub async fn add(tx: &mut Db, new: &NewIntegration<'_>, grants: &Grants) -> Result<()> {
     tx.execute(
         "INSERT INTO integrations (id, eyes, user_id, kind, client_id, name, access, all_spaces, create_spaces, \
-         created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         calendar, approval, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![
             new.id,
             format!("{VIA}{}", new.id),
@@ -230,6 +241,8 @@ pub async fn add(tx: &mut Db, new: &NewIntegration<'_>, grants: &Grants) -> Resu
             new.access,
             i64::from(grants.all_spaces),
             i64::from(grants.create_spaces),
+            grants.calendar.as_deref().unwrap_or("off"),
+            i64::from(grants.approval),
             now_ms()
         ],
     )
@@ -240,15 +253,15 @@ pub async fn add(tx: &mut Db, new: &NewIntegration<'_>, grants: &Grants) -> Resu
 /// Who asks with a token of the integration `id`; `None` once it is revoked. Its last use is written at most once a
 /// minute.
 pub async fn caller(db: &mut Db, id: &str, write: bool, principal: String) -> Result<Option<Actor>> {
-    let found: Option<(String, String, Option<i64>)> = db
+    let found: Option<(String, String, Option<i64>, i64)> = db
         .query_row(
-            "SELECT user_id, access, last_used_ms FROM integrations WHERE id = ? AND revoked_ms IS NULL",
+            "SELECT user_id, access, last_used_ms, approval FROM integrations WHERE id = ? AND revoked_ms IS NULL",
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .await
         .optional()?;
-    let Some((user_id, access, last_used)) = found else {
+    let Some((user_id, access, last_used, approval)) = found else {
         return Ok(None);
     };
     let now = now_ms();
@@ -264,6 +277,7 @@ pub async fn caller(db: &mut Db, id: &str, write: bool, principal: String) -> Re
         eyes: format!("{VIA}{id}"),
         limited: access != "full",
         write: write && access != "read",
+        approval: approval != 0,
         principal,
     }))
 }
@@ -302,8 +316,8 @@ pub async fn integrations(db: &mut Db, person: &str) -> Result<Vec<Value>> {
     let now = now_ms();
     let query = "SELECT i.id, i.kind, i.client_id, i.name, i.access, i.all_spaces, i.create_spaces, i.created_ms, \
              i.last_used_ms, t.expires_ms, \
-             (SELECT MAX(o.expires_ms) FROM oauth_tokens o WHERE o.integration_id = i.id AND o.used_ms IS NULL) \
-         FROM integrations i LEFT JOIN api_tokens t ON t.id = i.id \
+             (SELECT MAX(o.expires_ms) FROM oauth_tokens o WHERE o.integration_id = i.id AND o.used_ms IS NULL), \
+             i.calendar, i.approval FROM integrations i LEFT JOIN api_tokens t ON t.id = i.id \
          WHERE i.user_id = ? AND i.revoked_ms IS NULL ORDER BY i.created_ms DESC, i.id";
     Ok(db
         .query_map(query, [person], |row| {
@@ -322,6 +336,8 @@ pub async fn integrations(db: &mut Db, person: &str) -> Result<Vec<Value>> {
                 "access": row.get::<_, String>(4)?,
                 "all_spaces": row.get::<_, i64>(5)? != 0,
                 "create_spaces": row.get::<_, i64>(6)? != 0,
+                "calendar": row.get::<_, String>(11)?,
+                "approval": row.get::<_, i64>(12)? != 0,
                 "created_at": tasks::utc(row.get(7)?),
                 "last_used_at": row.get::<_, Option<i64>>(8)?.map(tasks::utc),
                 "expires_at": expires.map(tasks::utc),
@@ -366,7 +382,29 @@ pub async fn update(db: &mut Db, actor: &Actor, id: &str, args: &Object) -> Resu
         true => Some(grants_of(db, &actor.user_id, args).await?),
         false => None,
     };
+    let calendar = match args.get("calendar") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(access_word(value, "calendar")?),
+    };
+    let approval = args
+        .contains_key("approval")
+        .then(|| flag(args, "approval"))
+        .transpose()?;
     let mut tx = db.begin().await?;
+    if let Some(calendar) = calendar {
+        tx.execute(
+            "UPDATE integrations SET calendar = ? WHERE id = ?",
+            [calendar.as_str(), id],
+        )
+        .await?;
+    }
+    if let Some(approval) = approval {
+        tx.execute(
+            "UPDATE integrations SET approval = ? WHERE id = ?",
+            params![i64::from(approval), id],
+        )
+        .await?;
+    }
     if let Some(name) = name {
         tx.execute("UPDATE integrations SET name = ? WHERE id = ?", [name.as_str(), id])
             .await?;

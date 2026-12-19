@@ -236,6 +236,25 @@ async fn full(path: &Path) -> Vec<String> {
              VALUES ('r', ?, 'passed', 'x', ?, 1)",
             params![last, anna],
         ),
+        (
+            "INSERT INTO calendar_accounts (id, user_id, provider, name, address, secret, synced_ms, created_ms) \
+             VALUES ('ca', ?, 'caldav', 'Календарь', 'https://dav.test/', 'sealed', 1, 1)",
+            params![anna],
+        ),
+        (
+            "INSERT INTO calendars (id, account_id, user_id, remote, name, writable) VALUES ('cc', 'ca', ?, '/c', 'Work', 1)",
+            params![anna],
+        ),
+        (
+            "INSERT INTO calendar_events (id, calendar_id, remote, title, start_ms, end_ms, attendees) \
+             VALUES ('ce', 'cc', '/c/e', 'Встреча', 1, ?, '[{\"email\":\"a@b.test\"}]')",
+            params![later],
+        ),
+        (
+            "INSERT INTO pending_changes (id, integration_id, user_id, principal, tool, args, changes, fingerprint, \
+             by_person, created_ms, expires_ms) VALUES ('pc', 'g', ?, 'p', 'create_task', '{}', '[]', 'f', 1, 1, ?)",
+            params![anna, later],
+        ),
     ] {
         db.execute(query, args).await.unwrap();
     }

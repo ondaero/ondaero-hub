@@ -1,20 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! MCP planning operations. The hub's nested transactions are savepoints. Only the
 //! outer commit publishes a batch, and only then do we notify devices.
-use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
-use super::Api;
 use super::ops::{self, integer, only, required, text};
+use super::{Api, approval};
 use crate::db::Db;
 use crate::py::Object;
 use crate::tasks::{self, Actor, Changed, Clock, Error, Result, invalid};
 use crate::{agents, random, work};
 
 pub const MAX: usize = 25;
-const LIFETIME: Duration = Duration::from_secs(300);
 
 fn items<'a>(args: &'a Object, key: &str) -> Result<Vec<&'a Object>> {
     only(args, &[key])?;
@@ -156,86 +154,33 @@ pub async fn subtasks(api: &Api, actor: &Actor, name: &str, args: &Object) -> Re
     ops::update_task(api, actor, &id, &patch, Some(expected)).await
 }
 
-struct Pending {
-    principal: String,
-    eyes: String,
-    at: Instant,
-    args: Object,
-    fingerprint: Vec<u8>,
-}
-
-#[derive(Default)]
-pub(super) struct Previews(HashMap<String, Pending>);
-
-impl Previews {
-    fn prune(&mut self) {
-        self.0.retain(|_, p| p.at.elapsed() < LIFETIME);
-    }
-}
+pub const PREVIEW: &str = "update_task_preview";
 
 pub async fn preview(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
-    change(api, actor, args, None).await
+    let changes = edit(api, actor, args, None).await?;
+    approval::propose(api, actor, PREVIEW, args, changes).await
 }
 
-pub async fn confirm(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
-    only(args, &["preview_id", "confirmed"])?;
-    if ops::boolean(args, "confirmed")? != Some(true) {
-        return Err(invalid("confirmed", "ask the user to confirm the preview first"));
-    }
-    let id = required(args, "preview_id")?;
-    let pending = {
-        let mut previews = api.previews.lock().unwrap_or_else(|e| e.into_inner());
-        previews.prune();
-        match previews.0.entry(id) {
-            std::collections::hash_map::Entry::Occupied(entry)
-                if entry.get().principal == actor.principal && entry.get().eyes == actor.eyes =>
-            {
-                entry.remove()
-            }
-            _ => return Err(Error::NotFound("preview")),
-        }
-    };
-    change(api, actor, &pending.args, Some(&pending.fingerprint)).await
-}
+/// Whether the changes are still those that were shown.
+type Same<'a> = &'a (dyn Fn(&[Value]) -> Result<()> + Sync);
 
-async fn change(api: &Api, actor: &Actor, args: &Object, expected: Option<&[u8]>) -> Result<Value> {
+/// The edits of several tasks: what they change. Without `same` nothing is kept of them.
+pub async fn edit(api: &Api, actor: &Actor, args: &Object, same: Option<Same<'_>>) -> Result<Vec<Value>> {
     let mut db = api.hub.db().await?;
     let clock = &tasks::clock_of(&mut db, &api.hub.config.clock, &actor.user_id).await?;
     let mut tx = db.begin().await?;
     let mut notify = Vec::new();
     let changes = edit_tasks(&mut tx, actor, clock, args, &mut notify).await?;
-    let fingerprint = ring::digest::digest(
-        &ring::digest::SHA256,
-        &serde_json::to_vec(&changes).expect("JSON values"),
-    );
-    if let Some(expected) = expected {
-        if expected != fingerprint.as_ref() {
-            return Err(invalid("preview_id", "the result changed, preview again"));
-        }
-        tx.commit().await?;
-        for change in &notify {
-            api.hub.task_changed(&mut db, change).await;
-        }
-        return Ok(json!({"applied":true,"changes":changes}));
+    let Some(same) = same else {
+        // Rolled back: the same edits, version checks and notes as when it is confirmed.
+        return Ok(changes);
+    };
+    same(&changes)?;
+    tx.commit().await?;
+    for change in &notify {
+        api.hub.task_changed(&mut db, change).await;
     }
-    drop(tx); // Roll back the same edits, version checks and audit writes used by confirm.
-    let id = random::token_urlsafe(24);
-    let mut previews = api.previews.lock().unwrap_or_else(|e| e.into_inner());
-    previews.prune();
-    if previews.0.len() >= 128 || previews.0.values().filter(|p| p.eyes == actor.eyes).count() >= 8 {
-        return Err(invalid("preview_id", "too many pending previews, wait five minutes"));
-    }
-    previews.0.insert(
-        id.clone(),
-        Pending {
-            principal: actor.principal.clone(),
-            eyes: actor.eyes.clone(),
-            at: Instant::now(),
-            args: args.clone(),
-            fingerprint: fingerprint.as_ref().to_vec(),
-        },
-    );
-    Ok(json!({"applied":false,"preview_id":id,"expires_in_seconds":LIFETIME.as_secs(),"changes":changes}))
+    Ok(changes)
 }
 
 async fn edit_tasks(

@@ -12,6 +12,9 @@ use crate::py::Object;
 use crate::tasks::{self, Actor, Change, Changed, Clock, Error, NewTask, Patch, Query, Result, invalid};
 use crate::work;
 
+/// People invited to a board as it is made.
+const MEMBERS_MAX: usize = 50;
+
 /// Reads with a database connection of its own.
 macro_rules! reading {
     ($api:expr, $actor:expr, |$db:ident, $clock:tt| $work:expr) => {{
@@ -138,8 +141,41 @@ pub(super) async fn known_list(
         .find(|list| list.space_id == space && list.name.to_lowercase() == wanted))
 }
 
+/// Who `members` invites to a new board, as `(person, role)`: only people the caller sees already, so nobody learns
+/// from the answer who else there is.
+async fn members_of(db: &mut Db, actor: &Actor, args: &Object) -> Result<Vec<(String, String)>> {
+    let given = match args.get("members") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(given)) if given.len() <= MEMBERS_MAX => given,
+        Some(_) => return Err(invalid("members", format!("a list of at most {MEMBERS_MAX}"))),
+    };
+    let seen = seen_people(db, actor).await?;
+    let mut out: Vec<(String, String)> = Vec::new();
+    for member in given {
+        let member = member
+            .as_object()
+            .ok_or_else(|| invalid("members", "expected objects"))?;
+        only(member, &["person_id", "role"])?;
+        let person = required(member, "person_id")?;
+        let role = text(member, "role")?.unwrap_or_else(|| "editor".into());
+        if !matches!(role.as_str(), "editor" | "viewer") {
+            return Err(invalid("role", "editor or viewer"));
+        }
+        let known = seen["people"].as_array().into_iter().flatten();
+        if person == actor.user_id || !known.into_iter().any(|known| known["id"] == person.as_str()) {
+            return Err(Error::NotFound("person"));
+        }
+        if out.iter().any(|(known, _)| *known == person) {
+            return Err(invalid("members", "a person is there twice"));
+        }
+        out.push((person, role));
+    }
+    Ok(out)
+}
+
+/// `{"name", "space_id"?, "columns"?, "members"?}`. All of it is made or nothing.
 pub async fn create_list(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
-    only(args, &["name", "space_id", "columns"])?;
+    only(args, &["name", "space_id", "columns", "members"])?;
     let name = required(args, "name")?;
     let space = text(args, "space_id")?;
     let mut db = api.hub.db().await?;
@@ -149,23 +185,65 @@ pub async fn create_list(api: &Api, actor: &Actor, args: &Object) -> Result<Valu
     {
         return Err(invalid("columns", "a list of {name}"));
     }
+    let members = members_of(db, actor, args).await?;
     // An agent that asks again gets the board it has, not a second one of the same name.
     if let Some(list) = known_list(db, actor, &name, space.as_deref()).await? {
         return Ok(json!({"id": list.id, "name": list.name, "space_id": list.space_id,
                          "columns": list.columns_wire(), "created": false}));
     }
-    let mut list = tasks::create_list(db, actor, &name, space.as_deref()).await?;
-    api.hub.list_changed(db, &list).await;
-    if let Some(columns) = args.get("columns") {
-        let changed = tasks::update_list(db, actor, &list.id, None, Some(columns)).await?;
-        api.hub.list_put(db, &changed).await;
-        list = changed.list;
+    let mut tx = db.begin().await?;
+    let list = tasks::create_list(&mut tx, actor, &name, space.as_deref()).await?;
+    let changed = match args.get("columns") {
+        Some(columns) => Some(tasks::update_list(&mut tx, actor, &list.id, None, Some(columns)).await?),
+        None => None,
+    };
+    // An integration is never more than an editor in a space; here the person's own right counts, and those they
+    // invite must accept.
+    let person = Actor::person(&actor.user_id, actor.write, actor.principal.clone());
+    let (mut asked, mut invited) = (Vec::new(), Vec::new());
+    for (id, role) in &members {
+        let sent = tasks::board_invite(&mut tx, &person, &list.id, Some(id), None, role).await?;
+        let state = if sent.is_some() { "invited" } else { "has_access" };
+        asked.push(json!({"person_id": id, "role": role, "state": state}));
+        invited.extend(sent);
     }
-    agents::did(db, actor, "board_created", Some(&list.id), None).await?;
-    Ok(
-        json!({"id": list.id, "name": list.name, "space_id": list.space_id, "columns": list.columns_wire(),
-              "created": true}),
-    )
+    agents::did(&mut tx, actor, "board_created", Some(&list.id), None).await?;
+    tx.commit().await?;
+    api.hub.list_changed(db, &list).await;
+    let list = match changed {
+        Some(changed) => {
+            api.hub.list_put(db, &changed).await;
+            changed.list
+        }
+        None => list,
+    };
+    if !invited.is_empty() {
+        api.hub
+            .send_users(&api.hub.lock(), &invited, &json!({"t": "team_invites_changed"}));
+    }
+    let mut out = json!({"id": list.id, "name": list.name, "space_id": list.space_id, "columns": list.columns_wire(),
+                         "created": true});
+    if !asked.is_empty() {
+        out["members"] = json!(asked);
+    }
+    Ok(out)
+}
+
+/// The tags on the tasks the caller sees, the most used first: a tag is there as long as a task has it.
+pub async fn list_tags(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
+    only(args, &["space_id"])?;
+    let space = text(args, "space_id")?;
+    reading!(api, actor, |db, _| {
+        if let Some(space) = &space
+            && !tasks::spaces(db, &actor.eyes)
+                .await?
+                .iter()
+                .any(|(id, _, _)| id == space)
+        {
+            return Err(Error::NotFound("space"));
+        }
+        Ok(json!({"tags": tasks::tags_seen(db, &actor.eyes, space.as_deref()).await?}))
+    })
 }
 
 /// Renames a list or gives it new columns (`columns` replaces them all); the tasks of a column that is gone move to
@@ -926,6 +1004,11 @@ pub async fn me(api: &Api, actor: &Actor) -> Result<Value> {
                      "email": if actor.limited { Value::Null } else { tasks::me_wire(db, &actor.user_id).await?["email"].clone() }},
             "integration_id": agents::id_of(actor),
             "scopes": scopes,
+            "calendars": match crate::calendar::reach(db, actor).await? {
+                (false, _) => "off",
+                (true, write) => if write { "write" } else { "read" },
+            },
+            "approval_needed": actor.approval,
             "spaces": spaces,
             "time_zone_from": tasks::person_zone(db, clock, &actor.user_id).await?.1,
             "today": today(clock),
@@ -967,6 +1050,8 @@ pub async fn create_token(api: &Api, actor: &Actor, args: &Object) -> Result<Val
             "scopes",
             "expires_in_days",
             "spaces",
+            "calendar",
+            "approval",
             "all_spaces",
             "create_spaces",
         ],
@@ -1003,10 +1088,10 @@ pub async fn create_token(api: &Api, actor: &Actor, args: &Object) -> Result<Val
     let said = ["spaces", "all_spaces", "create_spaces"]
         .iter()
         .any(|key| args.contains_key(*key));
-    let grants = match said || api.hub.is_cloud() {
-        true => agents::grants_of(db, &actor.user_id, args).await?,
-        false => agents::Grants::everything(),
-    };
+    let mut grants = agents::grants_of(db, &actor.user_id, args).await?;
+    if !said && !api.hub.is_cloud() {
+        (grants.all_spaces, grants.create_spaces) = (true, true);
+    }
     // Made on this device, it stops working when the device is removed.
     let mut tx = db.begin().await?;
     tasks::lock_person(&mut tx, &actor.user_id).await?;
@@ -1107,5 +1192,7 @@ pub async fn export(api: &Api, actor: &Actor) -> Result<Value> {
     if !actor.principal.starts_with("device:") {
         return Err(Error::Scope);
     }
-    reading!(api, actor, |db, clock| tasks::export(db, actor, clock).await)
+    let mut out = reading!(api, actor, |db, clock| tasks::export(db, actor, clock).await)?;
+    out["calendar"] = super::calendar::export(api, actor).await?;
+    Ok(out)
 }

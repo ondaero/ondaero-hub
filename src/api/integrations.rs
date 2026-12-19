@@ -71,7 +71,19 @@ async fn list(State(api): Shared, headers: HeaderMap) -> Answer {
 async fn update(State(api): Shared, headers: HeaderMap, Path(id): Path<String>, bytes: Bytes) -> Answer {
     let actor = person(&api, &headers).await?;
     let args = body(&bytes)?;
-    ops::only(&args, &["name", "access", "spaces", "all_spaces", "create_spaces"]).map_err(fail(&api))?;
+    ops::only(
+        &args,
+        &[
+            "name",
+            "access",
+            "spaces",
+            "all_spaces",
+            "create_spaces",
+            "calendar",
+            "approval",
+        ],
+    )
+    .map_err(fail(&api))?;
     agents::update(&mut api.hub.db().await?, &actor, &id, &args)
         .await
         .map_err(fail(&api))?;
@@ -160,7 +172,16 @@ async fn decide(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answer 
     let args = body(&bytes)?;
     ops::only(
         &args,
-        &["request", "allow", "write", "spaces", "all_spaces", "create_spaces"],
+        &[
+            "request",
+            "allow",
+            "write",
+            "spaces",
+            "all_spaces",
+            "create_spaces",
+            "calendar",
+            "approval",
+        ],
     )
     .map_err(fail(&api))?;
     let asked = oauth::request(&api, &passed_on(args.get("request")))

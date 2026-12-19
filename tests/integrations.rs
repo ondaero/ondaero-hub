@@ -3,6 +3,8 @@
 //! them at work on one board.
 
 mod common;
+#[path = "common/providers.rs"]
+mod providers;
 
 use base64::Engine;
 use common::{Client, Reply, TestHub};
@@ -1379,7 +1381,12 @@ async fn planning_batches_steps_and_confirmation() {
         .unwrap();
     let apply = json!({"preview_id":preview["preview_id"],"confirmed":true});
     tool(&c, &me, "confirm_preview", apply.clone()).await.unwrap();
-    assert!(tool(&c, &me, "confirm_preview", apply).await.is_err());
+    // Asked again (its answer was lost), it says what was done and does nothing.
+    let again = tool(&c, &me, "confirm_preview", apply).await.unwrap();
+    assert_eq!(
+        (&again["already"], &again["changes"][0]["after"]["title"]),
+        (&json!(true), &json!("New"))
+    );
     assert_eq!(
         tool(&c, &me, "get_task", json!({"task_id":first})).await.unwrap()["title"],
         "New"
@@ -1449,4 +1456,929 @@ async fn personal_planning_and_access_withdrawn_before_confirmation() {
         tool(&c, &me, "get_task", json!({"task_id":id})).await.unwrap()["title"],
         "Milk"
     );
+}
+
+// Calendars
+
+/// A day from now, `YYYY-MM-DD`, in UTC (the tests' hub is there).
+fn day(ahead: i64) -> String {
+    let at = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * ahead);
+    at.strftime("%Y-%m-%d").to_string()
+}
+
+fn vevent(uid: &str, body: &str) -> String {
+    format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n{body}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+}
+
+fn put(dav: &providers::Shared<providers::Dav>, calendar: &str, uid: &str, body: &str) {
+    let mut dav = providers::held(dav);
+    dav.version += 1;
+    let version = dav.version;
+    dav.events.insert(
+        format!("/dav/me/cal/{calendar}/{uid}.ics"),
+        (vevent(uid, body), version),
+    );
+}
+
+async fn events(c: &Client, token: &str, from: &str, to: &str) -> Vec<Value> {
+    let args = json!({"start_date": from, "end_date": to});
+    let found = tool(c, token, "get_events_for_date_range", args).await.unwrap();
+    found["events"].as_array().unwrap().clone()
+}
+
+fn titles(events: &[Value]) -> Vec<&str> {
+    events.iter().map(|event| event["title"].as_str().unwrap()).collect()
+}
+
+async fn connect_dav(c: &Client, device: &str, address: &str) -> Value {
+    let account = json!({"provider": "caldav", "address": address, "username": "me@dav.test", "password": "app-pass"});
+    ok(c, "POST", "/api/v1/calendars/accounts", device, account).await
+}
+
+#[tokio::test]
+async fn connected_calendars_are_read_where_the_person_is() {
+    let hub = cloud().await;
+    let c = hub.client();
+    let (_, device) = person(&hub, "cal@example.test").await;
+    ok(&c, "PATCH", "/api/v1/me", &device, json!({"time_zone": "Europe/Kyiv"})).await;
+    let (address, dav) = providers::dav("app-pass").await;
+    let (first, second) = (day(10), day(11));
+    let plain = |day: &str| day.replace('-', "");
+    // Whole days; one that ends as the range starts; one over midnight; one that starts as the range ends.
+    put(
+        &dav,
+        "work",
+        "trip",
+        &format!(
+            "SUMMARY:Trip\r\nDTSTART;VALUE=DATE:{}\r\nDTEND;VALUE=DATE:{}",
+            plain(&first),
+            plain(&second)
+        ),
+    );
+    put(
+        &dav,
+        "work",
+        "before",
+        &format!(
+            "SUMMARY:Before\r\nDTSTART;TZID=Europe/Kyiv:{}T230000\r\nDTEND;TZID=Europe/Kyiv:{}T000000",
+            plain(&day(9)),
+            plain(&first)
+        ),
+    );
+    put(
+        &dav,
+        "work",
+        "night",
+        &format!(
+            "SUMMARY:Night\r\nDTSTART;TZID=Europe/Kyiv:{}T230000\r\nDTEND;TZID=Europe/Kyiv:{}T010000",
+            plain(&day(9)),
+            plain(&first)
+        ),
+    );
+    put(
+        &dav,
+        "work",
+        "after",
+        &format!(
+            "SUMMARY:After\r\nDTSTART;TZID=Europe/Kyiv:{}T000000\r\nDTEND;TZID=Europe/Kyiv:{}T010000",
+            plain(&second),
+            plain(&second)
+        ),
+    );
+    put(
+        &dav,
+        "work",
+        "call",
+        &format!(
+            "SUMMARY:Call\r\nDTSTART:{0}T100000Z\r\nDTEND:{0}T110000Z\r\nATTENDEE;CN=Anna:mailto:anna@private.test",
+            plain(&first)
+        ),
+    );
+    put(
+        &dav,
+        "seen",
+        "day",
+        &format!("SUMMARY:Holiday\r\nDTSTART;VALUE=DATE:{}", plain(&first)),
+    );
+
+    let wrong = json!({"provider": "caldav", "address": address, "username": "me@dav.test", "password": "no"});
+    let reply = rest(&c, "POST", "/api/v1/calendars/accounts", &device, wrong).await;
+    assert_eq!(
+        (reply.status, &reply.json()["error"]["field"]),
+        (422, &json!("password"))
+    );
+    let connected = connect_dav(&c, &device, &address).await;
+    assert_eq!(connected["accounts"][0]["state"], "ok", "{connected}");
+    assert!(!connected.to_string().contains("app-pass"));
+    assert_eq!(connected["calendars"].as_array().unwrap().len(), 2);
+    // The password is not in the database as it is.
+    let secret: String = hub
+        .db()
+        .await
+        .query_row("SELECT secret FROM calendar_accounts", (), |row| row.get(0))
+        .await
+        .unwrap();
+    assert!(!secret.contains("app-pass"));
+    // Signed in again, it is the same account.
+    let again = connect_dav(&c, &device, &address).await;
+    assert_eq!(again["accounts"].as_array().unwrap().len(), 1);
+
+    let (me, _, id) = connect(
+        &c,
+        &device,
+        "Calendar agent",
+        json!({"write": true, "all_spaces": true}),
+    )
+    .await;
+    let closed = tool(&c, &me, "get_connected_calendars", json!({})).await.unwrap_err();
+    assert_eq!(closed["error"]["code"], "forbidden", "{closed}");
+    let range = json!({"start_date": first, "end_date": first});
+    assert!(tool(&c, &me, "get_events_for_date_range", range).await.is_err());
+    // An integration does not open them to itself, nor sees who connected what.
+    for (method, path) in [
+        ("PATCH", format!("/api/v1/integrations/{id}")),
+        ("POST", "/api/v1/calendars/accounts".to_string()),
+        ("GET", "/api/v1/approvals".to_string()),
+    ] {
+        let token = ok(
+            &c,
+            "POST",
+            "/api/v1/tokens",
+            &device,
+            json!({"name": method, "scopes": ["tasks:read", "tasks:write"], "all_spaces": true}),
+        )
+        .await;
+        let token = token["token"].as_str().unwrap().to_string();
+        let reply = rest(
+            &c,
+            method,
+            &path,
+            &token,
+            json!({"calendar": "write", "provider": "ics", "address": "x"}),
+        )
+        .await;
+        assert_eq!(reply.status, 403, "{path} {}", reply.text());
+    }
+
+    let path = format!("/api/v1/integrations/{id}");
+    ok(&c, "PATCH", &path, &device, json!({"calendar": "read"})).await;
+    let found = events(&c, &me, &first, &first).await;
+    for title in ["Night", "Holiday", "Trip", "Call"] {
+        assert!(titles(&found).contains(&title), "{title} {found:?}");
+    }
+    assert_eq!(found.len(), 4);
+    let trip = found.iter().find(|event| event["title"] == "Trip").unwrap();
+    assert_eq!((&trip["start"], &trip["end"]), (&json!(first), &json!(first)));
+    let call = found.iter().find(|event| event["title"] == "Call").unwrap();
+    let start = call["start"].as_str().unwrap();
+    assert!(start.ends_with("+02:00") || start.ends_with("+03:00"), "{start}");
+    assert_eq!(call["attendees"][0]["name"], "Anna");
+    assert!(!call.to_string().contains("private.test"));
+    let one = json!({"event_id": call["event_id"], "include_emails": true});
+    let one = tool(&c, &me, "get_calendar_event", one).await.unwrap();
+    assert_eq!(one["attendees"][0]["email"], "anna@private.test");
+    // A page at a time.
+    let args = json!({"start_date": first, "end_date": first, "limit": 3});
+    let page = tool(&c, &me, "get_events_for_date_range", args).await.unwrap();
+    let args = json!({"start_date": first, "end_date": first, "limit": 3, "cursor": page["next_cursor"]});
+    let rest_of = tool(&c, &me, "get_events_for_date_range", args).await.unwrap();
+    assert_eq!(
+        (
+            page["events"].as_array().unwrap().len(),
+            rest_of["events"].as_array().unwrap().len()
+        ),
+        (3, 1)
+    );
+    assert_eq!(rest_of["next_cursor"], Value::Null);
+
+    // It may only read.
+    let new = json!({"events": [{"title": "X", "start": format!("{first}T09:00"), "end": format!("{first}T10:00"), "request_id": "1"}]});
+    let refused = tool(&c, &me, "create_calendar_events", new).await.unwrap_err();
+    assert_eq!(refused["error"]["code"], "forbidden");
+    // Nothing changed: the events are not read again.
+    let reports = providers::held(&dav).reports;
+    let account = connected["accounts"][0]["id"].as_str().unwrap();
+    ondaero_hub::calendar::sync(&hub.hub, account, false).await.unwrap();
+    assert_eq!(providers::held(&dav).reports, reports);
+    // What changes there comes here, and an event that stays keeps its id.
+    put(
+        &dav,
+        "work",
+        "call",
+        &format!(
+            "SUMMARY:Call moved\r\nDTSTART:{0}T120000Z\r\nDTEND:{0}T130000Z",
+            plain(&first)
+        ),
+    );
+    ondaero_hub::calendar::sync(&hub.hub, account, false).await.unwrap();
+    let moved = tool(&c, &me, "get_calendar_event", json!({"event_id": call["event_id"]}))
+        .await
+        .unwrap();
+    assert_eq!((&moved["title"], &moved["version"]), (&json!("Call moved"), &json!(2)));
+    // A server that is away takes nothing away.
+    providers::held(&dav).away = true;
+    assert!(ondaero_hub::calendar::sync(&hub.hub, account, false).await.is_err());
+    assert_eq!(events(&c, &me, &first, &first).await.len(), 4);
+    let args = json!({"start_date": first, "end_date": first});
+    let said = tool(&c, &me, "get_events_for_date_range", args).await.unwrap();
+    assert_eq!(said["not_up_to_date"], json!(["Holidays", "Work"]));
+    providers::held(&dav).away = false;
+
+    // Another person, and one calendar kept from assistants, are not there.
+    let (_, stranger) = person(&hub, "stranger@example.test").await;
+    let (other, _, _) = connect(
+        &c,
+        &stranger,
+        "Other",
+        json!({"write": true, "all_spaces": true, "calendar": "write"}),
+    )
+    .await;
+    assert!(events(&c, &other, &first, &first).await.is_empty());
+    for (name, args) in [
+        ("get_calendar_event", json!({"event_id": call["event_id"]})),
+        (
+            "update_calendar_events_preview",
+            json!({"events": [{"event_id": call["event_id"], "expected_version": 2, "title": "Mine"}]}),
+        ),
+        (
+            "delete_calendar_events_preview",
+            json!({"events": [{"event_id": call["event_id"], "expected_version": 2}]}),
+        ),
+    ] {
+        let error = tool(&c, &other, name, args).await.unwrap_err();
+        assert_eq!(error["error"]["code"], "not_found", "{name} {error}");
+    }
+    let path = format!("/api/v1/calendars/accounts/{account}");
+    assert_eq!(rest(&c, "DELETE", &path, &stranger, Value::Null).await.status, 404);
+    let work = connected["calendars"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|calendar| calendar["name"] == "Work")
+        .unwrap();
+    let work = format!("/api/v1/calendars/{}", work["calendar_id"].as_str().unwrap());
+    assert_eq!(
+        rest(&c, "PATCH", &work, &stranger, json!({"agents": "write"}))
+            .await
+            .status,
+        404
+    );
+    ok(&c, "PATCH", &work, &device, json!({"agents": "off"})).await;
+    assert_eq!(titles(&events(&c, &me, &first, &first).await), ["Holiday"]);
+    let error = tool(&c, &me, "get_calendar_event", json!({"event_id": call["event_id"]}))
+        .await
+        .unwrap_err();
+    assert_eq!(error["error"]["code"], "not_found");
+    let path_of = format!("/api/v1/calendars/events?start_date={first}&end_date={first}");
+    let own = ok(&c, "GET", &path_of, &device, Value::Null).await;
+    assert_eq!(own["events"].as_array().unwrap().len(), 4);
+    let taken = ok(&c, "GET", "/api/v1/me/export", &device, Value::Null).await;
+    assert_eq!(taken["calendar"]["events"].as_array().unwrap().len(), 6);
+
+    let left = ok(&c, "DELETE", &path, &device, Value::Null).await;
+    assert_eq!(left["calendars"], json!([]));
+    assert!(!providers::held(&dav).events.is_empty());
+}
+
+#[tokio::test]
+async fn events_are_made_once_changed_after_a_preview_and_nobody_is_invited_unasked() {
+    let hub = cloud().await;
+    let c = hub.client();
+    let (_, device) = person(&hub, "writer@example.test").await;
+    ok(&c, "PATCH", "/api/v1/me", &device, json!({"time_zone": "Europe/Kyiv"})).await;
+    let (address, dav) = providers::dav("app-pass").await;
+    let connected = connect_dav(&c, &device, &address).await;
+    let account = connected["accounts"][0]["id"].as_str().unwrap().to_string();
+    let grants = json!({"write": true, "all_spaces": true, "calendar": "write"});
+    let (me, _, id) = connect(&c, &device, "Writer", grants.clone()).await;
+    let (other, _, _) = connect(&c, &device, "Second", grants).await;
+    let on = day(20);
+    let new = json!({"events": [
+        {"title": "Lunch", "start": "tomorrow 09:00", "end": "tomorrow 10:00", "request_id": "lunch", "attendees": ["Anna@Example.test"]},
+        {"title": "Fair", "all_day": true, "start": on, "end": day(21), "request_id": "fair"},
+    ]});
+    // The answer to the first is lost on the way: asked again, there is one of each.
+    providers::held(&dav).lose = true;
+    assert!(tool(&c, &me, "create_calendar_events", new.clone()).await.is_err());
+    let made = tool(&c, &me, "create_calendar_events", new.clone()).await.unwrap();
+    assert_eq!(
+        (&made["applied"], &made["complete"]),
+        (&json!(true), &json!(true)),
+        "{made}"
+    );
+    assert_eq!(
+        (&made["events"][0]["state"], &made["events"][1]["state"]),
+        (&json!("exists"), &json!("created"))
+    );
+    let again = tool(&c, &me, "create_calendar_events", new).await.unwrap();
+    assert_eq!(again["events"][1]["state"], "exists");
+    assert_eq!(providers::held(&dav).events.len(), 2);
+    let lunch = &made["events"][0]["event"];
+    let zoned = lunch["start"].as_str().unwrap();
+    assert!(zoned.contains("T09:00:00+0"), "{zoned}");
+    let fair = &made["events"][1]["event"];
+    assert_eq!((&fair["start"], &fair["end"]), (&json!(on), &json!(day(21))));
+    {
+        let dav = providers::held(&dav);
+        let text: String = dav.events.values().map(|(text, _)| text.replace("\r\n ", "")).collect();
+        assert!(
+            text.contains("SCHEDULE-AGENT=NONE") && !text.contains("RSVP=TRUE"),
+            "{text}"
+        );
+    }
+    // Invitations only after a preview that names who gets one.
+    let invite = json!({"events": [{"title": "Meeting", "start": format!("{on}T12:00"), "end": format!("{on}T13:00"),
+        "attendees": ["bob@example.test"], "send_invitations": true, "request_id": "meeting"}]});
+    let shown = tool(&c, &me, "create_calendar_events", invite).await.unwrap();
+    assert_eq!(
+        (&shown["applied"], &shown["changes"][0]["invitations_to"]),
+        (&json!(false), &json!(["bob@example.test"]))
+    );
+    assert_eq!(providers::held(&dav).events.len(), 2);
+    let confirm = json!({"preview_id": shown["preview_id"], "confirmed": true});
+    // It is this connection's alone.
+    assert_eq!(
+        tool(&c, &other, "confirm_preview", confirm.clone()).await.unwrap_err()["error"]["code"],
+        "not_found"
+    );
+    let done = tool(&c, &me, "confirm_preview", confirm.clone()).await.unwrap();
+    assert_eq!(done["events"][0]["state"], "created", "{done}");
+    let puts = providers::held(&dav).puts;
+    assert_eq!(
+        tool(&c, &me, "confirm_preview", confirm).await.unwrap()["already"],
+        true
+    );
+    assert_eq!(providers::held(&dav).puts, puts);
+    let meeting = done["events"][0]["event"].clone();
+
+    // This server tells the people of every change itself: it is not done as if it did not.
+    let change = |extra: Value| {
+        let mut event = json!({"event_id": meeting["event_id"], "expected_version": meeting["version"], "start": format!("{on}T15:00")});
+        for (key, value) in extra.as_object().unwrap() {
+            event[key] = value.clone();
+        }
+        json!({"events": [event]})
+    };
+    let refused = tool(&c, &me, "update_calendar_events_preview", change(json!({})))
+        .await
+        .unwrap_err();
+    assert_eq!(refused["error"]["field"], "send_invitations");
+    let busy = json!({"events": [{"title": "Busy", "start": format!("{on}T15:30"), "end": format!("{on}T16:30"), "request_id": "busy"}]});
+    tool(&c, &me, "create_calendar_events", busy).await.unwrap();
+    let shown = tool(
+        &c,
+        &me,
+        "update_calendar_events_preview",
+        change(json!({"send_invitations": true})),
+    )
+    .await
+    .unwrap();
+    let moved = &shown["changes"][0];
+    assert!(moved["after"]["end"].as_str().unwrap().contains("T16:00"), "{moved}");
+    assert_eq!(moved["overlaps"][0]["title"], "Busy");
+    assert_eq!(moved["invitations_to"], json!(["b…@example.test"]));
+    // Changed there meanwhile: what was shown is not applied.
+    let old = change(json!({}));
+    let file = {
+        let dav = providers::held(&dav);
+        dav.events
+            .iter()
+            .find(|(_, (text, _))| text.contains("Meeting"))
+            .unwrap()
+            .0
+            .clone()
+    };
+    {
+        let mut dav = providers::held(&dav);
+        dav.version += 1;
+        let version = dav.version;
+        let entry = dav.events.get_mut(&file).unwrap();
+        *entry = (entry.0.replace("Meeting", "Meeting (theirs)"), version);
+    }
+    let confirm = json!({"preview_id": shown["preview_id"], "confirmed": true});
+    let error = tool(&c, &me, "confirm_preview", confirm.clone()).await.unwrap_err();
+    assert_eq!(error["error"]["code"], "calendar_conflict", "{error}");
+    assert_eq!(
+        tool(&c, &me, "confirm_preview", confirm).await.unwrap()["state"],
+        "failed"
+    );
+    assert!(tool(&c, &me, "update_calendar_events_preview", old).await.is_err());
+
+    // Deleting: cancelled, then done.
+    let gone = json!({"events": [{"event_id": fair["event_id"], "expected_version": fair["version"]}]});
+    let shown = tool(&c, &me, "delete_calendar_events_preview", gone.clone())
+        .await
+        .unwrap();
+    let cancelled = tool(&c, &me, "cancel_preview", json!({"preview_id": shown["preview_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(cancelled["state"], "cancelled");
+    let confirm = json!({"preview_id": shown["preview_id"], "confirmed": true});
+    assert_eq!(
+        tool(&c, &me, "confirm_preview", confirm).await.unwrap()["state"],
+        "cancelled"
+    );
+    assert_eq!(
+        titles(&events(&c, &me, &on, &on).await)
+            .iter()
+            .filter(|title| **title == "Fair")
+            .count(),
+        1
+    );
+    let shown = tool(&c, &me, "delete_calendar_events_preview", gone.clone())
+        .await
+        .unwrap();
+    let confirm = json!({"preview_id": shown["preview_id"], "confirmed": true});
+    tool(&c, &me, "confirm_preview", confirm).await.unwrap();
+    assert!(!titles(&events(&c, &me, &on, &on).await).contains(&"Fair"));
+
+    // One that is over, and one whose access was taken back.
+    let lunch_gone = json!({"events": [{"event_id": lunch["event_id"], "expected_version": lunch["version"], "send_invitations": true}]});
+    let shown = tool(&c, &me, "delete_calendar_events_preview", lunch_gone.clone())
+        .await
+        .unwrap();
+    hub.db()
+        .await
+        .execute(
+            "UPDATE pending_changes SET expires_ms = 1 WHERE id = ?",
+            [shown["preview_id"].as_str().unwrap()],
+        )
+        .await
+        .unwrap();
+    let confirm = json!({"preview_id": shown["preview_id"], "confirmed": true});
+    assert_eq!(
+        tool(&c, &me, "confirm_preview", confirm).await.unwrap_err()["error"]["code"],
+        "not_found"
+    );
+    let shown = tool(&c, &me, "delete_calendar_events_preview", lunch_gone)
+        .await
+        .unwrap();
+    ok(
+        &c,
+        "PATCH",
+        &format!("/api/v1/integrations/{id}"),
+        &device,
+        json!({"calendar": "read"}),
+    )
+    .await;
+    let confirm = json!({"preview_id": shown["preview_id"], "confirmed": true});
+    assert_eq!(
+        tool(&c, &me, "confirm_preview", confirm).await.unwrap_err()["error"]["code"],
+        "forbidden"
+    );
+    ok(
+        &c,
+        "PATCH",
+        &format!("/api/v1/integrations/{id}"),
+        &device,
+        json!({"calendar": "write"}),
+    )
+    .await;
+
+    // Two occurrences of one repeating event at once, and an invitation from someone else, which is not changed.
+    let start = on.replace('-', "");
+    put(
+        &dav,
+        "work",
+        "daily",
+        &format!(
+            "SUMMARY:Daily\r\nDTSTART;TZID=Europe/Kyiv:{start}T080000\r\nDTEND;TZID=Europe/Kyiv:{start}T083000\r\nRRULE:FREQ=DAILY;COUNT=3"
+        ),
+    );
+    put(
+        &dav,
+        "work",
+        "theirs",
+        &format!(
+            "SUMMARY:Theirs\r\nORGANIZER:mailto:boss@example.test\r\nDTSTART:{start}T080000Z\r\nDTEND:{start}T090000Z"
+        ),
+    );
+    ondaero_hub::calendar::sync(&hub.hub, &account, false).await.unwrap();
+    let found = events(&c, &me, &on, &day(22)).await;
+    let daily: Vec<&Value> = found.iter().filter(|event| event["title"] == "Daily").collect();
+    assert_eq!(daily.len(), 3);
+    let two = json!({"events": daily[..2].iter().map(|event| json!({"event_id": event["event_id"], "expected_version": event["version"], "title": "Daily!"})).collect::<Vec<_>>()});
+    let shown = tool(&c, &me, "update_calendar_events_preview", two).await.unwrap();
+    let confirm = json!({"preview_id": shown["preview_id"], "confirmed": true});
+    let done = tool(&c, &me, "confirm_preview", confirm).await.unwrap();
+    assert_eq!(done["complete"], true, "{done}");
+    let found = events(&c, &me, &on, &day(22)).await;
+    assert_eq!(titles(&found).iter().filter(|title| **title == "Daily!").count(), 2);
+    assert_eq!(titles(&found).iter().filter(|title| **title == "Daily").count(), 1);
+    let theirs = found.iter().find(|event| event["title"] == "Theirs").unwrap();
+    assert_eq!(theirs["can_change"], false);
+    let gone = json!({"events": [{"event_id": theirs["event_id"], "expected_version": theirs["version"]}]});
+    assert_eq!(
+        tool(&c, &me, "delete_calendar_events_preview", gone).await.unwrap_err()["error"]["code"],
+        "forbidden"
+    );
+}
+
+#[tokio::test]
+async fn google_is_connected_by_the_person_who_asked_and_feeds_are_only_read() {
+    let (base, google) = providers::google().await;
+    common::GOOGLE.set(base).unwrap();
+    let hub = cloud().await;
+    let c = hub.client();
+    let (_, device) = person(&hub, "g@example.test").await;
+    let (_, stranger) = person(&hub, "h@example.test").await;
+    let asked = ok(
+        &c,
+        "POST",
+        "/api/v1/calendars/accounts",
+        &device,
+        json!({"provider": "google"}),
+    )
+    .await;
+    let open = url::Url::parse(asked["open"].as_str().unwrap()).unwrap();
+    assert_eq!(open.host_str(), Some("accounts.google.com"));
+    let pairs: std::collections::HashMap<_, _> = open.query_pairs().into_owned().collect();
+    assert_eq!(pairs["code_challenge_method"], "S256");
+    let back = json!({"state": pairs["state"], "code": "good"});
+    let path = "/api/v1/calendars/google/finish";
+    // Another person cannot take it, nor does it work twice.
+    assert_eq!(rest(&c, "POST", path, &stranger, back.clone()).await.status, 422);
+    let connected = ok(&c, "POST", path, &device, back.clone()).await;
+    assert_eq!(connected["accounts"][0]["name"], "me@google.test");
+    assert_eq!(rest(&c, "POST", path, &device, back).await.status, 422);
+    let account = connected["accounts"][0]["id"].as_str().unwrap().to_string();
+    let (me, _, _) = connect(
+        &c,
+        &device,
+        "G",
+        json!({"write": true, "all_spaces": true, "calendar": "write"}),
+    )
+    .await;
+    let on = day(5);
+    let new = json!({"events": [{"title": "Quiet", "start": format!("{on}T09:00"), "end": format!("{on}T10:00"),
+        "time_zone": "America/New_York", "attendees": ["anna@example.test"], "request_id": "q"}]});
+    let made = tool(&c, &me, "create_calendar_events", new.clone()).await.unwrap();
+    assert_eq!(made["events"][0]["state"], "created", "{made}");
+    assert_eq!(made["events"][0]["event"]["time_zone"], "America/New_York");
+    assert_eq!(
+        tool(&c, &me, "create_calendar_events", new).await.unwrap()["events"][0]["state"],
+        "exists"
+    );
+    assert_eq!(providers::held(&google).told, ["none"]);
+    let event = &made["events"][0]["event"];
+    let change = json!({"events": [{"event_id": event["event_id"], "expected_version": event["version"], "title": "Loud", "send_invitations": true}]});
+    let shown = tool(&c, &me, "update_calendar_events_preview", change).await.unwrap();
+    assert_eq!(shown["changes"][0]["invitations_to"], json!(["a…@example.test"]));
+    let confirm = json!({"preview_id": shown["preview_id"], "confirmed": true});
+    let done = tool(&c, &me, "confirm_preview", confirm).await.unwrap();
+    assert_eq!(done["events"][0]["event"]["title"], "Loud", "{done}");
+    assert_eq!(providers::held(&google).told, ["none", "all"]);
+    // Withdrawn at Google: the person is asked to sign in again, and what was read stays.
+    providers::held(&google).withdrawn = true;
+    {
+        // The access token it still has would work for an hour.
+        let again = ok(
+            &c,
+            "DELETE",
+            &format!("/api/v1/calendars/accounts/{account}"),
+            &device,
+            Value::Null,
+        )
+        .await;
+        assert_eq!(again["accounts"], json!([]));
+    }
+
+    let (address, dav) = providers::dav("x").await;
+    let start = on.replace('-', "");
+    put(
+        &dav,
+        "work",
+        "match",
+        &format!("SUMMARY:Match\r\nDTSTART:{start}T180000Z\r\nDTEND:{start}T200000Z"),
+    );
+    let feed = json!({"provider": "ics", "address": format!("{address}/feed.ics?key=hidden")});
+    let connected = ok(&c, "POST", "/api/v1/calendars/accounts", &device, feed).await;
+    assert!(!connected.to_string().contains("hidden"), "{connected}");
+    let found = events(&c, &me, &on, &on).await;
+    assert_eq!(
+        (titles(&found), &found[0]["can_change"]),
+        (vec!["Match"], &json!(false))
+    );
+    let none = json!({"events": [{"title": "X", "start": format!("{on}T09:00"), "end": format!("{on}T10:00"), "request_id": "x"}]});
+    assert!(tool(&c, &me, "create_calendar_events", none).await.is_err());
+}
+
+// The person's approval
+
+#[tokio::test]
+async fn what_needs_the_persons_approval_has_no_way_around() {
+    let hub = cloud().await;
+    let c = hub.client();
+    let (_, device) = person(&hub, "boss@example.test").await;
+    let (_, stranger) = person(&hub, "nosy@example.test").await;
+    let (space_id, list) = space(&c, &device, "Team").await;
+    let first = task(&c, &device, &list, "First").await;
+    let made = ok(
+        &c,
+        "POST",
+        "/api/v1/tokens",
+        &device,
+        json!({"name": "Agent", "scopes": ["tasks:read", "tasks:write"], "all_spaces": true}),
+    )
+    .await;
+    let (me, id) = (
+        made["token"].as_str().unwrap().to_string(),
+        made["id"].as_str().unwrap().to_string(),
+    );
+    let path = format!("/api/v1/integrations/{id}");
+    // Without it, all is as it was.
+    tool(&c, &me, "complete_task", json!({"task_id": first})).await.unwrap();
+    tool(&c, &me, "reopen_task", json!({"task_id": first})).await.unwrap();
+    let version = tool(&c, &me, "get_task", json!({"task_id": first})).await.unwrap()["version"].clone();
+    let early = json!({"tasks": [{"task_id": first, "expected_version": version, "title": "Early"}]});
+    let early = tool(&c, &me, "update_task_preview", early).await.unwrap();
+    ok(&c, "PATCH", &path, &device, json!({"approval": true})).await;
+    assert_eq!(
+        tool(&c, &me, "get_connection", json!({})).await.unwrap()["approval_needed"],
+        true
+    );
+
+    // A preview from before does not slip through, nor does the assistant's own "yes".
+    let confirm = json!({"preview_id": early["preview_id"], "confirmed": true});
+    let waits = tool(&c, &me, "confirm_preview", confirm).await.unwrap();
+    assert_eq!(
+        (&waits["applied"], &waits["state"]),
+        (&json!(false), &json!("waiting_for_person"))
+    );
+    let before = tool(&c, &me, "list_tasks", json!({"status": "all"})).await.unwrap();
+    for (name, args) in [
+        ("create_task", json!({"title": "New", "list_id": list})),
+        ("create_tasks", json!({"tasks": [{"title": "New", "list_id": list}]})),
+        (
+            "update_task",
+            json!({"task_id": first, "expected_version": version, "title": "Direct"}),
+        ),
+        (
+            "update_task_preview",
+            json!({"tasks": [{"task_id": first, "expected_version": version, "title": "Shown"}]}),
+        ),
+        ("complete_task", json!({"task_id": first})),
+        ("delete_task", json!({"task_id": first})),
+        ("set_reminder", json!({"task_id": first, "at": "tomorrow 09:00"})),
+        ("set_task_status", json!({"task_id": first, "status": "done"})),
+        ("claim_task", json!({"task_id": first})),
+        ("add_comment", json!({"task_id": first, "text": "Hi"})),
+        (
+            "create_lists",
+            json!({"lists": [{"name": "Board", "space_id": space_id}]}),
+        ),
+        ("create_list", json!({"name": "Board", "space_id": space_id})),
+        ("update_list", json!({"list_id": list, "name": "Renamed"})),
+        ("create_space", json!({"name": "Mine"})),
+        ("set_personal_plan", json!({"task_id": first, "day": "today"})),
+    ] {
+        let kept = tool(&c, &me, name, args).await.unwrap();
+        assert_eq!(kept["state"], "waiting_for_person", "{name} {kept}");
+        let confirm = json!({"preview_id": kept["preview_id"], "confirmed": true});
+        assert_eq!(
+            tool(&c, &me, "confirm_preview", confirm).await.unwrap()["applied"],
+            false
+        );
+    }
+    assert_eq!(
+        tool(&c, &me, "list_tasks", json!({"status": "all"})).await.unwrap(),
+        before
+    );
+    for (method, path, body) in [
+        (
+            "POST",
+            "/api/v1/tasks".to_string(),
+            json!({"title": "X", "list_id": list}),
+        ),
+        (
+            "PATCH",
+            format!("/api/v1/tasks/{first}"),
+            json!({"title": "X", "version": version}),
+        ),
+        ("DELETE", format!("/api/v1/tasks/{first}"), Value::Null),
+        ("POST", format!("/api/v1/tasks/{first}/complete"), json!({})),
+        ("POST", format!("/api/v1/tasks/{first}/claim"), json!({})),
+        (
+            "POST",
+            "/api/v1/lists".to_string(),
+            json!({"name": "X", "space_id": space_id}),
+        ),
+        ("POST", "/api/v1/spaces".to_string(), json!({"name": "X"})),
+        (
+            "PATCH",
+            format!("/api/v1/integrations/{id}"),
+            json!({"approval": false}),
+        ),
+        (
+            "POST",
+            format!("/api/v1/approvals/{}/approve", early["preview_id"].as_str().unwrap()),
+            Value::Null,
+        ),
+    ] {
+        let reply = rest(&c, method, &path, &me, body).await;
+        assert_eq!(reply.status, 403, "{method} {path} {}", reply.text());
+    }
+    assert_eq!(
+        ok(&c, "GET", "/api/v1/tasks", &me, Value::Null).await["tasks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // The same again is the one that waits.
+    let twice = json!({"title": "New", "list_id": list});
+    let one = tool(&c, &me, "create_task", twice.clone()).await.unwrap();
+    let two = tool(&c, &me, "create_task", twice).await.unwrap();
+    assert_eq!(one["preview_id"], two["preview_id"]);
+    let all = ok(&c, "GET", "/api/v1/approvals", &device, Value::Null).await;
+    let waiting = all["waiting"].as_array().unwrap();
+    assert_eq!(waiting.len(), 16);
+    assert_eq!(waiting[0]["integration"]["name"], "Agent");
+    let of = |tool: &str| {
+        let found = waiting.iter().find(|change| change["tool"] == tool).unwrap();
+        found["id"].as_str().unwrap().to_string()
+    };
+    let complete = waiting.iter().find(|change| change["tool"] == "complete_task").unwrap();
+    assert_eq!(
+        (&complete["changes"][0]["title"], &complete["changes"][0]["list"]),
+        (&json!("First"), &json!("Team board"))
+    );
+    // In words: no id the person could not read.
+    let made = waiting.iter().find(|change| change["tool"] == "create_tasks").unwrap();
+    assert_eq!(
+        made["changes"],
+        json!([{"tool": "create_tasks", "title": "New", "list": "Team board", "after": {}}])
+    );
+    // Nobody else sees or decides them.
+    assert_eq!(
+        ok(&c, "GET", "/api/v1/approvals", &stranger, Value::Null).await["waiting"],
+        json!([])
+    );
+    let approve = |id: String| format!("/api/v1/approvals/{id}/approve");
+    assert_eq!(
+        rest(&c, "POST", &approve(of("create_task")), &stranger, Value::Null)
+            .await
+            .status,
+        404
+    );
+
+    let done = ok(&c, "POST", &approve(of("create_task")), &device, Value::Null).await;
+    assert_eq!(done["state"], "applied", "{done}");
+    // Twice, it is done once.
+    assert_eq!(
+        ok(&c, "POST", &approve(of("create_task")), &device, Value::Null).await["state"],
+        "applied"
+    );
+    assert_eq!(
+        ok(&c, "GET", "/api/v1/tasks", &device, Value::Null).await["tasks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let confirm = json!({"preview_id": one["preview_id"], "confirmed": true});
+    let told = tool(&c, &me, "confirm_preview", confirm).await.unwrap();
+    assert_eq!((&told["applied"], &told["already"]), (&json!(true), &json!(true)));
+    // Rejected.
+    let no = format!("/api/v1/approvals/{}/reject", of("delete_task"));
+    assert_eq!(ok(&c, "POST", &no, &device, Value::Null).await["state"], "rejected");
+    assert_eq!(
+        ok(&c, "POST", &approve(of("delete_task")), &device, Value::Null).await["state"],
+        "rejected"
+    );
+    // The task was edited since it was shown.
+    ok(
+        &c,
+        "PATCH",
+        &format!("/api/v1/tasks/{first}"),
+        &device,
+        json!({"title": "Edited", "version": version}),
+    )
+    .await;
+    for tool in ["complete_task", "update_task_preview"] {
+        let done = ok(&c, "POST", &approve(of(tool)), &device, Value::Null).await;
+        assert_eq!(done["state"], "failed", "{tool} {done}");
+    }
+    let now = ok(&c, "GET", &format!("/api/v1/tasks/{first}"), &device, Value::Null).await;
+    assert_eq!((&now["title"], &now["status"]), (&json!("Edited"), &json!("open")));
+    // Cut to reading since, then disconnected: nothing it asked for happens any more.
+    ok(&c, "PATCH", &path, &device, json!({"access": "read"})).await;
+    let done = ok(&c, "POST", &approve(of("create_list")), &device, Value::Null).await;
+    assert_eq!(done["state"], "failed");
+    assert_eq!(rest(&c, "DELETE", &path, &device, Value::Null).await.status, 204);
+    let done = ok(&c, "POST", &approve(of("create_lists")), &device, Value::Null).await;
+    assert_eq!(done["state"], "failed");
+    let lists = ok(&c, "GET", "/api/v1/lists", &device, Value::Null).await;
+    assert!(!lists.to_string().contains("\"Board\""));
+}
+
+#[tokio::test]
+async fn a_board_with_its_people_tags_and_a_shopping_list() {
+    let hub = cloud().await;
+    let c = hub.client();
+    let (owner, device) = person(&hub, "owner@example.test").await;
+    let (friend, theirs) = person(&hub, "friend@example.test").await;
+    let (unknown, _) = person(&hub, "unknown@example.test").await;
+    common::share_a_space(&mut hub.db().await, &owner, &friend).await;
+    let (space_id, _) = space(&c, &device, "Home").await;
+    let (me, _, _) = connect(&c, &device, "Helper", json!({"write": true, "all_spaces": true})).await;
+    let args = |person: &str| json!({"name": "Trip", "space_id": space_id, "columns": [{"name": "To do"}], "members": [{"person_id": person, "role": "viewer"}]});
+    // Someone the person does not know is not there, and no board is left behind.
+    let error = tool(&c, &me, "create_list", args(&unknown)).await.unwrap_err();
+    assert_eq!(error["error"]["code"], "not_found");
+    assert!(
+        !tool(&c, &me, "list_lists", json!({}))
+            .await
+            .unwrap()
+            .to_string()
+            .contains("Trip")
+    );
+    let made = tool(&c, &me, "create_list", args(&friend)).await.unwrap();
+    assert_eq!(
+        made["members"],
+        json!([{"person_id": friend, "role": "viewer", "state": "invited"}])
+    );
+    // They see it once they accept, and only it.
+    let seen = ok(&c, "GET", "/api/v1/lists", &theirs, Value::Null).await;
+    assert!(!seen.to_string().contains("Trip"));
+    let invites = ok(&c, "GET", "/api/v1/invites", &theirs, Value::Null).await;
+    let invite = invites["invites"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{invites}"));
+    ok(
+        &c,
+        "POST",
+        &format!("/api/v1/invites/{invite}/accept"),
+        &theirs,
+        Value::Null,
+    )
+    .await;
+    let seen = ok(&c, "GET", "/api/v1/lists", &theirs, Value::Null).await.to_string();
+    assert!(seen.contains("Trip") && !seen.contains("Home board"));
+
+    // Shopping: the list, what to buy on it, each thing once however often it is sent.
+    let shop = json!({"lists": [{"name": "Shopping", "space_id": space_id}]});
+    let shop = tool(&c, &me, "create_lists", shop).await.unwrap()["lists"][0]["id"].clone();
+    let items = ["Milk", "Bread", "Coffee"]
+        .map(|title| json!({"title": title, "list_id": shop, "tags": ["Food"], "request_id": format!("shop-{title}")}));
+    let buy = json!({"tasks": items});
+    let bought = tool(&c, &me, "create_tasks", buy.clone()).await.unwrap();
+    tool(&c, &me, "create_tasks", buy).await.unwrap();
+    tool(
+        &c,
+        &me,
+        "complete_task",
+        json!({"task_id": bought["tasks"][0]["task_id"]}),
+    )
+    .await
+    .unwrap();
+    let left = tool(&c, &me, "list_tasks", json!({"list_id": shop})).await.unwrap();
+    assert_eq!(left["tasks"].as_array().unwrap().len(), 2);
+    let tags = tool(&c, &me, "list_tags", json!({"space_id": space_id})).await.unwrap();
+    assert_eq!(tags["tags"], json!([{"name": "Food", "open": 2, "done": 1}]));
+    let (other, _, _) = connect(&c, &theirs, "Theirs", json!({"write": true, "all_spaces": true})).await;
+    assert_eq!(
+        tool(&c, &other, "list_tags", json!({})).await.unwrap()["tags"],
+        json!([])
+    );
+    let closed = tool(&c, &other, "list_tags", json!({"space_id": space_id}))
+        .await
+        .unwrap_err();
+    assert_eq!(closed["error"]["code"], "not_found");
+}
+
+#[tokio::test]
+async fn tomorrow_at_nine_is_where_the_person_is() {
+    let hub = cloud().await;
+    let c = hub.client();
+    let (_, device) = person(&hub, "zone@example.test").await;
+    let (me, _, _) = connect(&c, &device, "Z", json!({"write": true, "all_spaces": true})).await;
+    let made = tool(
+        &c,
+        &me,
+        "create_task",
+        json!({"title": "Call", "due_date": "2027-03-28"}),
+    )
+    .await
+    .unwrap();
+    let id = made["task_id"].clone();
+    for (zone, hour) in [("Asia/Tokyo", 0), ("America/Phoenix", 16)] {
+        ok(&c, "PATCH", "/api/v1/me", &device, json!({"time_zone": zone})).await;
+        let set = json!({"task_id": id, "at": "tomorrow 09:00"});
+        let set = tool(&c, &me, "set_reminder", set).await.unwrap();
+        let at: jiff::Timestamp = set["task"]["reminder"]["at"].as_str().unwrap().parse().unwrap();
+        assert_eq!(at.to_zoned_datetime(jiff::tz::TimeZone::UTC).hour(), hour, "{zone}");
+        let today = tool(&c, &me, "list_lists", json!({})).await.unwrap()["today"].clone();
+        let here = jiff::Timestamp::now().in_tz(zone).unwrap();
+        assert_eq!(
+            (&today["time_zone"], &today["date"]),
+            (&json!(zone), &json!(here.date().to_string()))
+        );
+        // A date without a time is the same day everywhere.
+        let task = tool(&c, &me, "get_task", json!({"task_id": id})).await.unwrap();
+        assert_eq!(task["due"]["date"], "2027-03-28");
+    }
+    let wrong = rest(&c, "PATCH", "/api/v1/me", &device, json!({"time_zone": "Mars/Base"})).await;
+    assert_eq!(wrong.status, 422);
 }
