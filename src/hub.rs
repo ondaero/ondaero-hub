@@ -151,7 +151,7 @@ impl MeshState {
     }
 }
 
-async fn mesh_get(db: &mut Db, mesh: &Mesh, key: &str) -> crate::db::Result<Value> {
+pub(crate) async fn mesh_get(db: &mut Db, mesh: &Mesh, key: &str) -> crate::db::Result<Value> {
     match mesh {
         Mesh::Hub => db.get(key).await,
         Mesh::Person(person) => {
@@ -170,7 +170,7 @@ async fn mesh_get(db: &mut Db, mesh: &Mesh, key: &str) -> crate::db::Result<Valu
     }
 }
 
-async fn mesh_put(db: &mut Db, mesh: &Mesh, key: &str, value: &Value) -> crate::db::Result<()> {
+pub(crate) async fn mesh_put(db: &mut Db, mesh: &Mesh, key: &str, value: &Value) -> crate::db::Result<()> {
     match mesh {
         Mesh::Hub => db.put(key, value).await,
         Mesh::Person(person) => {
@@ -1404,6 +1404,9 @@ impl Hub {
         let mut db = self.db_patiently().await?;
         let db = &mut db;
         match kind {
+            "routine" => {
+                crate::routines::handle(self, db, device, message).await?;
+            }
             "event" => {
                 let data = match message.get("data") {
                     Some(Value::Object(data)) => data.clone(),

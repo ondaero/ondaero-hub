@@ -526,3 +526,19 @@ then explicitly sends `approve` or `deny` with id and check. No account is selec
 The PC sends id and secret for `poll` (pending, denied, or ready with a masked account label),
 `cancel` or `finish` after local confirmation. Only a successful finish adds the device and returns
 the normal approved payload with the account email. Expired or reused requests return 404.
+
+## Opt-in personal routines
+
+A phone owner gets eligible device IDs, busy and active flags in welcome.routine. One phone publishes
+a small next-action state with t=routine, op=publish and a list of peers. Only Windows, GNOME and web
+owner devices belonging to that same person may be selected. The next action contains title, key,
+phase, at (milliseconds), auto, done and total. An unselected peer receives no summary. Clear removes
+the route. Disabling a peer sends it a null state.
+
+Selected PCs may send start, resume or shutdown when auto is on. Clients send done, skip or later
+with the current key and a fresh id. The server supplies time and authenticated sender. The phone
+acknowledges routine_event by id with its next publish and asks for pending events with pull=true
+after reconnect. At most 32 outstanding events, maximum replay age 15 minutes. A summary expires
+after 48 hours without refresh. Device authentication also covers GET /v1/routine (private, no-store)
+and POST /v1/routine (actions only, 409 on stale or denied requests). An accepted action is pending
+until the phone publishes its new state. Team feeds and calendars receive no routine events.

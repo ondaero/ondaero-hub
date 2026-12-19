@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Schema 22 adds an optional private suggestions inbox, owner-approved community ideas and anonymous roadmap votes.
+- Personal routines can share the next action and exchange acknowledged PC events with selected owner devices.
+  This optional device channel is independent of board access, REST personal access tokens and MCP.
 
 - Calendars: a person connects CalDAV, Google or an iCal link; the hub reads them and gives their events to the person's
   apps and, where the person allows it, to assistants (six MCP tools, `GET /calendars…`). Changes and invitations are

@@ -595,3 +595,9 @@ For rollback, disable the setting and restart Hub, verify 404 and remove the sit
 Leave the additive table in place. To permanently revoke, unpublish before disabling the endpoint.
 Take a database backup before migration. Older PostgreSQL binaries require their matching schema.
 Do not downgrade a live database or overwrite newer tasks with a backup.
+
+## Personal routines
+
+Personal routines use a separate device-only channel. An API or MCP token grants no access to the
+routine, even to a member of a shared board. Ordinary tasks explicitly created by the user from a
+routine follow the existing task permissions. See [the device protocol](protocol.md).

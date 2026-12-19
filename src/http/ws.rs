@@ -167,8 +167,11 @@ async fn welcome(hub: &Arc<Hub>, device_id: &str) -> crate::db::Result<Option<Ve
         asks.push(hub.join_request(db, request, &mesh).await);
     }
     let _turn = hub.mesh_turn(db, &mesh).await?;
+    let _routine = hub.turn(&format!("routine:{user}")).await;
+    let route = crate::routines::read(db, &device).await?;
     let mut st = hub.lock();
     let mut welcome = json!({
+        "routine": crate::routines::welcome(&st,device_id,&route),
         "t": "welcome",
         // What this hub offers this device (absent on hubs before it): clients gate features on it.
         "team_capabilities": {

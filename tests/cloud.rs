@@ -254,6 +254,8 @@ async fn act(ws: &mut Ws, others: &[String]) {
     }
     ws.send(json!({"t": "media", "data": {"title": SECRET, "artist": SECRET}}))
         .await;
+    ws.send(json!({"t": "routine", "op": "publish", "peers": others, "state": {"title": SECRET, "key": SECRET}}))
+        .await;
     ws.send(json!({"t": "settings", "data": {"note": SECRET, "battery_low": 20}}))
         .await;
     ws.send(json!({"t": "timer", "action": "start", "args": {}})).await;
@@ -1972,7 +1974,7 @@ enum Case {
     SelfHost,
 }
 
-const CASES: [(&str, Case); 71] = [
+const CASES: [(&str, Case); 72] = [
     (
         "/mcp",
         Case::Test("a_cloud_hub_serves_mcp_to_api_tokens_and_oauth_clients"),
@@ -2009,6 +2011,10 @@ const CASES: [(&str, Case); 71] = [
     ("/api/v1/openapi.json", Case::Open),
     ("/v1/invites", Case::Own),
     ("/v1/devices", Case::Own),
+    (
+        "/v1/routine",
+        Case::Test("even_a_shared_board_does_not_share_a_routine"),
+    ),
     ("/api/v1/me", Case::Own),
     ("/api/v1/me/export", Case::Own),
     ("/api/v1/lists", Case::Own),
@@ -2983,4 +2989,52 @@ async fn a_device_that_sends_too_much_is_let_go() {
         .expect("let go");
     assert!(calm.drain(300).await.iter().all(|message| message["t"] != "nothing"));
     client.connect_ws(&world.a.tokens[0]).await;
+}
+
+#[tokio::test]
+async fn even_a_shared_board_does_not_share_a_routine() {
+    let hub = TestHub::start_cloud().await;
+    let owner = common::account(&hub, "one@example.test").await;
+    let other = common::account(&hub, "two@example.test").await;
+    common::share_a_space(&mut hub.hub.db().await.unwrap(), &owner, &other).await;
+    let (phone, _) = common::device_for(&hub, &owner, "Phone", "phone", "owner").await;
+    let (web, id) = common::device_for(&hub, &owner, "Browser", "web", "owner").await;
+    let (stranger, foreign) = common::device_for(&hub, &other, "Other", "windows", "owner").await;
+    let c = hub.client();
+    let (mut p, w) = c.connect_ws(&phone).await;
+    assert_eq!(w["routine"]["peers"], json!([id]));
+    let (mut browser, _) = c.connect_ws(&web).await;
+    p.send(json!({"t":"routine","op":"publish","state":{"title":"Private","key":"routine:1","auto":true},"peers":[id,foreign]})).await;
+    assert_eq!(browser.next_of("routine").await["state"]["title"], "Private");
+    let (mut outsider, info) = c.connect_ws(&stranger).await;
+    assert!(info["routine"].is_null());
+    outsider
+        .send(json!({"t":"routine","op":"done","id":"x","key":"routine:1"}))
+        .await;
+    browser.send(json!({"t":"routine","op":"shutdown","id":"bad"})).await;
+    assert_eq!(
+        c.get("/v1/routine", Some(&web)).await.json()["state"]["title"],
+        "Private"
+    );
+    assert!(c.get("/v1/routine", Some(&stranger)).await.json()["state"].is_null());
+    assert_eq!(
+        c.post("/v1/routine", Some(&web), json!({"op":"done","key":"old","id":"bad"}))
+            .await
+            .status,
+        409
+    );
+    assert_eq!(
+        c.post(
+            "/v1/routine",
+            Some(&web),
+            json!({"op":"done","key":"routine:1","id":"ok2"})
+        )
+        .await
+        .status,
+        200
+    );
+    let e = p.next_of("routine_event").await;
+    assert_eq!(e["id"], format!("{id}:ok2"));
+    assert_eq!(e["from"], id);
+    assert_eq!(e["op"], "done");
 }

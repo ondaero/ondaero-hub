@@ -29,6 +29,7 @@ pub fn routes(cloud: bool) -> Router<AppState> {
         .route("/v1/email-code", post(email_code))
         .route("/v1/joins/{join_id}", get(join_status).post(join_answer))
         .route("/v1/devices", get(devices_list))
+        .route("/v1/routine", get(routine_view).post(routine_action))
         .route("/v1/devices/{device_id}", patch(device_rename).delete(device_remove));
     if cloud {
         routes
@@ -864,6 +865,33 @@ async fn join_answer(
     // Not read from what waits: the device may have taken its answer already.
     let status = if allow { Status::Approved } else { Status::Denied };
     Ok(json(&json!({"status": status.as_str()})))
+}
+
+async fn routine_view(State(hub): State<AppState>, headers: HeaderMap) -> Answer {
+    let asking = authorized(&hub, &headers).await?;
+    let mut db = hub.db().await?;
+    let _turn = hub.turn(&format!("routine:{}", asking.user_id)).await;
+    let route = crate::routines::read(&mut db, &asking).await?;
+    let state = crate::routines::welcome(&hub.lock(), &asking.id, &route);
+    let mut response = json(&json!({"state":state}));
+    response.headers_mut().insert(
+        "cache-control",
+        axum::http::HeaderValue::from_static("private, no-store"),
+    );
+    Ok(response)
+}
+
+async fn routine_action(State(hub): State<AppState>, headers: HeaderMap, bytes: Bytes) -> Answer {
+    let asking = authorized(&hub, &headers).await?;
+    let message = body(&bytes)?;
+    if !matches!(
+        message.get("op").and_then(|s| s.as_str()),
+        Some("done" | "skip" | "later")
+    ) || !crate::routines::handle(&hub, &mut hub.db().await?, &asking, &message).await?
+    {
+        return Err(Failure::status(StatusCode::CONFLICT));
+    }
+    Ok(json(&json!({"state":"requested"})))
 }
 
 async fn devices_list(State(hub): State<AppState>, headers: HeaderMap) -> Answer {

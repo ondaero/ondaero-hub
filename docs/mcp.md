@@ -151,3 +151,9 @@ Titles are selected from safe wording on the server, including after a task is r
 Moving out or deleting removes the card. In manual mode owners approve separate public text in Web.
 Changing an already approved task's status updates its public stage. A move to another board revokes
 approval. Private content and task events never go to the public feed. See [the API](api.md#public-roadmap-cloud-only-schema-20).
+
+## Personal routines
+
+Personal routines use a separate device-only channel. An API or MCP token grants no access to the
+routine, even to a member of a shared board. Ordinary tasks explicitly created by the user from a
+routine follow the existing task permissions. See [the device protocol](protocol.md).

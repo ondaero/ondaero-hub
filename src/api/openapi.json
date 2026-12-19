@@ -3,7 +3,7 @@
   "info": {
     "title": "Ondaero Hub API",
     "version": "1",
-    "description": "The tasks of the person a token belongs to. The same operations, database, access rules and device sync as the hub's MCP server (/mcp). Dates are YYYY-MM-DD and never move with time zones; a due time is HH:MM on the hub's clock; a reminder is a moment. Errors are {\"error\": {\"code\", \"message\", \"field\"?}}."
+    "description": "The tasks of the person a token belongs to. The same operations, database, access rules and device sync as the hub's MCP server (/mcp). Dates are YYYY-MM-DD and never move with time zones; a due time is HH:MM on the hub's clock; a reminder is a moment. Personal routines are device-only and are not exposed by this API. Errors are {\"error\": {\"code\", \"message\", \"field\"?}}."
   },
   "servers": [{"url": "http://127.0.0.1:47803/api/v1"}],
   "security": [{"bearer": []}],
