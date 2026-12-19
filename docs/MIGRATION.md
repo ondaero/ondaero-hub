@@ -42,7 +42,7 @@ What was written to PostgreSQL since the move is in it. Do not go back to the ol
 
 ## Moving production: the plan
 
-Nothing here has been done. Each step that changes production waits for the owner.
+Steps 1 and 3 were done on 2026-12-19, the import on a copy too (step 6). Each step that changes production waits for the owner.
 
 | # | Step | If it goes wrong |
 |---|---|---|
