@@ -144,7 +144,8 @@ The tools for spaces, boards, tasks and comments are in [api.md](api.md). How ag
 ### Public roadmap
 
 MCP has no publication or revocation tool. When the operator enables automatic publication,
-creating or moving a task into the configured space publishes a fixed topic label, status and day.
+creating or moving a task into the configured space publishes a distinct bilingual title, status and day.
+Titles are selected from safe wording on the server, including after a task is renamed.
 Moving out or deleting removes the card. In manual mode owners approve separate public text in Web.
 Changing an already approved task's status updates its public stage. A move to another board revokes
 approval. Private content and task events never go to the public feed. See [the API](api.md#public-roadmap-cloud-only-schema-20).

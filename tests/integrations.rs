@@ -2499,6 +2499,56 @@ async fn roadmap_automatic_projects_only_the_pinned_space() {
 }
 
 #[tokio::test]
+async fn roadmap_titles_distinguish_meanings_before_filters_and_pagination() {
+    let (hub, device, list) = roadmap_mode(true).await;
+    let c = hub.client();
+    let path = "/api/v1/roadmap";
+    for private in [
+        "SECRET TWS сведения о батарее",
+        "SECRET Уведомления о низком заряде",
+        "SECRET Проверка поддержки гарнитур",
+        "SECRET Устройства проверки Razer",
+        "SECRET Устройства проверки Logitech",
+        "SECRET Bluetooth Linux",
+        "SECRET Bluetooth Android",
+        "SECRET one @example.test",
+        "SECRET two @example.test",
+        "SECRET Bluetooth Linux исправить",
+    ] {
+        task(&c, &device, &list, private).await;
+    }
+    let response = c.get(path, None).await;
+    assert!(!response.text().contains("SECRET"));
+    assert!(!response.text().contains("example.test"));
+    let all = response.json();
+    let cards = all["cards"].as_array().unwrap();
+    assert_eq!(cards.len(), 10);
+    for key in ["title", "title_ru"] {
+        let labels: std::collections::HashSet<_> = cards.iter().map(|v| v[key].as_str().unwrap()).collect();
+        assert_eq!(labels.len(), cards.len());
+        assert!(labels.iter().all(|v| v.chars().count() <= 90));
+    }
+    for expected in [
+        "Заряд левого и правого наушника по отдельности",
+        "Предупреждение о разряде батареи",
+        "Определение гарнитур с микрофоном",
+        "Проверка совместимости устройств Razer",
+        "Проверка совместимости устройств Logitech",
+        "Подключение по Bluetooth · Linux",
+        "Подключение по Bluetooth · Linux · Исправления",
+        "Подключение по Bluetooth · Android",
+    ] {
+        assert!(cards.iter().any(|v| v["title_ru"] == expected), "{expected}");
+    }
+    let android = c.get("/api/v1/roadmap?platform=Android&limit=1", None).await.json();
+    assert_eq!(android["cards"][0]["title"], "Bluetooth connectivity · Android");
+    for (i, card) in cards.iter().enumerate() {
+        let page = c.get(&format!("{path}?offset={i}&limit=1"), None).await.json();
+        assert_eq!(&page["cards"][0], card);
+    }
+}
+
+#[tokio::test]
 async fn roadmap_is_opt_in_owner_only_and_revocable() {
     let path = "/api/v1/roadmap";
     let off = cloud().await;

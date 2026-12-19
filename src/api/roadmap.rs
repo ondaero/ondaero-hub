@@ -27,6 +27,8 @@ use crate::{
     tasks, work,
 };
 
+mod titles;
+
 const SPACE: &str = "Ondaero Development Dashboard";
 const PLATFORMS: &[&str] = &["Web", "Windows", "Linux", "Android", "Hub"];
 const AREAS: &[&str] = &["workspace", "devices", "island", "integrations", "cloud"];
@@ -269,7 +271,7 @@ async fn automatic_rows(api: &Api, space: &str) -> Result<Rows, Problem> {
                 .ok_or_else(missing)
         })
         .await?;
-    Ok(api
+    let mut rows = api
         .hub
         .db()
         .await?
@@ -285,6 +287,7 @@ async fn automatic_rows(api: &Api, space: &str) -> Result<Rows, Problem> {
                 let (area, en, ru) = topic(&r.get::<_, String>(2)?, &title);
                 let platforms: Vec<_> = PLATFORMS
                     .iter()
+                    .copied()
                     .filter(|_| !matches!(en, "Product improvements" | "Product reliability"))
                     .filter(|p| {
                         title
@@ -292,17 +295,21 @@ async fn automatic_rows(api: &Api, space: &str) -> Result<Rows, Problem> {
                             .any(|w| w.eq_ignore_ascii_case(p))
                     })
                     .collect();
+                let name = titles::choose(&title, (en, ru), &platforms);
                 let id = digest(&format!("{salt}:{space}:{}", r.get::<_, String>(0)?));
                 let date = r.get::<_, i64>(3)?.max(0) / 86_400_000 * 86_400_000;
                 let stage = status(r.get::<_, i64>(4)? != 0, r.get(5)?, r.get(6)?);
                 Ok((
-                    json!({"id": &id[..16], "title":en, "title_ru":ru, "status":stage,
+                    json!({"id": &id[..16], "status":stage,
                 "area":area, "platforms":platforms, "updated_ms":date}),
                     r.get::<_, Option<i64>>(7)?,
+                    name,
                 ))
             },
         )
-        .await?)
+        .await?;
+    titles::assign(&mut rows);
+    Ok(rows.into_iter().map(|(card, done, _)| (card, done)).collect())
 }
 
 async fn approved_rows(api: &Api, space: &str) -> Result<Rows, Problem> {

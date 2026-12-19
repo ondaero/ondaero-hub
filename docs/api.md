@@ -530,11 +530,16 @@ copies are ignored and all three per-task publication methods return 404 in auto
 Moving out or deleting removes the card. Moving in publishes it. Disabling automatic mode
 restores manual approvals, so check any saved copies before switching modes.
 
-Automatic cards carry only controlled English and Russian topic labels (`title` and `title_ru`),
+Automatic cards carry only controlled English and Russian titles (`title` and `title_ru`),
 a public ID derived with a private per-database salt, a stage, the UTC day of the last task
 update in `updated_ms` and fixed area and platform classifications (possibly no platforms).
 No description, source text, source IDs, links, people, or precise timestamps are returned.
-An unmatched subject gets a neutral product label. Activity counts and dates are public.
+Hub matches words locally against the bilingual vocabulary in src/api/roadmap/titles.rs.
+The most specific matching rule wins. No internal text is interpolated or sent to another service.
+For overlapping titles Hub uses predefined platform and activity details where available, then
+an ordinal for remaining ties. Unknown subjects fall back to a broader label. Both languages
+are unique across the full automatic feed before filters or paging. Titles can change with
+edits or similar new tasks, so use the public ID for identity. Activity counts and dates are public.
 
 * `GET /api/v1/roadmap` requires no authentication. Optional `area` and `platform` filters combine.
   Use `offset` (default 0) and `limit` (1–100, default 40). The answer contains `cards`, `total`, `counts`
