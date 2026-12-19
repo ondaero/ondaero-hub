@@ -509,7 +509,7 @@ impl Db {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 19] = [
+const MIGRATIONS: [&str; 20] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -867,6 +867,18 @@ const MIGRATIONS: [&str; 19] = [
     );
     CREATE INDEX IF NOT EXISTS task_reports_task ON task_reports (task_id);
     ",
+    // 20: approval is separate from the task and cannot follow it to another board.
+    "CREATE TABLE IF NOT EXISTS roadmap_cards (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        list_id TEXT NOT NULL REFERENCES lists(id) ON DELETE CASCADE,
+        space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+        public_id TEXT NOT NULL UNIQUE,
+        headline TEXT NOT NULL,
+        description TEXT NOT NULL,
+        platforms TEXT NOT NULL,
+        area TEXT NOT NULL,
+        updated_ms INTEGER NOT NULL
+    );",
 ];
 
 /// Migration 19, after its text and the columns `integration_columns` adds: the tokens there are become integrations,

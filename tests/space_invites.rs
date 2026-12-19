@@ -247,7 +247,7 @@ async fn board_migration_preserves_v11_accounts_and_tasks() {
             db.query_row("PRAGMA user_version", (), |r| r.get::<_, i64>(0))
                 .await
                 .unwrap(),
-            19
+            ondaero_hub::store::SCHEMA_VERSION
         );
         assert_eq!(
             db.query_row("SELECT lang FROM users WHERE id=?", [&owner.user_id], |r| r

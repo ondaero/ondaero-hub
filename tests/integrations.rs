@@ -1450,3 +1450,311 @@ async fn personal_planning_and_access_withdrawn_before_confirmation() {
         "Milk"
     );
 }
+
+const DASHBOARD: &str = "Ondaero Development Dashboard";
+
+async fn roadmap_board() -> (TestHub, String, String) {
+    roadmap_mode(false).await
+}
+
+async fn roadmap_mode(automatic: bool) -> (TestHub, String, String) {
+    let mut config = ondaero_hub::config::Cloud::new(common::CLOUD_URL);
+    config.roadmap = "demo-space".into();
+    config.roadmap_auto = automatic;
+    let hub = TestHub::start_cloud_with(config).await;
+    let (owner, device) = person(&hub, "demo@example.test").await;
+    {
+        let mut db = hub.db().await;
+        db.execute(
+            "INSERT INTO spaces(id,name,created_ms) VALUES('demo-space',?,1)",
+            [DASHBOARD],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO space_members(space_id,user_id,role) VALUES('demo-space',?,'owner')",
+            [owner],
+        )
+        .await
+        .unwrap();
+    }
+    let list = ok(
+        &hub.client(),
+        "POST",
+        "/api/v1/lists",
+        &device,
+        json!({
+            "space_id":"demo-space","name":"Demo",
+            "columns":[{"name":"Backlog"},{"name":"In Progress"},{"name":"Testing"},{"name":"Done"}]
+        }),
+    )
+    .await;
+    (hub, device, list["id"].as_str().unwrap().to_owned())
+}
+
+#[tokio::test]
+async fn roadmap_automatic_projects_only_the_pinned_space() {
+    let (hub, device, list) = roadmap_mode(true).await;
+    let c = hub.client();
+    let path = "/api/v1/roadmap";
+    let id = task(&c, &device, &list, "SECRET Bluetooth Windows person@example.test").await;
+    let (_, other) = space(&c, &device, DASHBOARD).await;
+    let hidden = task(&c, &device, &other, "SECRET outside").await;
+    let manage = format!("/api/v1/tasks/{id}/roadmap");
+    assert_eq!(c.get(&manage, Some(&device)).await.status, 404);
+    assert_eq!(
+        rest(&c, "PUT", &manage, &device, json!({"title":"SECRET"}))
+            .await
+            .status,
+        404
+    );
+    let initial = c.get(path, None).await;
+    assert_eq!(initial.json()["total"], 1);
+    let card = initial.json()["cards"][0].clone();
+    assert_eq!(card["title"], "Bluetooth connectivity");
+    assert_eq!(card["title_ru"], "Подключение по Bluetooth");
+    assert_eq!(card["updated_ms"].as_i64().unwrap() % 86_400_000, 0);
+    assert_eq!(card["platforms"], json!(["Windows"]));
+    assert_eq!(card.as_object().unwrap().len(), 7);
+    for private in [&id, &hidden, &list, "demo-space", "SECRET", "example.test", "Demo"] {
+        assert!(!initial.text().contains(private));
+    }
+    let second = task(&c, &device, &list, "SECRET unknown").await;
+    ok(
+        &c,
+        "POST",
+        &format!("/api/v1/tasks/{id}/status"),
+        &device,
+        json!({"status":"in_progress"}),
+    )
+    .await;
+    let all = c.get(path, None).await.json();
+    assert_eq!(all["total"], 2);
+    assert_eq!(all["counts"]["planned"], 1);
+    let planned = c.get("/api/v1/roadmap?stage=planned", None).await.json();
+    assert_eq!(planned["total"], 1);
+    assert_eq!(planned["counts"]["developing"], 1);
+    assert_eq!(planned["cards"][0]["title"], "Product improvements");
+    assert_ne!(planned["cards"][0]["id"], card["id"]);
+    let filtered = c
+        .get("/api/v1/roadmap?stage=developing&area=devices&platform=Windows", None)
+        .await
+        .json();
+    assert_eq!(filtered["cards"][0]["id"], card["id"]);
+    assert_eq!(c.get("/api/v1/roadmap?stage=secret", None).await.status, 422);
+    assert_eq!(c.get("/api/v1/roadmap?space_id=other", None).await.status, 422);
+    let route = format!("/api/v1/tasks/{id}");
+    let current = c.get(&route, Some(&device)).await.json();
+    let version = current["version"]
+        .as_i64()
+        .or_else(|| current["task"]["version"].as_i64())
+        .unwrap();
+    ok(&c, "PATCH", &route, &device, json!({"version":version,"list_id":other})).await;
+    assert_eq!(c.get(path, None).await.json()["total"], 1);
+    hub.db()
+        .await
+        .execute("UPDATE spaces SET name=? WHERE id='demo-space'", ["renamed"])
+        .await
+        .unwrap();
+    assert_eq!(c.get(path, None).await.json()["total"], 0);
+    hub.db()
+        .await
+        .execute("UPDATE spaces SET name=? WHERE id='demo-space'", [DASHBOARD])
+        .await
+        .unwrap();
+    ok(&c, "DELETE", &format!("/api/v1/tasks/{second}"), &device, Value::Null).await;
+    assert_eq!(c.get(path, None).await.json()["total"], 0);
+}
+
+#[tokio::test]
+async fn roadmap_is_opt_in_owner_only_and_revocable() {
+    let path = "/api/v1/roadmap";
+    let off = cloud().await;
+    assert_eq!(off.client().get(path, None).await.status, 404);
+    let (hub, device, list) = roadmap_board().await;
+    let c = hub.client();
+    let id = task(&c, &device, &list, "SECRET title").await;
+    let second = task(&c, &device, &list, "SECRET draft").await;
+    let manage = format!("/api/v1/tasks/{id}/roadmap");
+    let data = json!({"title":"Public","description":"Preview","platforms":["Web"],"area":"workspace"});
+    let (_, other) = space(&c, &device, DASHBOARD).await;
+    let hidden = task(&c, &device, &other, "SECRET other").await;
+    let outside = format!("/api/v1/tasks/{hidden}/roadmap");
+    assert_eq!(rest(&c, "PUT", &outside, &device, data.clone()).await.status, 404);
+    let (editor, token) = person(&hub, "editor@example.test").await;
+    hub.db()
+        .await
+        .execute(
+            "INSERT INTO space_members(space_id,user_id,role) VALUES('demo-space',?,'editor')",
+            [editor],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rest(&c, "PUT", &manage, &token, data.clone()).await.status, 404);
+    let key = ok(
+        &c,
+        "POST",
+        "/api/v1/tokens",
+        &device,
+        json!({"name":"key","scopes":["tasks:read","tasks:write"]}),
+    )
+    .await;
+    assert_eq!(
+        rest(&c, "PUT", &manage, key["token"].as_str().unwrap(), data.clone())
+            .await
+            .status,
+        403
+    );
+    assert_eq!(c.get(&manage, None).await.status, 401);
+    assert_eq!(
+        rest(&c, "PUT", &manage, &device, json!({"note":"SECRET"})).await.status,
+        422
+    );
+    assert_eq!(c.get(path, None).await.json()["total"], 0);
+    ok(&c, "PUT", &manage, &device, data.clone()).await;
+    let visible = c.get(path, None).await;
+    assert_eq!(visible.headers["cache-control"], "no-store");
+    assert_eq!(visible.json()["total"], 1);
+    assert_eq!(visible.json()["cards"][0]["title"], "Public");
+    for secret in [
+        &id,
+        &second,
+        &list,
+        &hidden,
+        "SECRET",
+        "demo-space",
+        "note",
+        "assignee",
+        "column_id",
+    ] {
+        assert!(!visible.text().contains(secret));
+    }
+    assert_eq!(c.get("/api/v1/roadmap?platform=Linux", None).await.json()["total"], 0);
+    assert_eq!(c.get("/api/v1/roadmap?space_id=demo-space", None).await.status, 422);
+    let status = format!("/api/v1/tasks/{id}/status");
+    for (internal, external) in [
+        ("in_progress", "developing"),
+        ("testing", "testing"),
+        ("done", "released"),
+    ] {
+        ok(&c, "POST", &status, &device, json!({"status":internal})).await;
+        assert_eq!(c.get(path, None).await.json()["cards"][0]["status"], external);
+    }
+    let other_card = format!("/api/v1/tasks/{second}/roadmap");
+    ok(&c, "PUT", &other_card, &device, data.clone()).await;
+    let page = c.get("/api/v1/roadmap?limit=1&area=workspace", None).await.json();
+    assert_eq!(page["next"], 1);
+    assert_eq!(page["completed_7d"], 1);
+    assert_eq!(page["completed_30d"], 1);
+    let tag = c.get(path, None).await.headers["etag"].to_str().unwrap().to_owned();
+    let headers = [("If-None-Match".into(), tag)];
+    assert_eq!(c.send_with("GET", path, &headers, None).await.status, 304);
+    assert_eq!(rest(&c, "DELETE", &manage, &token, Value::Null).await.status, 404);
+    ok(&c, "DELETE", &manage, &device, Value::Null).await;
+    let fresh = c.send_with("GET", path, &headers, None).await;
+    assert_eq!(fresh.status, 200);
+    assert_eq!(fresh.json()["completed_30d"], 0);
+    assert_eq!(fresh.json()["total"], 1);
+    // Approval cannot follow a move, even a round trip to an identically named space.
+    let route = format!("/api/v1/tasks/{second}");
+    for destination in [&other, &list] {
+        let current = c.get(&route, Some(&device)).await.json();
+        let version = current["version"]
+            .as_i64()
+            .or_else(|| current["task"]["version"].as_i64())
+            .unwrap();
+        ok(
+            &c,
+            "PATCH",
+            &route,
+            &device,
+            json!({"version":version,"list_id": destination}),
+        )
+        .await;
+        assert_eq!(c.get(path, None).await.json()["total"], 0);
+    }
+    ok(&c, "PUT", &other_card, &device, data).await;
+    ok(&c, "DELETE", &route, &device, Value::Null).await;
+    assert_eq!(c.get(path, None).await.json()["total"], 0);
+}
+
+#[tokio::test]
+#[ignore = "manual local demo only, temporary database on loopback"]
+async fn roadmap_demo() {
+    let (hub, device, list) = roadmap_board().await;
+    let c = hub.client();
+    let examples = [
+        (
+            "todo",
+            "Календарь команды",
+            "Сравнивайте планы нескольких досок в одном календаре.",
+            vec!["Web", "Windows"],
+            "workspace",
+        ),
+        (
+            "in_progress",
+            "Передача файлов рядом",
+            "Выберите устройство и отправьте файл прямо с рабочего стола.",
+            vec!["Linux", "Android"],
+            "devices",
+        ),
+        (
+            "testing",
+            "Таймер на острове",
+            "Следите за временем до перерыва, не сворачивая рабочее окно.",
+            vec!["Windows"],
+            "island",
+        ),
+        (
+            "done",
+            "Фильтры на досках",
+            "Оставьте на доске задачи нужного участника или выберите несколько меток.",
+            vec!["Web", "Android"],
+            "workspace",
+        ),
+        (
+            "todo",
+            "Напоминания без сети",
+            "Получайте уведомления о задачах даже в режиме полёта.",
+            vec!["Android"],
+            "devices",
+        ),
+        (
+            "done",
+            "Общие списки",
+            "Приглашайте коллег в список по электронной почте.",
+            vec!["Web", "Hub"],
+            "cloud",
+        ),
+        (
+            "in_progress",
+            "Подключение календаря",
+            "Добавляйте встречи из рабочего календаря в план дня.",
+            vec!["Hub", "Web"],
+            "integrations",
+        ),
+    ];
+    for (status, title, description, platforms, area) in examples {
+        let id = task(&c, &device, &list, &format!("Private demo: {title}")).await;
+        if status != "todo" {
+            ok(
+                &c,
+                "POST",
+                &format!("/api/v1/tasks/{id}/status"),
+                &device,
+                json!({"status":status}),
+            )
+            .await;
+        }
+        ok(
+            &c,
+            "PUT",
+            &format!("/api/v1/tasks/{id}/roadmap"),
+            &device,
+            json!({ "title":title,"description":description,"platforms":platforms,"area":area}),
+        )
+        .await;
+    }
+    println!("Temporary demo Hub http://127.0.0.1:{}", hub.api_port);
+    tokio::time::sleep(std::time::Duration::from_secs(4 * 3600)).await;
+}
