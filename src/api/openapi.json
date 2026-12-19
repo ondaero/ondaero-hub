@@ -245,7 +245,7 @@
           "428": {"$ref": "#/components/responses/Problem"}
         }
       },
-      "delete": {"summary": "Delete the task for everyone who sees it; it cannot be brought back (tasks:write)", "responses": {"204": {"description": "Deleted"}, "403": {"$ref": "#/components/responses/Problem"}, "404": {"$ref": "#/components/responses/Problem"}}}
+      "delete": {"summary": "Delete the task for everyone who sees it; it cannot be brought back (tasks:write)", "description": "Requires board edit access. Each integration shares a limit of 30 deletions per hour with MCP delete_task.", "responses": {"204": {"description": "Deleted"}, "403": {"$ref": "#/components/responses/Problem"}, "404": {"$ref": "#/components/responses/Problem"}}}
     },
     "/personal-plan": {"get":{"operationId":"listPersonalPlan","summary":"List only the caller's visible personal My Day selections","responses":{"200":{"description":"Selections and hub date"}}}},
     "/personal-plan/{id}": {"parameters":[{"$ref":"#/components/parameters/id"}],"put":{"operationId":"setPersonalPlan","summary":"Set or clear a selection in the caller's My Day","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"required":["day"],"properties":{"day":{"type":["string","null"],"format":"date"}}}}}},"responses":{"200":{"description":"Selection applied"},"403":{"description":"Write scope required"},"404":{"description":"Task not visible"}}}},

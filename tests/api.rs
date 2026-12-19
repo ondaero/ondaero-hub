@@ -806,6 +806,7 @@ async fn mcp_follows_the_transport_rules() {
             "get_task",
             "create_task",
             "update_task",
+            "delete_task",
             "complete_task",
             "reopen_task",
             "set_my_day",

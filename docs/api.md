@@ -352,7 +352,9 @@ curl -s -X PATCH -H "$T" -H "$J" -H 'If-Match: "4"' $H/tasks/<id> -d '{"assignee
 
 Dates accept `today` and `tomorrow`. Times are `HH:MM` on the 24-hour clock. A reminder is
 `2026-12-23T10:00` in the hub's time zone, or RFC 3339 with an offset, and must be in the future.
-`DELETE /tasks/<id>` deletes a task for everyone who sees it and cannot be undone (REST only; assistants have no such tool).
+`DELETE /tasks/<id>` and MCP `delete_task(task_id)` delete one task for everyone who sees it. This cannot be undone.
+Both require `tasks:write` and edit access to the board. An integration shares one limit of 30 deletions per hour
+across REST and MCP. A task held by another agent cannot be deleted by the integration.
 
 ## Integrations and agents
 
@@ -401,6 +403,7 @@ Tools:
 | `create_task` | `title`, `note`, `list_id` or `list_name`, `due_date`, `due_time`, `my_day`, `reminder_at`, `reminder_repeat`, `pinned`, `tags`, `subtasks`, `assignee_ids`, `column_id`, `request_id` |
 | `update_task` | `task_id`, `expected_version`, and the fields to change (`null` clears) |
 | `complete_task`, `reopen_task` | `task_id` |
+| `delete_task` | `task_id` only. Returns `{"task_id":"…","deleted":true}`. A deleted or inaccessible task returns `not_found`. |
 | `set_my_day` | `task_id`, `date` (`null` takes it out) |
 | `set_reminder` | `task_id`, `at` (`null` takes it away), `repeat` |
 

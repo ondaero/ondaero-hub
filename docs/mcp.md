@@ -36,8 +36,15 @@ It is checked on every request, so a change or a disconnect works at once, for t
 connection may not see is not there for it: not in lists, search or statistics, and its ids answer as unknown ones.
 Ondaero's own apps are not affected, and closing a space to connections deletes nothing.
 
-A connection never manages connections, policies or keys, does not change the account, and deletes at most 30 tasks an
-hour over REST (MCP has no tool to delete a task). At most 240 requests a minute.
+A connection cannot manage connections, policies, keys or the account. It can make 240 requests a minute
+and delete up to 30 tasks an hour across REST and MCP.
+
+### Deleting one task
+
+Use `get_task` to check the exact task and confirm the deletion with the user. `delete_task` takes only
+`task_id` and removes the task for everyone. This cannot be undone. Use `complete_task` to keep a record of finished work.
+Deletion requires `tasks:write`, edit access to the board and no active claim by another agent.
+Success returns `{"task_id":"…","deleted":true}`. A second call returns `not_found`.
 
 ## OAuth
 

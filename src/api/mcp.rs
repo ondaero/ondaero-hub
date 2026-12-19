@@ -546,6 +546,13 @@ fn tools() -> Vec<Value> {
             "annotations": write(true),
         }),
         json!({
+            "name": "delete_task",
+            "title": "Delete a task",
+            "description": "Deletes one task for everyone who can see it. This cannot be undone. Confirm the task with the user first. To mark work done, use complete_task instead.",
+            "inputSchema": {"type": "object", "properties": {"task_id": task_id}, "required": ["task_id"], "additionalProperties": false},
+            "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false},
+        }),
+        json!({
             "name": "complete_task",
             "title": "Complete a task",
             "description": "Marks it done (already done: nothing changes).",
@@ -814,6 +821,11 @@ async fn run(api: &Api, actor: &Actor, name: &str, args: &Object) -> tasks::Resu
                 .ok_or_else(|| tasks::invalid("expected_version", "is required"))?;
             let patch = ops::patch_of(args, &["task_id", "expected_version"])?;
             ops::update_task(api, actor, &id, &patch, Some(version)).await?
+        }
+        "delete_task" => {
+            let id = task_id(args, &[])?;
+            ops::delete_task(api, actor, &id).await?;
+            json!({"task_id": id, "deleted": true})
         }
         "complete_task" | "reopen_task" => {
             let id = task_id(args, &[])?;

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- MCP `delete_task(task_id)` deletes one task for everyone. It uses the same permissions, agent claims and
+  hourly limit as REST. The tool is marked destructive.
+
 - PostgreSQL 17 for a cloud hub (`ONDAERO_HUB_DATABASE_BACKEND=postgres`, `ONDAERO_HUB_DATABASE_URL`); a self-hosted
   hub keeps SQLite and needs no new setting. `ondaero-hub import-sqlite` moves everything, compared table by table;
   devices keep their tokens. `export-sqlite` is the way back. Schema 17.

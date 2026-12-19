@@ -438,7 +438,13 @@ async fn knows_nothing(client: &Client, token: &str, secret: &[&str], space: &st
         }
     }
     // A known id answers just as one that never was.
-    for name in ["get_task", "complete_task", "claim_task", "list_comments"] {
+    for name in [
+        "get_task",
+        "complete_task",
+        "delete_task",
+        "claim_task",
+        "list_comments",
+    ] {
         let known = tool(client, token, name, json!({"task_id": task})).await.unwrap_err();
         let unknown = tool(
             client,
@@ -660,6 +666,7 @@ async fn one_board_of_a_space_and_reading_only() {
     );
     for (name, arguments) in [
         ("complete_task", json!({"task_id": here})),
+        ("delete_task", json!({"task_id": here})),
         ("add_comment", json!({"task_id": here, "text": "x"})),
         ("claim_task", json!({"task_id": here})),
         ("set_task_details", json!({"task_id": here, "priority": "P0"})),
@@ -872,6 +879,7 @@ async fn several_agents_share_a_board_and_never_a_task() {
         ("release_task", json!({"task_id": id})),
         ("set_task_status", json!({"task_id": id, "status": "done"})),
         ("complete_task", json!({"task_id": id})),
+        ("delete_task", json!({"task_id": id})),
         ("set_task_details", json!({"task_id": id, "agent_id": agents[other].2})),
     ] {
         assert!(tool(&client, theirs, name, arguments).await.is_err(), "{name}");
@@ -1051,6 +1059,67 @@ async fn an_agent_makes_a_space_only_where_the_person_allows_it() {
 }
 
 #[tokio::test]
+async fn an_assistant_deletes_only_the_requested_task() {
+    let hub = cloud().await;
+    let client = hub.client();
+    let (_, device) = person(&hub, "a@example.test").await;
+    let (home, board) = space(&client, &device, "Work").await;
+    let (access, _, _) = connect(
+        &client,
+        &device,
+        "Assistant",
+        json!({"write": true, "spaces": [{"space_id": home, "access": "write"}]}),
+    )
+    .await;
+    let catalog = mcp(&client, &access, "tools/list", json!({})).await.json();
+    let delete = catalog["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "delete_task")
+        .unwrap();
+    assert_eq!(delete["annotations"]["destructiveHint"], true);
+    assert_eq!(delete["annotations"]["readOnlyHint"], false);
+    let keep = task(&client, &device, &board, "Keep").await;
+    let made = tool(
+        &client,
+        &access,
+        "create_task",
+        json!({"title":"Temporary","list_id":board}),
+    )
+    .await
+    .unwrap();
+    let id = made["task_id"].as_str().unwrap();
+    let args = json!({"task_id": id});
+    for invalid in [json!({}), json!({"task_id": id, "list_id": board})] {
+        assert!(tool(&client, &access, "delete_task", invalid).await.is_err());
+    }
+    let (reader, _, _) = connect(&client, &device, "Reader", json!({"write":false,"all_spaces":true})).await;
+    let refused = mcp(
+        &client,
+        &reader,
+        "tools/call",
+        json!({"name":"delete_task","arguments":args}),
+    )
+    .await;
+    assert_eq!(refused.status, 403);
+    assert!(tool(&client, &access, "get_task", args.clone()).await.is_ok());
+    let deleted = tool(&client, &access, "delete_task", args.clone()).await.unwrap();
+    assert_eq!(deleted, json!({"task_id": id, "deleted": true}));
+    let missing = tool(&client, &access, "get_task", args.clone()).await.unwrap_err();
+    assert_eq!(tool(&client, &access, "delete_task", args).await.unwrap_err(), missing);
+    assert_eq!(
+        client.get(&format!("/api/v1/tasks/{id}"), Some(&device)).await.status,
+        404
+    );
+    assert!(
+        tool(&client, &access, "get_task", json!({"task_id": keep}))
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
 async fn a_mad_agent_is_slowed_down() {
     let hub = cloud().await;
     let client = hub.client();
@@ -1069,7 +1138,15 @@ async fn a_mad_agent_is_slowed_down() {
     for index in 0..32 {
         let id = task(&client, &device, &board, &format!("T{index}")).await;
         let path = format!("/api/v1/tasks/{id}");
-        if rest(&client, "DELETE", &path, &agent, Value::Null).await.status == 204 {
+        let deleted = if index % 2 == 0 {
+            tool(&client, &agent, "delete_task", json!({"task_id":id}))
+                .await
+                .is_ok()
+        } else {
+            rest(&client, "DELETE", &path, &agent, Value::Null).await.status == 204
+        };
+        assert_eq!(deleted, index < 30);
+        if deleted {
             gone += 1;
         }
     }
