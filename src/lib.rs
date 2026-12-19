@@ -5,22 +5,32 @@
 //! - `http`: the HTTP side (`/v1`, the socket, files, the first hub's requests), calling into `hub`.
 //! - `net`: listening, TLS with the hub's own certificate (`identity`); `discovery`: the local network.
 //! - `transfers`: files people offer each other.
-//! - `store`: the SQLite file; `joining`, `pomodoro`: what they say.
+//! - `db`: SQLite or PostgreSQL, behind one connection type; `store`: the schema, devices and values; `tasks`: people,
+//!   spaces, lists, tasks. `import`: from a SQLite file to PostgreSQL. `lease`: one hub at a time on one database.
+//! - `live`: the sockets' queues and whose turn it is; `storage`: files, in folders or a bucket; `metrics`, `monitor`.
+//! - `joining`, `pomodoro`: what they say.
 
 pub mod admin;
 pub mod api;
 pub mod config;
+pub mod db;
 pub mod discovery;
 pub mod http;
 pub mod hub;
 pub mod identity;
+pub mod import;
 pub mod joining;
+pub mod lease;
 mod letter;
+pub mod live;
 mod mail;
+pub mod metrics;
+pub mod monitor;
 pub mod net;
 pub mod pomodoro;
 pub mod py;
 pub mod random;
+pub mod storage;
 pub mod store;
 pub mod tasks;
 pub mod transfers;
@@ -36,30 +46,43 @@ pub async fn serve(config: config::Config) -> Result<(), String> {
         let what = what.to_string();
         move |error: std::io::Error| format!("{what}: {error}")
     };
-    if let Some(parent) = config.db.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(failed("the database's folder"))?;
-    }
-    let store = store::Store::open_in(&config.db, config.mode).map_err(|error| format!("the database: {error}"))?;
-    store.claim_mode(config.mode, config.force_mode)?;
+    let monitor = monitor::Monitor::start(&config).map_err(failed("the metrics port"))?;
+    // Two hubs on one database would each tell only their own devices, so one works and another waits to take over:
+    // before it changes the schema, so never under the feet of the one that works.
+    let lease = match &config.postgres {
+        Some(postgres) => Some(lease::Lease::take(postgres.settings.clone()).await?),
+        None => None,
+    };
+    let database = open_database(&config).await?;
+    database
+        .acquire()
+        .await
+        .map_err(|error| format!("the database: {error}"))?
+        .claim_mode(config.mode, config.force_mode)
+        .await?;
     if config.cloud.is_some() {
-        return serve_cloud(config, store).await;
+        return serve_cloud(config, database, monitor, lease).await;
     }
     let identity = identity::identity(&config.data_dir.join("tls")).map_err(failed("the certificate"))?;
     let hub = hub::Hub::new(
-        store,
+        database.clone(),
         hub::HubConfig {
             name: config.name.clone(),
             tls_port: config.tls_port,
             fingerprint: identity.fingerprint.clone(),
             data_dir: Some(config.data_dir.clone()),
+            s3: config.s3.clone(),
+            files_total: config.files_total,
             setup_token: config.setup_token.clone(),
             phone_url: config.phone_url.clone(),
             clock: tasks::Clock::new(&config.time_zone)?,
             cloud: config.cloud.clone(),
         },
     )
+    .await
     .map_err(|error| format!("the database: {error}"))?;
     hub.configure_hosted_assistant(config.plain_port.is_some())?;
+    start_work(&hub).await?;
     let router = http::router(Arc::clone(&hub));
     if let Some(port) = config.api_port {
         let listener = net::listen(Some(config.api_bind), port).map_err(failed("the API port"))?;
@@ -93,17 +116,71 @@ pub async fn serve(config: config::Config) -> Result<(), String> {
             .map_err(failed("the discovery port"))?;
         tokio::spawn(discovery::run(socket, Arc::clone(&hub)));
     }
-    hub.start();
-    tokio::spawn(http::clean_every_hour(Some(config.data_dir.clone())));
-    tokio::spawn(transfers::sweep(Arc::clone(&hub)));
-
     tokio::spawn(setup_codes(Arc::clone(&hub), config.data_dir.join("first-code.txt")));
+    monitor.serving(&hub);
+    run(hub, lease, monitor).await
+}
 
-    stopped().await;
+/// The hub's database, its schema up to date. One that does not answer yet (both started together) is waited for a
+/// little; there is no other to fall back to.
+pub async fn open_database(config: &config::Config) -> Result<db::Database, String> {
+    let Some(postgres) = &config.postgres else {
+        if let Some(parent) = config.db.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|error| format!("the database's folder: {error}"))?;
+        }
+        return store::open_in(&config.db, config.mode)
+            .await
+            .map_err(|error| format!("the database: {error}"));
+    };
+    let migrate = postgres
+        .migrate_at_start
+        .then(|| postgres.migrate.as_ref().unwrap_or(&postgres.settings));
+    let mut tries = 0;
+    loop {
+        match store::open_postgres(&postgres.settings, migrate, config.mode).await {
+            Ok(database) => return Ok(database),
+            Err(error) if error.is_unavailable() && tries < 30 => {
+                tries += 1;
+                tracing::warn!("waiting for the database: {error}");
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            Err(error) => return Err(format!("the database: {error}")),
+        }
+    }
+}
+
+/// What the hub does besides answering.
+async fn start_work(hub: &Arc<hub::Hub>) -> Result<(), String> {
+    hub.start().await.map_err(|error| format!("the database: {error}"))?;
+    tokio::spawn(http::clean_often(Arc::clone(hub)));
+    tokio::spawn(transfers::sweep(Arc::clone(hub)));
+    Ok(())
+}
+
+/// Until it is told to stop or its lease is lost; then the devices are told to connect again, what is being answered
+/// gets a moment, and what is only in memory is written.
+async fn run(hub: Arc<hub::Hub>, mut lease: Option<lease::Lease>, monitor: monitor::Monitor) -> Result<(), String> {
+    let lost = async {
+        match &mut lease {
+            Some(lease) => lease.lost().await,
+            None => std::future::pending().await,
+        }
+    };
+    let lost = tokio::select! {
+        () = stopped() => false,
+        () = lost => true,
+    };
     tracing::info!("stopping");
-    hub.shutdown();
-    // A moment for the goodbyes to go out.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    monitor.stopping();
+    hub.shutdown().await;
+    net::finish(std::time::Duration::from_secs(10)).await;
+    if let Some(lease) = lease {
+        lease.give_up().await;
+    }
+    hub.database.close().await;
+    if lost {
+        return Err("another hub may have taken over this database: this one stops (and may be started again)".into());
+    }
     Ok(())
 }
 
@@ -128,27 +205,37 @@ pub fn cloud_router(hub: Arc<hub::Hub>, public_url: &str) -> axum::Router {
                 axum::response::IntoResponse::into_response(http::Failure::status(axum::http::StatusCode::NOT_FOUND))
             }
         })
+        .layer(axum::middleware::from_fn(http::watched))
 }
 
 /// A cloud hub (`ONDAERO_HUB_MODE=cloud`): plain HTTP on one port behind the platform's TLS proxy, with no
 /// certificate of its own, no discovery, no setup code and no protocol 1.
-async fn serve_cloud(config: config::Config, store: store::Store) -> Result<(), String> {
+async fn serve_cloud(
+    config: config::Config,
+    database: db::Database,
+    monitor: monitor::Monitor,
+    lease: Option<lease::Lease>,
+) -> Result<(), String> {
     let cloud = config.cloud.clone().ok_or("not a cloud hub")?;
     let hub = hub::Hub::new(
-        store,
+        database.clone(),
         hub::HubConfig {
             name: config.name.clone(),
             tls_port: public_port(&cloud.public_url),
             fingerprint: String::new(),
             data_dir: Some(config.data_dir.clone()),
+            s3: config.s3.clone(),
+            files_total: config.files_total,
             setup_token: None,
             phone_url: None,
             clock: tasks::Clock::new(&config.time_zone)?,
             cloud: Some(cloud.clone()),
         },
     )
+    .await
     .map_err(|error| format!("the database: {error}"))?;
     mail::install(&hub, false).map_err(|reason| format!("mail: {reason}"))?;
+    start_work(&hub).await?;
     let listener = net::listen(config.bind, config.http_port).map_err(|error| format!("the HTTP port: {error}"))?;
     let proxies = Arc::new(cloud.trusted_proxies.clone());
     let router = cloud_router(Arc::clone(&hub), &cloud.public_url);
@@ -162,14 +249,8 @@ async fn serve_cloud(config: config::Config, store: store::Store) -> Result<(), 
         }
         _ => tracing::info!("no operator listener (ONDAERO_HUB_ADMIN_TOKEN is not set)"),
     }
-    hub.start();
-    tokio::spawn(http::clean_every_hour(Some(config.data_dir.clone())));
-    tokio::spawn(transfers::sweep(Arc::clone(&hub)));
-    stopped().await;
-    tracing::info!("stopping");
-    hub.shutdown();
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    Ok(())
+    monitor.serving(&hub);
+    run(hub, lease, monitor).await
 }
 
 async fn stopped() {
@@ -195,7 +276,14 @@ mod hosted_openai;
 async fn setup_codes(hub: Arc<hub::Hub>, path: std::path::PathBuf) {
     let mut shown_last: Option<Option<String>> = None;
     loop {
-        let code = hub.first_invite(&mut hub.lock());
+        let code = match hub.db().await {
+            Ok(mut db) => hub.first_invite(&mut db).await,
+            Err(error) => {
+                tracing::warn!("the setup code waits for the database: {error}");
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                continue;
+            }
+        };
         if shown_last.as_ref() != Some(&code) {
             match &code {
                 Some(code) => {

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- PostgreSQL 17 for a cloud hub (`ONDAERO_HUB_DATABASE_BACKEND=postgres`, `ONDAERO_HUB_DATABASE_URL`); a self-hosted
+  hub keeps SQLite and needs no new setting. `ondaero-hub import-sqlite` moves everything, compared table by table;
+  devices keep their tokens. `export-sqlite` is the way back. Schema 17.
+- **Before updating a cloud hub that has a SQLite file, set `ONDAERO_HUB_DATABASE_BACKEND=sqlite`**: a cloud hub no
+  longer picks a database by itself and does not start without it.
+- Files in an S3-compatible bucket (`ONDAERO_HUB_FILES=s3`, `ondaero-hub files move`).
+- `/metrics`, `/livez`, `/readyz` on a port of their own (`ONDAERO_HUB_METRICS_PORT`), `ondaero-hub healthcheck`.
+- A second hub on the same PostgreSQL database waits and takes over.
+- A device that reads too slowly or sends too much is let go; it connects again by itself.
+- While the database is away the hub answers 503 and goes on when it is back.
+- Fixed: the answer to a refused upload could be lost; a device let in could see its request as still waiting; an open
+  socket used 256 KiB of buffers.
 - `DELETE /api/v1/tasks/{id}`. API tokens: at most 50 working ones per person, listed with the device they were made
   on; an API token may revoke only itself.
 - For assistants: how a team is doing in one answer (MCP `team_overview`, REST `GET /spaces/{space}/overview`), and

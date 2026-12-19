@@ -35,6 +35,25 @@ fn letter(subject: &str, text: String) -> MultiPart {
     )
 }
 
+fn compose(
+    builder: lettre::message::MessageBuilder,
+    subject: &str,
+    text: String,
+    reply_to: Option<lettre::Address>,
+) -> Result<Message, lettre::error::Error> {
+    let builder = builder.subject(subject);
+    // Never turn visitor content into invitation links or branded sign-in instructions.
+    if let Some(address) = reply_to {
+        builder
+            .reply_to(Mailbox::new(None, address))
+            .header(ContentType::TEXT_PLAIN)
+            .header(lettre::message::header::ContentTransferEncoding::Base64)
+            .body(text)
+    } else {
+        builder.multipart(letter(subject, text))
+    }
+}
+
 pub fn install(hub: &Hub, plain: bool) -> Result<(), &'static str> {
     let Some(host) = setting("HOST") else {
         return Ok(());
@@ -84,31 +103,27 @@ pub fn install(hub: &Hub, plain: bool) -> Result<(), &'static str> {
     // A cloud hub mails every sign-in: a longer queue.
     let (tx, mut rx) = mpsc::channel::<Message>(if hub.is_cloud() { 256 } else { 32 });
     // A message to the queue: whether it was taken.
-    let queue = Arc::new(move |to: &str, subject: &str, text: String| {
-        let Ok(to) = to.parse() else { return false };
-        let builder = Message::builder()
-            .to(to)
-            .from(from.clone())
-            .subject(subject);
-        // Never turn visitor content into invitation links or branded sign-in instructions.
-        let message = if subject.starts_with("Ondaero website / ") {
-            builder.body(text)
-        } else {
-            builder.multipart(letter(subject, text))
-        };
-        let Ok(message) = message else {
-            return false;
-        };
-        tx.try_send(message).is_ok()
-    });
+    let queue = Arc::new(
+        move |to: &str, subject: &str, text: String, reply_to: Option<lettre::Address>| {
+            let Ok(to) = to.parse() else { return false };
+            let builder = Message::builder().to(to).from(from.clone());
+            let message = compose(builder, subject, text, reply_to);
+            let Ok(message) = message else {
+                return false;
+            };
+            tx.try_send(message).is_ok()
+        },
+    );
     let invites = Arc::clone(&queue);
     if !hub.set_invite_mail_sink(Arc::new(move |address, invite| {
         let mail = crate::letter::workspace_invite(invite);
-        invites(address, &mail.subject, mail.text)
+        invites(address, &mail.subject, mail.text, None)
     })) {
         return Err("SMTP invite provider already configured");
     }
-    if !hub.set_mail_sink(Arc::new(move |to, subject, text| queue(to, subject, text.to_string()))) {
+    if !hub.set_mail_sink_with_reply_to(Arc::new(move |to, subject, text, reply_to| {
+        queue(to, subject, text.to_string(), reply_to)
+    })) {
         return Err("SMTP mail already configured");
     }
     tokio::spawn(async move {
@@ -148,13 +163,44 @@ mod letter_tests {
     use super::*;
 
     #[test]
+    fn contact_mail_preserves_utf8_in_plain_text() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let text = "Unverified visitor email: test@example.org\n\nПроверка связи. Ёж, їжак, café 🌊 <b>текст</b>";
+        let subject = "Ondaero website / Support";
+        let builder = Message::builder()
+            .to("inbox@example.org".parse().unwrap())
+            .from("noreply@example.org".parse().unwrap());
+        let message = compose(
+            builder,
+            subject,
+            text.to_owned(),
+            Some("test@example.org".parse().unwrap()),
+        )
+        .unwrap();
+        let raw = String::from_utf8(message.formatted()).unwrap();
+        let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("Content-Type: text/plain; charset=utf-8"), "{headers}");
+        assert!(headers.contains("Content-Transfer-Encoding: base64"));
+        assert_eq!(headers.matches("Reply-To:").count(), 1);
+        assert!(headers.lines().any(|line| line == "Reply-To: test@example.org"));
+        assert!(headers.lines().any(|line| line == "To: inbox@example.org"));
+        assert!(headers.lines().any(|line| line == "From: noreply@example.org"));
+        let decoded = STANDARD.decode(body.lines().collect::<String>()).unwrap();
+        assert_eq!(String::from_utf8(decoded).unwrap().replace("\r\n", "\n"), text);
+    }
+
+    #[test]
     fn a_mail_has_its_text_its_html_and_the_logo_the_html_shows() {
-        let message = Message::builder()
+        let builder = Message::builder()
             .to("someone@example.com".parse().unwrap())
-            .from("Ondaero <noreply@example.com>".parse().unwrap())
-            .subject("Your Ondaero sign-in code")
-            .multipart(letter("Your Ondaero sign-in code", "Your code:\n\n482913\n".into()))
-            .unwrap();
+            .from("Ondaero <noreply@example.com>".parse().unwrap());
+        let message = compose(
+            builder,
+            "Your Ondaero sign-in code",
+            "Your code:\n\n482913\n".into(),
+            None,
+        )
+        .unwrap();
         let raw = String::from_utf8_lossy(&message.formatted()).to_string();
         for part in [
             "multipart/alternative",
@@ -165,6 +211,7 @@ mod letter_tests {
         ] {
             assert!(raw.contains(part), "{part}");
         }
+        assert!(!raw.contains("Reply-To:"));
         assert!(raw.contains("Content-ID: <logo>"));
         assert!(raw.contains("Content-Disposition: inline"));
     }

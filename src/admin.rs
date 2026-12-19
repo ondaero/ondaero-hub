@@ -17,6 +17,7 @@ use axum::routing::{delete, get, post};
 
 use serde_json::{Value, json};
 
+use crate::db::Db;
 use crate::http::{Answer, Failure, body, json};
 use crate::hub::{Hub, db_error};
 use crate::tasks;
@@ -60,21 +61,26 @@ async fn checked(State(admin): Shared, request: Request, next: Next) -> Response
     next.run(request).await
 }
 
-fn count(db: &rusqlite::Connection, sql: &str, args: impl rusqlite::Params) -> rusqlite::Result<i64> {
-    db.query_row(sql, args, |row| row.get(0))
+async fn count(db: &mut Db, sql: &str, args: impl crate::db::Params) -> crate::db::Result<i64> {
+    db.query_row(sql, args, |row| row.get(0)).await
 }
 
 /// Accounts, devices, sockets, mail and storage.
 async fn stats(State(admin): Shared) -> Answer {
-    let (accounts, disabled, devices, sockets, attachments) = {
+    let mut db = admin.hub.db().await?;
+    let accounts = count(&mut db, "SELECT COUNT(*) FROM users WHERE email IS NOT NULL", ()).await?;
+    let attachments = count(
+        &mut db,
+        "SELECT CAST(COALESCE(SUM(size), 0) AS BIGINT) FROM attachments",
+        (),
+    )
+    .await?;
+    let (disabled, devices, sockets) = {
         let st = admin.hub.lock();
-        let db = st.store.connection();
         (
-            count(db, "SELECT COUNT(*) FROM users WHERE email IS NOT NULL", [])?,
             st.disabled.len(),
             st.devices.len(),
             st.sockets.values().map(|peers| peers.len()).sum::<usize>(),
-            count(db, "SELECT COALESCE(SUM(size), 0) FROM attachments", [])?,
         )
     };
     let files = match admin.hub.config.data_dir.clone() {
@@ -113,8 +119,9 @@ async fn find(State(admin): Shared, bytes: Bytes) -> Answer {
     let data = body(&bytes)?;
     let email = tasks::clean_email(data.get("email").and_then(Value::as_str).unwrap_or_default())
         .ok_or_else(|| Failure::new(StatusCode::BAD_REQUEST, "email"))?;
-    let st = admin.hub.lock();
-    match tasks::person_by_email(st.store.connection(), &email).map_err(db_error)? {
+    let mut db = admin.hub.db().await?;
+    let db = &mut db;
+    match tasks::person_by_email(db, &email).await.map_err(db_error)? {
         Some(id) => Ok(json(&json!({"id": id}))),
         None => Err(Failure::new(StatusCode::NOT_FOUND, "no such account")),
     }
@@ -122,40 +129,46 @@ async fn find(State(admin): Shared, bytes: Bytes) -> Answer {
 
 /// An account in counts: no names, no e-mail, nothing it wrote.
 async fn show(State(admin): Shared, Path(id): Path<String>) -> Answer {
-    let st = admin.hub.lock();
-    let db = st.store.connection();
+    let mut db = admin.hub.db().await?;
+    let db = &mut db;
     type Row = (i64, Option<String>, Option<i64>, Option<String>);
-    let row: Option<Row> = rusqlite::OptionalExtension::optional(db.query_row(
-        "SELECT created_ms, created_via, disabled_ms, time_zone FROM users WHERE id = ?",
-        [&id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    ))?;
+    let row: Option<Row> = crate::db::OptionalExtension::optional(
+        db.query_row(
+            "SELECT created_ms, created_via, disabled_ms, time_zone FROM users WHERE id = ?",
+            [&id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .await,
+    )?;
     let Some((created_ms, created_via, disabled_ms, time_zone)) = row else {
         return Err(Failure::new(StatusCode::NOT_FOUND, "no such account"));
     };
-    let online = st
-        .devices
-        .values()
-        .filter(|device| device.user_id == id && st.sockets.contains_key(&device.id))
-        .count();
+    let online = {
+        let st = admin.hub.lock();
+        st.devices
+            .of(&id)
+            .filter(|device| st.sockets.contains_key(&device.id))
+            .count()
+    };
     Ok(json(&json!({
         "id": id,
         "created_ms": created_ms,
         "created_via": created_via,
         "disabled_ms": disabled_ms,
         "time_zone": time_zone,
-        "devices": count(db, "SELECT COUNT(*) FROM devices WHERE user_id = ?", [&id])?,
+        "devices": count(db, "SELECT COUNT(*) FROM devices WHERE user_id = ?", [&id]).await?,
         "devices_online": online,
-        "spaces": count(db, "SELECT COUNT(*) FROM space_members WHERE user_id = ?", [&id])?,
-        "tasks_created": count(db, "SELECT COUNT(*) FROM tasks WHERE created_by = ? AND deleted = 0", [&id])?,
-        "attachment_bytes": tasks::attachment_bytes(db, &id).map_err(db_error)?,
-        "api_tokens": count(db, "SELECT COUNT(*) FROM api_tokens WHERE user_id = ? AND revoked_ms IS NULL", [&id])?,
+        "spaces": count(db, "SELECT COUNT(*) FROM space_members WHERE user_id = ?", [&id]).await?,
+        "tasks_created": count(db, "SELECT COUNT(*) FROM tasks WHERE created_by = ? AND deleted = 0", [&id]).await?,
+        "attachment_bytes": tasks::attachment_bytes(db, &id).await.map_err(db_error)?,
+        "api_tokens": count(db, "SELECT COUNT(*) FROM api_tokens WHERE user_id = ? AND revoked_ms IS NULL", [&id]).await?,
     })))
 }
 
 async fn set_disabled(admin: &Admin, id: &str, disabled: bool) -> Answer {
-    let mut st = admin.hub.lock();
-    if !admin.hub.set_disabled(&mut st, id, disabled)? {
+    let mut db = admin.hub.db().await?;
+    let db = &mut db;
+    if !admin.hub.set_disabled(db, id, disabled).await? {
         return Err(Failure::new(StatusCode::NOT_FOUND, "no such account"));
     }
     tracing::info!("an account was {}", if disabled { "disabled" } else { "enabled" });
@@ -171,8 +184,9 @@ async fn enable(State(admin): Shared, Path(id): Path<String>) -> Answer {
 }
 
 async fn device_remove(State(admin): Shared, Path(id): Path<String>) -> Answer {
-    let mut st = admin.hub.lock();
-    if !admin.hub.remove_device(&mut st, &id, 4001, "removed")? {
+    let mut db = admin.hub.db().await?;
+    let db = &mut db;
+    if !admin.hub.remove_device(db, &id, 4001, "removed").await? {
         return Err(Failure::new(StatusCode::NOT_FOUND, "no such device"));
     }
     tracing::info!("the operator removed a device");
@@ -181,8 +195,9 @@ async fn device_remove(State(admin): Shared, Path(id): Path<String>) -> Answer {
 
 /// Deletes an account as it would itself (`Hub::delete_account`).
 async fn account_delete(State(admin): Shared, Path(id): Path<String>) -> Answer {
-    let mut st = admin.hub.lock();
-    if !admin.hub.delete_account(&mut st, &id)? {
+    let mut db = admin.hub.db().await?;
+    let db = &mut db;
+    if !admin.hub.delete_account(db, &id).await? {
         return Err(Failure::new(StatusCode::NOT_FOUND, "no such account"));
     }
     tracing::info!("the operator deleted an account");
@@ -191,9 +206,9 @@ async fn account_delete(State(admin): Shared, Path(id): Path<String>) -> Answer 
 
 /// What the account would export itself, for the operator to hand to it (a request under data protection law).
 async fn export(State(admin): Shared, Path(id): Path<String>) -> Answer {
-    let st = admin.hub.lock();
-    let db = st.store.connection();
-    let known: i64 = count(db, "SELECT COUNT(*) FROM users WHERE id = ?", [&id])?;
+    let mut db = admin.hub.db().await?;
+    let db = &mut db;
+    let known: i64 = count(db, "SELECT COUNT(*) FROM users WHERE id = ?", [&id]).await?;
     if known == 0 {
         return Err(Failure::new(StatusCode::NOT_FOUND, "no such account"));
     }
@@ -203,7 +218,9 @@ async fn export(State(admin): Shared, Path(id): Path<String>) -> Answer {
         principal: String::new(),
     };
     Ok(json(
-        &tasks::export(db, &actor, &admin.hub.config.clock).map_err(db_error)?,
+        &tasks::export(db, &actor, &admin.hub.config.clock)
+            .await
+            .map_err(db_error)?,
     ))
 }
 

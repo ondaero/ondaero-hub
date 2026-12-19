@@ -46,7 +46,7 @@ fn public(address: IpAddr) -> bool {
     }
 }
 
-fn connector() -> TlsConnector {
+pub(crate) fn connector() -> TlsConnector {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };

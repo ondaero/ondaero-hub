@@ -2,8 +2,6 @@
 //! Files offered to other people (`crate::transfers`), for devices. Everything about someone else's transfer answers
 //! as for an unknown one.
 
-use std::path::PathBuf;
-
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Path as UrlPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
@@ -11,9 +9,10 @@ use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use serde_json::json;
 
-use super::files::{FILE_MAX, file_name, served, too_large};
+use super::files::{FILE_MAX, file_name, too_large};
 use super::{Answer, AppState, Failure, authorized, json, query, room};
-use crate::hub::{Hub, State as HubState};
+use crate::db::Db;
+use crate::storage::{Kind, as_download};
 use crate::transfers::{self, PAIR_MAX, PERSON_MAX};
 
 pub fn routes() -> Router<AppState> {
@@ -32,17 +31,6 @@ fn unknown() -> Failure {
     Failure::coded(StatusCode::NOT_FOUND, "not_found", "no such transfer")
 }
 
-fn folder(hub: &Hub) -> Result<PathBuf, Failure> {
-    let folder = hub
-        .config
-        .data_dir
-        .as_deref()
-        .ok_or(Failure::status(StatusCode::NOT_FOUND))?
-        .join("transfers");
-    std::fs::create_dir_all(&folder).map_err(|_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR))?;
-    Ok(folder)
-}
-
 /// A name that shows as it is: no control characters, and none that turn the text round (`photoexe.jpg` for
 /// `photogpj.exe`).
 fn shown_name(raw: &str) -> String {
@@ -55,15 +43,15 @@ fn shown_name(raw: &str) -> String {
 }
 
 async fn listed(State(hub): State<AppState>, headers: HeaderMap) -> Answer {
-    let device = authorized(&hub, &headers)?;
-    let st = hub.lock();
-    let found = transfers::list(st.store.connection(), &device.user_id)?;
+    let device = authorized(&hub, &headers).await?;
+    let mut db = hub.db().await?;
+    let db = &mut db;
+    let found = transfers::list(db, &device.user_id).await?;
     Ok(json(&json!({"transfers": found})))
 }
 
 /// Whether `from` may offer `to` one more file now.
-fn may_offer(st: &HubState, from: &str, to: &str) -> Result<(), Failure> {
-    let db = st.store.connection();
+async fn may_offer(db: &mut Db, from: &str, to: &str) -> Result<(), Failure> {
     if from == to {
         return Err(Failure::coded(
             StatusCode::BAD_REQUEST,
@@ -71,17 +59,17 @@ fn may_offer(st: &HubState, from: &str, to: &str) -> Result<(), Failure> {
             "your own devices get files with /v1/files",
         ));
     }
-    if !transfers::connected(db, from, to)? {
+    if !transfers::connected(db, from, to).await? {
         return Err(Failure::coded(StatusCode::NOT_FOUND, "not_found", "no such person"));
     }
-    if transfers::blocked(db, to, from)? {
+    if transfers::blocked(db, to, from).await? {
         return Err(Failure::coded(
             StatusCode::FORBIDDEN,
             "blocked",
             "this person takes no files from you",
         ));
     }
-    let (pair, all) = transfers::waiting(db, from, to)?;
+    let (pair, all) = transfers::waiting(db, from, to).await?;
     if pair >= PAIR_MAX || all >= PERSON_MAX {
         return Err(Failure::coded(
             StatusCode::TOO_MANY_REQUESTS,
@@ -94,15 +82,16 @@ fn may_offer(st: &HubState, from: &str, to: &str) -> Result<(), Failure> {
 
 /// `POST /v1/transfers?to=<person>&name=<name>`, the body the file: offered once it is all here.
 async fn offer(State(hub): State<AppState>, request: Request) -> Answer {
-    let device = authorized(&hub, request.headers())?;
-    let folder = folder(&hub)?;
+    let device = authorized(&hub, request.headers()).await?;
+    room::storage(&hub)?;
     let asked = query(request.uri());
     let to = asked.get("to").cloned().unwrap_or_default();
     let name = shown_name(asked.get("name").map_or("", String::as_str));
     {
-        let mut st = hub.lock();
-        may_offer(&st, &device.user_id, &to)?;
-        if !st.transfers.take(&device.user_id) {
+        let mut db = hub.db().await?;
+        let db = &mut db;
+        may_offer(db, &device.user_id, &to).await?;
+        if !hub.lock().transfers.take(&device.user_id) {
             return Err(Failure::coded(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too_many",
@@ -112,27 +101,32 @@ async fn offer(State(hub): State<AppState>, request: Request) -> Answer {
     }
     let length = room::length_of(&request);
     let room = room::take(&hub, &device.user_id, length, FILE_MAX, true, too_large).await?;
-    let id = crate::random::token_urlsafe(18);
-    let path = folder.join(&id);
-    let partial = room::receive(request, &path, &room, too_large).await?;
-    partial.keep()?;
-    let offered = || -> Result<_, Failure> {
-        let st = hub.lock();
+    let partial = room::receive(request, Kind::Transfer, &room, too_large).await?;
+    let id = partial.id.as_str();
+    partial.keep().await?;
+    let offered: Result<_, Failure> = async {
+        let mut db = hub.db().await?;
+        let db = &mut db;
         // Asked again: much may have changed while a big file came in.
-        if !st.devices.contains_key(&device.id) || st.disabled.contains(&device.user_id) {
-            return Err(Failure::status(StatusCode::UNAUTHORIZED));
+        {
+            let st = hub.lock();
+            if !st.devices.contains_key(&device.id) || st.disabled.contains(&device.user_id) {
+                return Err(Failure::status(StatusCode::UNAUTHORIZED));
+            }
         }
-        may_offer(&st, &device.user_id, &to)?;
-        let db = st.store.connection();
-        transfers::add(db, &device.user_id, &to, &id, &name, partial.size, &partial.sha256)?;
-        hub.transfer_told(&st, &id);
-        let transfer = transfers::get(db, &device.user_id, &id)?.ok_or_else(unknown)?;
-        Ok(transfers::wire(db, &transfer, &device.user_id)?)
-    };
-    match offered() {
+        // The offers to one person, one at a time: the limit on those waiting holds.
+        let _turn = hub.turn(&format!("offer:{to}")).await;
+        may_offer(db, &device.user_id, &to).await?;
+        transfers::add(db, &device.user_id, &to, id, &name, partial.size, &partial.sha256).await?;
+        hub.transfer_told(db, id).await;
+        let transfer = transfers::get(db, &device.user_id, id).await?.ok_or_else(unknown)?;
+        Ok(transfers::wire(db, &transfer, &device.user_id).await?)
+    }
+    .await;
+    match offered {
         Ok(shown) => Ok((StatusCode::CREATED, json(&shown)).into_response()),
         Err(failure) => {
-            let _ = std::fs::remove_file(&path);
+            partial.discard().await;
             Err(failure)
         }
     }
@@ -145,37 +139,38 @@ async fn act(
     UrlPath((id, action)): UrlPath<(String, String)>,
     headers: HeaderMap,
 ) -> Answer {
-    let device = authorized(&hub, &headers)?;
+    let device = authorized(&hub, &headers).await?;
     let person = &device.user_id;
-    let st = hub.lock();
-    let db = st.store.connection();
-    let transfer = transfers::get(db, person, &id)?.ok_or_else(unknown)?;
+    let mut db = hub.db().await?;
+    let db = &mut db;
+    let transfer = transfers::get(db, person, &id).await?.ok_or_else(unknown)?;
     let here = transfer.device.as_deref() == Some(device.id.as_str());
     if (transfer.from == *person) != (action == "cancel") {
         return Err(unknown());
     }
     let done = match action.as_str() {
         "accept" => {
-            if transfer.live() && !transfers::connected(db, &transfer.from, &transfer.to)? {
-                hub.transfer_end(&st, &id, "cancelled")?;
+            if transfer.live() && !transfers::connected(db, &transfer.from, &transfer.to).await? {
+                hub.transfer_end(db, &id, "cancelled").await?;
             }
             // Said again by the same device: the same answer.
-            hub.transfer_accept(&st, &id, &device.id)? || (here && transfer.status == "accepted" && transfer.live())
+            hub.transfer_accept(db, &id, &device.id).await?
+                || (here && transfer.status == "accepted" && transfer.live())
         }
-        "decline" => transfer.status == "offered" && hub.transfer_end(&st, &id, "declined")?,
+        "decline" => transfer.status == "offered" && hub.transfer_end(db, &id, "declined").await?,
         "block" => {
-            transfers::set_block(db, person, &transfer.from, true)?;
+            transfers::set_block(db, person, &transfer.from, true).await?;
             // Whatever else of theirs is here goes too.
-            for other in transfers::waiting_from(db, &transfer.from, person)? {
-                hub.transfer_end(&st, &other, "declined")?;
+            for other in transfers::waiting_from(db, &transfer.from, person).await? {
+                hub.transfer_end(db, &other, "declined").await?;
             }
             true
         }
         "received" => {
             here && (transfer.status == "done"
-                || (transfer.status == "accepted" && hub.transfer_end(&st, &id, "done")?))
+                || (transfer.status == "accepted" && hub.transfer_end(db, &id, "done").await?))
         }
-        "cancel" => hub.transfer_end(&st, &id, "cancelled")?,
+        "cancel" => hub.transfer_end(db, &id, "cancelled").await?,
         _ => return Err(unknown()),
     };
     if !done {
@@ -185,58 +180,51 @@ async fn act(
             "this transfer was answered already, or is over",
         ));
     }
-    let transfer = transfers::get(db, person, &id)?.ok_or_else(unknown)?;
-    Ok(json(&transfers::wire(db, &transfer, person)?))
+    let transfer = transfers::get(db, person, &id).await?.ok_or_else(unknown)?;
+    Ok(json(&transfers::wire(db, &transfer, person).await?))
 }
 
 /// The file, to the device that said yes, while the two still share a space or a board.
 async fn content(State(hub): State<AppState>, UrlPath(id): UrlPath<String>, headers: HeaderMap, uri: Uri) -> Answer {
-    let device = authorized(&hub, &headers)?;
+    let device = authorized(&hub, &headers).await?;
     let transfer = {
-        let st = hub.lock();
-        let db = st.store.connection();
-        let found = transfers::get(db, &device.user_id, &id)?.ok_or_else(unknown)?;
+        let mut db = hub.db().await?;
+        let db = &mut db;
+        let found = transfers::get(db, &device.user_id, &id).await?.ok_or_else(unknown)?;
         if found.to != device.user_id
             || found.device.as_deref() != Some(device.id.as_str())
             || found.status != "accepted"
             || !found.live()
-            || !transfers::connected(db, &found.from, &found.to)?
+            || !transfers::connected(db, &found.from, &found.to).await?
         {
             return Err(unknown());
         }
         found
     };
-    // The id is one the hub made (it was found in the database): nothing reaches out of the folder.
-    let path = folder(&hub)?.join(&transfer.id);
-    if !path.is_file() {
-        return Err(unknown());
-    }
-    let mut response = served(path, headers, uri).await;
-    let disposition = format!("attachment; filename*=UTF-8''{}", crate::py::quote(&transfer.name));
-    let headers = response.headers_mut();
-    if let Ok(value) = HeaderValue::from_str(&disposition) {
-        headers.insert(header::CONTENT_DISPOSITION, value);
-    }
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/octet-stream"),
-    );
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let served = room::storage(&hub)?
+        .serve(Kind::Transfer, &transfer.id, headers, uri)
+        .await;
+    let mut response = served.map_err(room::failed)?.ok_or_else(unknown)?;
+    as_download(&mut response, &transfer.name, "application/octet-stream");
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
 }
 
 async fn blocks(State(hub): State<AppState>, headers: HeaderMap) -> Answer {
-    let device = authorized(&hub, &headers)?;
-    let st = hub.lock();
-    let people = transfers::blocks(st.store.connection(), &device.user_id)?;
+    let device = authorized(&hub, &headers).await?;
+    let mut db = hub.db().await?;
+    let db = &mut db;
+    let people = transfers::blocks(db, &device.user_id).await?;
     Ok(json(&json!({"people": people})))
 }
 
 async fn unblock(State(hub): State<AppState>, UrlPath(person): UrlPath<String>, headers: HeaderMap) -> Answer {
-    let device = authorized(&hub, &headers)?;
-    let st = hub.lock();
-    if !transfers::set_block(st.store.connection(), &device.user_id, &person, false)? {
+    let device = authorized(&hub, &headers).await?;
+    let mut db = hub.db().await?;
+    let db = &mut db;
+    if !transfers::set_block(db, &device.user_id, &person, false).await? {
         return Err(Failure::coded(StatusCode::NOT_FOUND, "not_found", "no such person"));
     }
     Ok(StatusCode::NO_CONTENT.into_response())

@@ -4,6 +4,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -81,6 +82,33 @@ pub async fn serve_with(
     }
 }
 
+/// Requests being answered.
+static BUSY: AtomicUsize = AtomicUsize::new(0);
+
+struct Busy;
+
+impl Busy {
+    fn new() -> Busy {
+        BUSY.fetch_add(1, Ordering::Relaxed);
+        Busy
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Waits until what is being answered is, but not longer than `most` (and a moment for the last bytes to go out).
+pub async fn finish(most: Duration) {
+    let until = tokio::time::Instant::now() + most;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while BUSY.load(Ordering::Relaxed) > 0 && tokio::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn connection<I>(io: I, router: Router, peer: Peer, proxies: Option<Arc<Vec<Cidr>>>)
 where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
@@ -91,7 +119,13 @@ where
             request.extensions_mut().insert(ClientIp(client));
         }
         request.extensions_mut().insert(peer);
-        router.clone().oneshot(request.map(axum::body::Body::new))
+        let busy = Busy::new();
+        let answer = router.clone().oneshot(request.map(axum::body::Body::new));
+        async move {
+            let answer = answer.await;
+            drop(busy);
+            answer
+        }
     });
     let served = hyper::server::conn::http1::Builder::new()
         .timer(hyper_util::rt::TokioTimer::new())

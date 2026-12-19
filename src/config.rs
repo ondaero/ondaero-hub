@@ -3,6 +3,10 @@
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::db::PgSettings;
+use crate::storage::S3Config;
 
 /// How the hub is run: a person's or a family's own hub (the default), or the one public hub where anyone signs
 /// up with an e-mail code and every account sees only its own devices (`ONDAERO_HUB_MODE=cloud`).
@@ -109,6 +113,25 @@ pub struct Config {
     pub http_port: u16,
     /// Cloud mode only.
     pub cloud: Option<Cloud>,
+    /// PostgreSQL instead of the SQLite file `db` (`ONDAERO_HUB_DATABASE_BACKEND=postgres`).
+    pub postgres: Option<Postgres>,
+    /// The bucket files are kept in (`ONDAERO_HUB_FILES=s3`); none: the data folder.
+    pub s3: Option<S3Config>,
+    /// The most bytes of files on their way at once (`ONDAERO_HUB_FILES_TOTAL`).
+    pub files_total: u64,
+    /// `/metrics`, `/livez` and `/readyz` for the operator's monitoring (`ONDAERO_HUB_METRICS_PORT`; 0, off).
+    pub metrics_port: Option<u16>,
+    pub metrics_bind: IpAddr,
+}
+
+#[derive(Clone, Debug)]
+pub struct Postgres {
+    pub settings: PgSettings,
+    /// The role that changes the schema, if not the hub's own (`ONDAERO_HUB_DATABASE_MIGRATE_URL`).
+    pub migrate: Option<PgSettings>,
+    /// Whether the hub brings the schema up to date as it starts (`ONDAERO_HUB_DATABASE_MIGRATE=start`, the default)
+    /// or only `ondaero-hub migrate` does (`command`).
+    pub migrate_at_start: bool,
 }
 
 /// `ONDAERO_HUB_<name>` from the environment; `ISLE_HUB_<name>` still works.
@@ -149,6 +172,106 @@ fn count(source: Source, name: &str, default: u64) -> Result<u64, String> {
         .ok()
         .filter(|value| *value > 0)
         .ok_or_else(|| format!("ONDAERO_HUB_{name} is not a positive number: {value}"))
+}
+
+/// A secret: `ONDAERO_HUB_<name>`, or the text of the file `ONDAERO_HUB_<name>_FILE` names (a mounted secret).
+fn secret(source: Source, name: &str) -> Result<String, String> {
+    let value = setting_in(source, name, "");
+    let file = setting_in(source, &format!("{name}_FILE"), "");
+    if !value.is_empty() || file.is_empty() {
+        return Ok(value);
+    }
+    let text = read(Path::new(&file));
+    if text.is_empty() {
+        return Err(format!("ONDAERO_HUB_{name}_FILE: {file} cannot be read or is empty"));
+    }
+    Ok(text)
+}
+
+/// Where the database is. A cloud hub told to use PostgreSQL never falls back to a file: without its address, or with
+/// one that does not answer, it does not start.
+fn postgres(source: Source, mode: Mode) -> Result<Option<Postgres>, String> {
+    let url = secret(source, "DATABASE_URL")?;
+    match setting_in(source, "DATABASE_BACKEND", "").as_str() {
+        "sqlite" if url.is_empty() => return Ok(None),
+        "sqlite" => return Err("ONDAERO_HUB_DATABASE_BACKEND is sqlite, but ONDAERO_HUB_DATABASE_URL is given".into()),
+        "postgres" if url.is_empty() => {
+            return Err("ONDAERO_HUB_DATABASE_BACKEND=postgres needs ONDAERO_HUB_DATABASE_URL".into());
+        }
+        "postgres" => {}
+        "" if url.is_empty() && mode == Mode::Cloud => {
+            return Err(
+                "a cloud hub needs ONDAERO_HUB_DATABASE_BACKEND: postgres (with ONDAERO_HUB_DATABASE_URL), \
+                        or sqlite for a small one on a single file"
+                    .into(),
+            );
+        }
+        "" if url.is_empty() => return Ok(None),
+        "" => {}
+        other => {
+            return Err(format!(
+                "ONDAERO_HUB_DATABASE_BACKEND is postgres or sqlite, not {other}"
+            ));
+        }
+    }
+    let given = |url: &str| -> Result<PgSettings, String> {
+        let mut settings = PgSettings::new(url);
+        // What is wrong with it is said without it: it has the password.
+        settings
+            .options()
+            .map_err(|_| "ONDAERO_HUB_DATABASE_URL is not a postgres:// address".to_string())?;
+        settings.pool_min = count(source, "DB_POOL_MIN", 2)? as u32;
+        settings.pool_max = count(source, "DB_POOL_MAX", 20)? as u32;
+        settings.acquire = Duration::from_millis(count(source, "DB_ACQUIRE_TIMEOUT_MS", 5_000)?);
+        settings.statement = Duration::from_millis(count(source, "DB_STATEMENT_TIMEOUT_MS", 15_000)?);
+        if settings.pool_min > settings.pool_max {
+            return Err("ONDAERO_HUB_DB_POOL_MIN is more than ONDAERO_HUB_DB_POOL_MAX".into());
+        }
+        // One connection is the lease's (`lease`), one at least for work beside the longest of it.
+        if settings.pool_max < 2 {
+            return Err("ONDAERO_HUB_DB_POOL_MAX is at least 2".into());
+        }
+        Ok(settings)
+    };
+    let migrate_url = secret(source, "DATABASE_MIGRATE_URL")?;
+    Ok(Some(Postgres {
+        settings: given(&url)?,
+        migrate: if migrate_url.is_empty() {
+            None
+        } else {
+            Some(given(&migrate_url)?)
+        },
+        migrate_at_start: match setting_in(source, "DATABASE_MIGRATE", "start").as_str() {
+            "start" => true,
+            "command" => false,
+            other => return Err(format!("ONDAERO_HUB_DATABASE_MIGRATE is start or command, not {other}")),
+        },
+    }))
+}
+
+fn s3(source: Source) -> Result<Option<S3Config>, String> {
+    match setting_in(source, "FILES", "local").as_str() {
+        "local" => return Ok(None),
+        "s3" => {}
+        other => return Err(format!("ONDAERO_HUB_FILES is local or s3, not {other}")),
+    }
+    let needed = |name: &str, value: String| {
+        if value.is_empty() {
+            Err(format!("ONDAERO_HUB_FILES=s3 needs ONDAERO_HUB_{name}"))
+        } else {
+            Ok(value)
+        }
+    };
+    let config = S3Config {
+        endpoint: needed("S3_ENDPOINT", setting_in(source, "S3_ENDPOINT", ""))?,
+        region: setting_in(source, "S3_REGION", "us-east-1"),
+        bucket: needed("S3_BUCKET", setting_in(source, "S3_BUCKET", ""))?,
+        prefix: setting_in(source, "S3_PREFIX", ""),
+        access_key: needed("S3_ACCESS_KEY", secret(source, "S3_ACCESS_KEY")?)?,
+        secret_key: needed("S3_SECRET_KEY", secret(source, "S3_SECRET_KEY")?)?,
+    };
+    crate::storage::Bucket::new(config.clone())?;
+    Ok(Some(config))
 }
 
 impl Config {
@@ -248,7 +371,7 @@ impl Config {
                             .ok_or_else(|| format!("ONDAERO_HUB_TRUSTED_PROXIES: not an address range: {part}"))
                     })
                     .collect::<Result<_, _>>()?;
-                let admin_token = setting("ADMIN_TOKEN", "");
+                let admin_token = secret(source, "ADMIN_TOKEN")?;
                 if !admin_token.is_empty() && admin_token.chars().count() < 24 {
                     return Err("ONDAERO_HUB_ADMIN_TOKEN is too short (24 characters at least)".into());
                 }
@@ -309,6 +432,13 @@ impl Config {
                 .collect(),
             http_port: port(source, "HTTP_PORT", "8080")?,
             cloud,
+            postgres: postgres(source, mode)?,
+            s3: s3(source)?,
+            files_total: count(source, "FILES_TOTAL", crate::http::FILES_TOTAL)?,
+            metrics_port: Some(port(source, "METRICS_PORT", "0")?).filter(|port| *port != 0),
+            metrics_bind: setting("METRICS_BIND", "127.0.0.1")
+                .parse()
+                .map_err(|_| "ONDAERO_HUB_METRICS_BIND is not an address".to_string())?,
         })
     }
 }
@@ -352,10 +482,11 @@ mod tests {
         Config::from_source(&move |key| vars.get(key).cloned())
     }
 
-    const CLOUD: [(&str, &str); 3] = [
+    const CLOUD: [(&str, &str); 4] = [
         ("MODE", "cloud"),
         ("PUBLIC_URL", "https://hub.example.test"),
         ("SMTP_HOST", "smtp.example.test"),
+        ("DATABASE_BACKEND", "sqlite"),
     ];
 
     #[test]
@@ -453,5 +584,57 @@ mod tests {
         let mut with_token = CLOUD.to_vec();
         with_token.push(("TOKEN_FILE", &path));
         assert!(parse(&with_token).is_err());
+    }
+
+    #[test]
+    fn a_cloud_hub_never_takes_a_file_for_its_database_unasked() {
+        let cloud = |more: &[(&str, &str)]| {
+            let mut pairs: Vec<_> = CLOUD[..3].to_vec();
+            pairs.extend(more);
+            let mut vars: Vec<(String, String)> = Vec::new();
+            for (key, value) in &pairs {
+                vars.push((key.to_string(), value.to_string()));
+            }
+            let vars: Vec<(&str, &str)> = vars.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+            parse(&vars)
+        };
+        let url = ("DATABASE_URL", "postgres://hub:secret@db/ondaero");
+        assert!(cloud(&[]).is_err());
+        assert!(cloud(&[("DATABASE_BACKEND", "postgres")]).is_err());
+        assert!(cloud(&[("DATABASE_BACKEND", "sqlite"), url]).is_err());
+        assert!(cloud(&[("DATABASE_BACKEND", "mysql"), url]).is_err());
+        assert!(cloud(&[("DATABASE_BACKEND", "sqlite")]).unwrap().postgres.is_none());
+        let postgres = cloud(&[("DATABASE_BACKEND", "postgres"), url])
+            .unwrap()
+            .postgres
+            .unwrap();
+        assert_eq!((postgres.settings.pool_min, postgres.settings.pool_max), (2, 20));
+        assert!(postgres.migrate.is_none() && postgres.migrate_at_start);
+        // Never in a log or an error.
+        assert!(!format!("{postgres:?}").contains("secret"));
+        let wrong = cloud(&[("DATABASE_URL", "mysql://hub:secret@db/x")]).unwrap_err();
+        assert!(!wrong.contains("secret"), "{wrong}");
+        assert!(cloud(&[url, ("DB_POOL_MIN", "9"), ("DB_POOL_MAX", "4")]).is_err());
+        // A self-hosted hub: its file, unless told otherwise.
+        assert!(parse(&[]).unwrap().postgres.is_none());
+        assert!(parse(&[url]).unwrap().postgres.is_some());
+    }
+
+    #[test]
+    fn a_bucket_needs_all_of_its_settings() {
+        let s3 = [
+            ("FILES", "s3"),
+            ("S3_ENDPOINT", "https://s3.example.test"),
+            ("S3_BUCKET", "files"),
+            ("S3_ACCESS_KEY", "a"),
+            ("S3_SECRET_KEY", "s"),
+        ];
+        assert!(parse(&s3).unwrap().s3.is_some());
+        assert!(parse(&[]).unwrap().s3.is_none());
+        for missing in 1..s3.len() {
+            let mut less = s3.to_vec();
+            less.remove(missing);
+            assert!(parse(&less).is_err());
+        }
     }
 }

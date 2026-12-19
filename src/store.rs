@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! What Ondaero Hub keeps between restarts, in one SQLite file: devices and their tokens, the timer, the tasks.
+//! What Ondaero Hub keeps between restarts, in one SQLite file or in PostgreSQL: devices and their tokens, the timer,
+//! the tasks. Here are both schemas, their migrations, and the devices and values; `db` is how either is reached.
 //!
-//! The same file and tables as the Python hub's, so a hub moves from one to the other with its data. Tokens are
-//! kept only as their SHA-256; a device sees its own once, as it is made.
+//! The SQLite file has the same tables as the Python hub's, so a hub moves from one to the other with its data. Tokens
+//! are kept only as their SHA-256; a device sees its own once, as it is made.
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ring::digest::{SHA256, digest as sha256};
-use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 
-use crate::py;
+use crate::config::Mode;
+use crate::db::{Cell, Database, Db, OptionalExtension, PgSettings, Row};
+use crate::{params, py};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS devices (
@@ -99,61 +100,142 @@ impl Device {
     }
 }
 
-pub struct Store {
-    db: Connection,
-    /// A cloud hub's: its devices may be browsers (kind `web`).
-    cloud: bool,
+pub use crate::db::Result;
+
+/// Opens (and brings up to date) a self-hosted hub's file.
+pub async fn open(path: &Path) -> Result<Database> {
+    open_in(path, Mode::SelfHost).await
 }
 
-pub type Result<T> = rusqlite::Result<T>;
-
-impl Store {
-    pub fn open(path: &Path) -> Result<Store> {
-        Store::open_in(path, crate::config::Mode::SelfHost)
+/// Opens the file for a hub in `mode`. A cloud hub never gives rows without a person to the first person
+/// (`adopt`): there is nothing of an older hub to take over, and its first person is nobody's.
+pub async fn open_in(path: &Path, mode: Mode) -> Result<Database> {
+    let database = Database::sqlite(path, mode == Mode::Cloud).await?;
+    let mut db = database.acquire().await?;
+    db.execute_batch(SCHEMA).await?;
+    // Later columns, added to a file made before them.
+    if !columns(&mut db, "tasks").await?.iter().any(|name| name == "due_ms") {
+        db.execute("ALTER TABLE tasks ADD COLUMN due_ms INTEGER", ()).await?;
     }
-
-    /// Opens the file for a hub in `mode`. A cloud hub never gives rows without a person to the first person
-    /// (`adopt`): there is nothing of an older hub to take over, and its first person is nobody's.
-    pub fn open_in(path: &Path, mode: crate::config::Mode) -> Result<Store> {
-        let db = Connection::open(path)?;
-        db.busy_timeout(std::time::Duration::from_secs(5))?;
-        db.execute_batch(SCHEMA)?;
-        // Later columns, added to a file made before them.
-        if !columns(&db, "tasks")?.iter().any(|name| name == "due_ms") {
-            db.execute("ALTER TABLE tasks ADD COLUMN due_ms INTEGER", [])?;
+    let have = columns(&mut db, "devices").await?;
+    // Devices from before roles were all let in by the person: owners.
+    for (column, kind) in [
+        ("role", "TEXT NOT NULL DEFAULT 'owner'"),
+        ("platform", "TEXT"),
+        ("app_version", "TEXT"),
+    ] {
+        if !have.iter().any(|name| name == column) {
+            db.execute(&format!("ALTER TABLE devices ADD COLUMN {column} {kind}"), ())
+                .await?;
         }
-        let have = columns(&db, "devices")?;
-        // Devices from before roles were all let in by the person: owners.
-        for (column, kind) in [
-            ("role", "TEXT NOT NULL DEFAULT 'owner'"),
-            ("platform", "TEXT"),
-            ("app_version", "TEXT"),
-        ] {
-            if !have.iter().any(|name| name == column) {
-                db.execute(&format!("ALTER TABLE devices ADD COLUMN {column} {kind}"), [])?;
-            }
-        }
-        db.execute_batch("PRAGMA foreign_keys = ON")?;
-        migrate(&db)?;
-        if mode == crate::config::Mode::SelfHost {
-            adopt(&db)?;
-        }
-        Ok(Store {
-            db,
-            cloud: mode == crate::config::Mode::Cloud,
-        })
     }
-
-    /// The connection, for the parts that keep their own tables here (`tasks`, `api`).
-    pub fn connection(&self) -> &Connection {
-        &self.db
+    migrate(&mut db).await?;
+    if mode == Mode::SelfHost {
+        adopt(&mut db).await?;
     }
+    drop(db);
+    Ok(database)
+}
 
+/// Connects to PostgreSQL for a hub in `mode`. With `migrate` the schema is brought up to date first, as that role (the
+/// hub's own needs no right to change tables then); without, one that is not up to date is refused.
+pub async fn open_postgres(settings: &PgSettings, migrate: Option<&PgSettings>, mode: Mode) -> Result<Database> {
+    if let Some(role) = migrate {
+        let one = PgSettings {
+            pool_min: 0,
+            pool_max: 1,
+            ..role.clone()
+        };
+        let database = Database::postgres(&one, mode == Mode::Cloud).await?;
+        let migrated = async { migrate_postgres(&mut database.acquire().await?).await }.await;
+        database.close().await;
+        migrated?;
+    }
+    let database = Database::postgres(settings, mode == Mode::Cloud).await?;
+    let have = version(&mut database.acquire().await?).await?;
+    if have != SCHEMA_VERSION {
+        return Err(crate::db::Error::Shape(format!(
+            "its schema is {have}, this hub's is {SCHEMA_VERSION}: run `ondaero-hub migrate` of this version"
+        )));
+    }
+    Ok(database)
+}
+
+/// The schema version of a database: how many of the migrations it has had.
+pub async fn version(db: &mut Db) -> Result<i64> {
+    if !db.postgres() {
+        return db.query_row("PRAGMA user_version", (), |row| row.get(0)).await;
+    }
+    let made: bool = db
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() \
+             AND table_name = 'schema_version')",
+            (),
+            |row| row.get(0),
+        )
+        .await?;
+    if !made {
+        return Ok(0);
+    }
+    db.query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", (), |row| {
+        row.get(0)
+    })
+    .await
+}
+
+/// The first schema of PostgreSQL: SQLite's after that many migrations.
+const POSTGRES_BASE: i64 = 16;
+
+/// `schema_postgres.sql` as PostgreSQL runs it (see there).
+fn postgres(sql: &str) -> String {
+    let kept: Vec<&str> = sql.lines().filter(|line| !line.starts_with("--")).collect();
+    kept.join("\n")
+        .replace(" INTEGER", " BIGINT")
+        .replace(" TEXT", " TEXT COLLATE \"C\"")
+}
+
+/// One hub at a time brings the database up to date, each step with its number in one transaction.
+async fn migrate_postgres(db: &mut Db) -> Result<()> {
+    if version(db).await? == SCHEMA_VERSION {
+        return Ok(());
+    }
+    let mut tx = db.begin().await?;
+    tx.execute_batch("SET LOCAL statement_timeout = 0; SET LOCAL lock_timeout = '60s'")
+        .await?;
+    tx.exclusive("ondaero-hub-migrate").await?;
+    let mut have = version(&mut tx).await?;
+    if have > SCHEMA_VERSION {
+        return Err(crate::db::Error::Shape(format!(
+            "its schema is {have}, newer than this hub's ({SCHEMA_VERSION})"
+        )));
+    }
+    if have == 0 {
+        tx.execute_batch("CREATE TABLE schema_version (version BIGINT PRIMARY KEY, applied_ms BIGINT NOT NULL)")
+            .await?;
+        tx.execute_batch(&postgres(include_str!("schema_postgres.sql"))).await?;
+        have = POSTGRES_BASE;
+        tx.execute("INSERT INTO schema_version VALUES (?, ?)", [have, now_ms()])
+            .await?;
+    }
+    for number in have..SCHEMA_VERSION {
+        tx.execute_batch(&postgres(MIGRATIONS[number as usize])).await?;
+        if number == 16 {
+            attachment_digests(&mut tx).await?;
+        }
+        tx.execute("INSERT INTO schema_version VALUES (?, ?)", [number + 1, now_ms()])
+            .await?;
+    }
+    tx.commit().await?;
+    tracing::info!("the database is at schema {SCHEMA_VERSION}");
+    Ok(())
+}
+
+impl Db {
     // Devices
 
     /// A new device and its token (shown this once).
-    pub fn add_device(
-        &self,
+    pub async fn add_device(
+        &mut self,
         name: &str,
         kind: &str,
         role: &str,
@@ -180,12 +262,12 @@ impl Store {
             // The person the owner who let it in chose; with none (the first device, the old setup token): the first.
             user_id: match person {
                 Some(person) => person.to_string(),
-                None => self.first_user()?,
+                None => self.first_user().await?,
             },
             accepts: None,
         };
         let token = crate::random::token_urlsafe(32);
-        self.db.execute(
+        self.execute(
             "INSERT INTO devices (id, name, kind, token_hash, created_ms, role, platform, app_version, user_id) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
@@ -199,79 +281,80 @@ impl Store {
                 device.app_version,
                 device.user_id
             ],
-        )?;
+        )
+        .await?;
         Ok((device, token))
     }
 
     /// The hub's first person (made by the first migration).
-    pub fn first_user(&self) -> Result<String> {
-        self.db
-            .query_row("SELECT id FROM users ORDER BY created_ms, rowid LIMIT 1", [], |row| {
-                row.get(0)
-            })
+    pub async fn first_user(&mut self) -> Result<String> {
+        self.query_row("SELECT id FROM users ORDER BY created_ms, rowid LIMIT 1", (), |row| {
+            row.get(0)
+        })
+        .await
     }
 
-    pub fn describe(&self, device: &mut Device, platform: &str, app_version: &str) -> Result<()> {
-        device.platform = py::clean(platform, 60);
-        device.app_version = py::clean(app_version, 20);
-        self.db.execute(
+    /// What a device says it is.
+    pub async fn describe(&mut self, device_id: &str, platform: &str, app_version: &str) -> Result<()> {
+        self.execute(
             "UPDATE devices SET platform = ?, app_version = ? WHERE id = ?",
-            params![device.platform, device.app_version, device.id],
-        )?;
+            [platform, app_version, device_id],
+        )
+        .await?;
         Ok(())
     }
 
-    pub fn count_devices(&self) -> Result<i64> {
-        self.db.query_row("SELECT COUNT(*) FROM devices", [], |row| row.get(0))
+    pub async fn count_devices(&mut self) -> Result<i64> {
+        self.query_row("SELECT COUNT(*) FROM devices", (), |row| row.get(0))
+            .await
     }
 
-    pub fn device_by_token(&self, token: &str) -> Result<Option<Device>> {
-        self.db
-            .query_row("SELECT * FROM devices WHERE token_hash = ?", [digest(token)], device_of)
+    pub async fn count_devices_of(&mut self, person: &str) -> Result<usize> {
+        let query = "SELECT COUNT(*) FROM devices WHERE user_id = ?";
+        let count: i64 = self.query_row(query, [person], |row| row.get(0)).await?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub async fn device_by_token(&mut self, token: &str) -> Result<Option<Device>> {
+        self.query_row("SELECT * FROM devices WHERE token_hash = ?", [digest(token)], device_of)
+            .await
             .optional()
     }
 
-    pub fn devices(&self) -> Result<Vec<Device>> {
-        let mut query = self.db.prepare("SELECT * FROM devices ORDER BY created_ms")?;
-        query.query_map([], device_of)?.collect()
+    pub async fn devices(&mut self) -> Result<Vec<Device>> {
+        self.query_map("SELECT * FROM devices ORDER BY created_ms, id", (), device_of)
+            .await
     }
 
     /// A device gone, and with it the API tokens made on it.
-    pub fn remove_device(&self, device_id: &str) -> Result<bool> {
-        let tx = self.db.unchecked_transaction()?;
+    pub async fn remove_device(&mut self, device_id: &str) -> Result<bool> {
+        let mut tx = self.begin().await?;
         tx.execute(
             "UPDATE api_tokens SET revoked_ms = ? WHERE device_id = ? AND revoked_ms IS NULL",
             params![now_ms(), device_id],
-        )?;
-        let gone = tx.execute("DELETE FROM devices WHERE id = ?", [device_id])? > 0;
-        tx.commit()?;
+        )
+        .await?;
+        let gone = tx.execute("DELETE FROM devices WHERE id = ?", [device_id]).await? > 0;
+        tx.commit().await?;
         Ok(gone)
     }
 
-    pub fn rename_device(&self, device_id: &str, name: &str) -> Result<()> {
-        self.db.execute(
+    pub async fn rename_device(&mut self, device_id: &str, name: &str) -> Result<()> {
+        self.execute(
             "UPDATE devices SET name = ? WHERE id = ?",
             params![py::clean(name, 40), device_id],
-        )?;
+        )
+        .await?;
         Ok(())
     }
 
-    pub fn seen(&self, device: &mut Device) -> Result<()> {
-        device.last_seen_ms = now_ms();
-        self.db.execute(
-            "UPDATE devices SET last_seen_ms = ? WHERE id = ?",
-            params![device.last_seen_ms, device.id],
-        )?;
-        Ok(())
-    }
-
-    pub fn set_battery(&self, device: &mut Device, level: i64, charging: bool) -> Result<()> {
-        device.battery = Some(level);
-        device.charging = charging;
-        self.db.execute(
-            "UPDATE devices SET battery = ?, charging = ? WHERE id = ?",
-            params![level, i64::from(charging), device.id],
-        )?;
+    /// Keeps what a device says now and then: its battery, and when it was last seen.
+    pub async fn save_device(&mut self, device: &Device) -> Result<()> {
+        self.execute(
+            "UPDATE devices SET last_seen_ms = ?, battery = ?, charging = ? WHERE id = ?",
+            params![device.last_seen_ms, device.battery, device.charging, device.id],
+        )
+        .await?;
         Ok(())
     }
 
@@ -279,16 +362,16 @@ impl Store {
     /// refused unless `force`: a family's database served as a cloud hub would let anyone see everything, and a cloud
     /// database served self-hosted would let every device see every other. A database from before modes is a
     /// self-hosted one's; it may become a cloud hub's only while it has no devices.
-    pub fn claim_mode(&self, mode: crate::config::Mode, force: bool) -> std::result::Result<(), String> {
-        let failed = |error: rusqlite::Error| format!("the database: {error}");
-        let kept = self.get("hub_mode").map_err(failed)?;
+    pub async fn claim_mode(&mut self, mode: Mode, force: bool) -> std::result::Result<(), String> {
+        let failed = |error: crate::db::Error| format!("the database: {error}");
+        let kept = self.get("hub_mode").await.map_err(failed)?;
         let refused = match kept.as_str() {
             Some(kept) if kept == mode.as_str() => return Ok(()),
             Some(kept) => Some(format!(
                 "this database is a {kept} hub's, not a {} one's (ondaero-hub --force-mode to change it)",
                 mode.as_str()
             )),
-            None if mode == crate::config::Mode::Cloud && self.count_devices().map_err(failed)? > 0 => Some(
+            None if mode == Mode::Cloud && self.count_devices().await.map_err(failed)? > 0 => Some(
                 "this database has devices of a self-hosted hub; a cloud hub starts on a new one (or --force-mode)"
                     .to_string(),
             ),
@@ -300,26 +383,27 @@ impl Store {
             }
             tracing::warn!("the database becomes a {} hub's (--force-mode)", mode.as_str());
         }
-        self.put("hub_mode", &json!(mode.as_str())).map_err(failed)
+        self.put("hub_mode", &json!(mode.as_str())).await.map_err(failed)
     }
 
     // Values: JSON text under a key. A missing key reads as null.
 
-    pub fn get(&self, key: &str) -> Result<Value> {
+    pub async fn get(&mut self, key: &str) -> Result<Value> {
         let text: Option<String> = self
-            .db
             .query_row("SELECT value FROM kv WHERE key = ?", [key], |row| row.get(0))
+            .await
             .optional()?;
         Ok(text
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or(Value::Null))
     }
 
-    pub fn put(&self, key: &str, value: &Value) -> Result<()> {
-        self.db.execute(
+    pub async fn put(&mut self, key: &str, value: &Value) -> Result<()> {
+        self.execute(
             "INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, py::dumps(value, true)],
-        )?;
+        )
+        .await?;
         Ok(())
     }
 }
@@ -327,7 +411,7 @@ impl Store {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 16] = [
+const MIGRATIONS: [&str; 17] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -558,77 +642,119 @@ const MIGRATIONS: [&str; 16] = [
     ",
     // 16: whom a mailed invitation is for, and the list it shares if not the whole space (`mailed_invites`).
     "",
+    // 17: indexes for what is asked all the time: a list's tasks, the next reminder (`tasks::REMIND_AT`), what the
+    // regular cleaning looks for; files sent between devices (before, files beside them said whose they are), and
+    // each attachment's SHA-256. From here on the steps are run on PostgreSQL too.
+    "
+    CREATE INDEX IF NOT EXISTS lists_space ON lists (space_id);
+    CREATE INDEX IF NOT EXISTS tasks_list ON tasks (list_id, deleted);
+    CREATE INDEX IF NOT EXISTS tasks_remind ON tasks ((COALESCE(remind_at_ms,
+        CASE WHEN due_time IS NOT NULL OR due_date IS NULL THEN due_ms END))) WHERE deleted = 0 AND done = 0;
+    CREATE INDEX IF NOT EXISTS tasks_gone ON tasks (updated_ms) WHERE deleted = 1;
+    CREATE INDEX IF NOT EXISTS users_created ON users (created_ms);
+    CREATE INDEX IF NOT EXISTS idempotency_created ON idempotency (created_ms);
+    CREATE INDEX IF NOT EXISTS api_tokens_user ON api_tokens (user_id);
+    CREATE INDEX IF NOT EXISTS api_tokens_device ON api_tokens (device_id);
+    CREATE INDEX IF NOT EXISTS oauth_tokens_user ON oauth_tokens (user_id);
+    CREATE INDEX IF NOT EXISTS oauth_tokens_expires ON oauth_tokens (expires_ms);
+    CREATE INDEX IF NOT EXISTS transfers_live ON transfers (expires_ms) WHERE status IN ('offered', 'accepted');
+    CREATE INDEX IF NOT EXISTS transfers_device ON transfers (device_id);
+    CREATE TABLE IF NOT EXISTS sent_files (
+        id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        created_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS sent_files_owner ON sent_files (owner);
+    CREATE INDEX IF NOT EXISTS sent_files_created ON sent_files (created_ms);
+    ",
 ];
 
 /// How many steps `MIGRATIONS` has: a migrated file's `PRAGMA user_version`.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
-fn migrate(db: &Connection) -> Result<()> {
-    let done = db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?;
+async fn migrate(db: &mut Db) -> Result<()> {
+    let done = version(db).await?;
     for (number, migration) in MIGRATIONS.iter().enumerate().skip(done.max(0) as usize) {
-        db.execute_batch("BEGIN IMMEDIATE")?;
-        let applied = db
-            .execute_batch(migration)
-            .and_then(|()| match number {
-                0 => first_owner(db),
-                7 => board_columns(db),
-                8 => people_email(db),
-                9 => cloud_accounts(db),
-                10 => people_lang(db),
-                14 => token_devices(db),
-                15 => mailed_invites(db),
-                _ => Ok(()),
-            })
-            .and_then(|()| db.execute_batch(&format!("PRAGMA user_version = {}", number + 1)));
-        match applied {
-            Ok(()) => db.execute_batch("COMMIT")?,
-            Err(error) => {
-                let _ = db.execute_batch("ROLLBACK");
-                return Err(error);
-            }
+        let mut tx = db.begin().await?;
+        tx.execute_batch(migration).await?;
+        match number {
+            0 => first_owner(&mut tx).await?,
+            7 => board_columns(&mut tx).await?,
+            8 => people_email(&mut tx).await?,
+            9 => cloud_accounts(&mut tx).await?,
+            10 => people_lang(&mut tx).await?,
+            14 => token_devices(&mut tx).await?,
+            15 => mailed_invites(&mut tx).await?,
+            16 => attachment_digests(&mut tx).await?,
+            _ => {}
         }
+        tx.execute_batch(&format!("PRAGMA user_version = {}", number + 1))
+            .await?;
+        tx.commit().await?;
     }
     Ok(())
 }
 
+/// A hub always has a first person. A new PostgreSQL database gets them as the first hub on it starts, not from the
+/// migrations (as a SQLite file does): `import` needs it empty.
+pub async fn first_person(db: &mut Db) -> Result<()> {
+    let mut tx = db.begin().await?;
+    let known: bool = tx
+        .query_row("SELECT EXISTS (SELECT 1 FROM users)", (), |row| row.get(0))
+        .await?;
+    if !known {
+        first_owner(&mut tx).await?;
+    }
+    tx.commit().await
+}
+
 /// Before people and spaces a hub served one person: they become its first user, with a space of their own and a
 /// list there, and every device and task so far is theirs.
-fn first_owner(db: &Connection) -> Result<()> {
+async fn first_owner(db: &mut Db) -> Result<()> {
     let now = now_ms();
     let (user, space, list) = (crate::random::id(), crate::random::id(), crate::random::id());
     db.execute(
         "INSERT INTO users (id, name, created_ms) VALUES (?, 'Owner', ?)",
         params![user, now],
-    )?;
+    )
+    .await?;
     db.execute(
         "INSERT INTO spaces (id, name, created_ms) VALUES (?, 'Personal', ?)",
         params![space, now],
-    )?;
+    )
+    .await?;
     db.execute(
         "INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, 'owner')",
         params![space, user],
-    )?;
+    )
+    .await?;
     db.execute(
         "INSERT INTO lists (id, space_id, name, position, is_default, created_ms, updated_ms) \
          VALUES (?, ?, 'Tasks', 0, 1, ?, ?)",
         params![list, space, now, now],
-    )?;
-    db.execute("UPDATE devices SET user_id = ?", [&user])?;
+    )
+    .await?;
+    db.execute("UPDATE devices SET user_id = ?", [&user]).await?;
     db.execute(
         "UPDATE tasks SET list_id = ?, space_id = ?, created_by = ?",
         params![list, space, user],
-    )?;
+    )
+    .await?;
     Ok(())
 }
 
 /// Migration 8: `lists.columns` and `tasks.column_id`, each added only if it is missing, so the step never fails on
 /// a file that has them already. Hubs before it leave both as they are.
-fn board_columns(db: &Connection) -> Result<()> {
-    if !columns(db, "lists")?.iter().any(|name| name == "columns") {
-        db.execute("ALTER TABLE lists ADD COLUMN columns TEXT NOT NULL DEFAULT '[]'", [])?;
+async fn board_columns(db: &mut Db) -> Result<()> {
+    if !columns(db, "lists").await?.iter().any(|name| name == "columns") {
+        db.execute("ALTER TABLE lists ADD COLUMN columns TEXT NOT NULL DEFAULT '[]'", ())
+            .await?;
     }
-    if !columns(db, "tasks")?.iter().any(|name| name == "column_id") {
-        db.execute("ALTER TABLE tasks ADD COLUMN column_id TEXT", [])?;
+    if !columns(db, "tasks").await?.iter().any(|name| name == "column_id") {
+        db.execute("ALTER TABLE tasks ADD COLUMN column_id TEXT", ()).await?;
     }
     Ok(())
 }
@@ -636,9 +762,9 @@ fn board_columns(db: &Connection) -> Result<()> {
 /// Migration 9: `users.email` (none, or an address kept in lower case; two people never share one, whatever its
 /// case) and `person_invites`: an invitation of someone new, kept as the SHA-256 of the proof its code makes
 /// (`joining::proof`), never as the code. Each is added only if it is missing.
-fn people_email(db: &Connection) -> Result<()> {
-    if !columns(db, "users")?.iter().any(|name| name == "email") {
-        db.execute("ALTER TABLE users ADD COLUMN email TEXT", [])?;
+async fn people_email(db: &mut Db) -> Result<()> {
+    if !columns(db, "users").await?.iter().any(|name| name == "email") {
+        db.execute("ALTER TABLE users ADD COLUMN email TEXT", ()).await?;
     }
     db.execute_batch(
         "
@@ -656,47 +782,68 @@ fn people_email(db: &Connection) -> Result<()> {
         );
         ",
     )
+    .await
 }
 
 /// Migration 11: the language of a person's e-mails, added only if it is missing.
-fn people_lang(db: &Connection) -> Result<()> {
-    if !columns(db, "users")?.iter().any(|kept| kept == "lang") {
-        db.execute("ALTER TABLE users ADD COLUMN lang TEXT", [])?;
+async fn people_lang(db: &mut Db) -> Result<()> {
+    if !columns(db, "users").await?.iter().any(|kept| kept == "lang") {
+        db.execute("ALTER TABLE users ADD COLUMN lang TEXT", ()).await?;
+    }
+    Ok(())
+}
+
+/// Migration 17, after its text: each attachment's SHA-256, added only if it is missing.
+async fn attachment_digests(db: &mut Db) -> Result<()> {
+    if db.postgres() {
+        return db
+            .execute_batch(&postgres(
+                "ALTER TABLE attachments ADD COLUMN IF NOT EXISTS sha256 TEXT",
+            ))
+            .await;
+    }
+    if !columns(db, "attachments").await?.iter().any(|name| name == "sha256") {
+        db.execute_batch("ALTER TABLE attachments ADD COLUMN sha256 TEXT")
+            .await?;
     }
     Ok(())
 }
 
 /// Migration 15: the device an API token was made on, added only if it is missing. Tokens from before it (and those of
 /// `ondaero-hub token add`) have none.
-fn token_devices(db: &Connection) -> Result<()> {
-    if !columns(db, "api_tokens")?.iter().any(|kept| kept == "device_id") {
-        db.execute("ALTER TABLE api_tokens ADD COLUMN device_id TEXT", [])?;
+async fn token_devices(db: &mut Db) -> Result<()> {
+    if !columns(db, "api_tokens").await?.iter().any(|kept| kept == "device_id") {
+        db.execute("ALTER TABLE api_tokens ADD COLUMN device_id TEXT", ())
+            .await?;
     }
     Ok(())
 }
 
 /// Migration 16: `email` (the address a mailed invitation went to, lower case) and `list_id` (the one list it shares;
 /// none: the space), each added only if it is missing. Invitations from before it have neither.
-fn mailed_invites(db: &Connection) -> Result<()> {
-    let have = columns(db, "email_space_invites")?;
+async fn mailed_invites(db: &mut Db) -> Result<()> {
+    let have = columns(db, "email_space_invites").await?;
     for (name, column) in [
         ("email", "email TEXT"),
         ("list_id", "list_id TEXT REFERENCES lists(id) ON DELETE CASCADE"),
     ] {
         if !have.iter().any(|kept| kept == name) {
-            db.execute(&format!("ALTER TABLE email_space_invites ADD COLUMN {column}"), [])?;
+            db.execute(&format!("ALTER TABLE email_space_invites ADD COLUMN {column}"), ())
+                .await?;
         }
     }
     db.execute_batch("CREATE INDEX IF NOT EXISTS email_space_invites_email ON email_space_invites(email, created_ms)")
+        .await
 }
 
 /// Migration 10: what cloud accounts need, each added only if it is missing.
-fn cloud_accounts(db: &Connection) -> Result<()> {
-    let have = columns(db, "users")?;
+async fn cloud_accounts(db: &mut Db) -> Result<()> {
+    let have = columns(db, "users").await?;
     for column in ["created_via TEXT", "disabled_ms INTEGER", "time_zone TEXT"] {
         let name = column.split(' ').next().unwrap_or_default();
         if !have.iter().any(|kept| kept == name) {
-            db.execute(&format!("ALTER TABLE users ADD COLUMN {column}"), [])?;
+            db.execute(&format!("ALTER TABLE users ADD COLUMN {column}"), ())
+                .await?;
         }
     }
     db.execute_batch(
@@ -712,63 +859,65 @@ fn cloud_accounts(db: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS attachments_by ON attachments (created_by);
         ",
     )
+    .await
 }
 
 /// Devices and tasks an older hub added to a file after the migrations (one ran on it again): the first person's,
 /// in their first list.
-fn adopt(db: &Connection) -> Result<()> {
+async fn adopt(db: &mut Db) -> Result<()> {
     db.execute(
         "UPDATE devices SET user_id = (SELECT id FROM users ORDER BY created_ms, rowid LIMIT 1) WHERE user_id IS NULL",
-        [],
-    )?;
+        (),
+    )
+    .await?;
     db.execute(
         "UPDATE tasks SET list_id = l.id, space_id = l.space_id, \
          created_by = (SELECT id FROM users ORDER BY created_ms, rowid LIMIT 1) \
          FROM (SELECT id, space_id FROM lists WHERE is_default = 1 AND deleted = 0 ORDER BY created_ms, rowid LIMIT 1) l \
          WHERE tasks.space_id IS NULL",
-        [],
-    )?;
+        (),
+    ).await?;
     Ok(())
 }
 
-fn columns(db: &Connection, table: &str) -> Result<Vec<String>> {
-    let mut query = db.prepare(&format!("PRAGMA table_info({table})"))?;
-    query.query_map([], |row| row.get::<_, String>("name"))?.collect()
+async fn columns(db: &mut Db, table: &str) -> Result<Vec<String>> {
+    db.query_map(&format!("PRAGMA table_info({table})"), (), |row| row.get("name"))
+        .await
 }
 
 /// An integer column, read as SQLite keeps it (an integer, or a real or text a hand wrote there).
-fn int_column(row: &Row, name: &str) -> Result<Option<i64>> {
+pub(crate) fn int_column(row: &Row, name: &str) -> Result<Option<i64>> {
     Ok(match row.get_ref(name)? {
-        ValueRef::Null => None,
-        ValueRef::Integer(value) => Some(value),
-        ValueRef::Real(value) => Some(value as i64),
-        ValueRef::Text(text) => std::str::from_utf8(text).ok().and_then(py::parse_int),
-        ValueRef::Blob(_) => None,
+        Cell::Null => None,
+        Cell::Int(value) => Some(*value),
+        Cell::Real(value) => Some(*value as i64),
+        Cell::Text(text) => py::parse_int(text),
     })
 }
 
-fn text_column(row: &Row, name: &str) -> Result<String> {
+pub(crate) fn text_column(row: &Row, name: &str) -> Result<Option<String>> {
     Ok(match row.get_ref(name)? {
-        ValueRef::Null => String::new(),
-        ValueRef::Text(text) | ValueRef::Blob(text) => String::from_utf8_lossy(text).into_owned(),
-        ValueRef::Integer(value) => value.to_string(),
-        ValueRef::Real(value) => value.to_string(),
+        Cell::Null => None,
+        Cell::Text(text) => Some(text.clone()),
+        Cell::Int(value) => Some(value.to_string()),
+        Cell::Real(value) => Some(value.to_string()),
     })
 }
 
 fn device_of(row: &Row) -> Result<Device> {
-    let role = text_column(row, "role")?;
+    let text = |name| text_column(row, name).map(Option::unwrap_or_default);
+    let role = text("role")?;
     Ok(Device {
-        id: text_column(row, "id")?,
-        name: text_column(row, "name")?,
-        kind: text_column(row, "kind")?,
+        id: text("id")?,
+        name: text("name")?,
+        kind: text("kind")?,
         battery: int_column(row, "battery")?,
         charging: int_column(row, "charging")?.unwrap_or(0) != 0,
         last_seen_ms: int_column(row, "last_seen_ms")?.unwrap_or(0),
         role: if role.is_empty() { "owner".into() } else { role },
-        platform: text_column(row, "platform")?,
-        app_version: text_column(row, "app_version")?,
-        user_id: text_column(row, "user_id")?,
+        platform: text("platform")?,
+        app_version: text("app_version")?,
+        user_id: text("user_id")?,
         accepts: None,
     })
 }

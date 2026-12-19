@@ -11,27 +11,24 @@ use ondaero_hub::tasks;
 use serde_json::{Value, json};
 
 /// Puts `person` in a space with the hub's first person, who may then put them in a space or invite them by id.
-fn share_a_space(hub: &TestHub, person: &str) {
-    let st = hub.hub.lock();
-    common::share_a_space(st.store.connection(), &st.store.first_user().unwrap(), person);
+async fn share_a_space(hub: &TestHub, person: &str) {
+    let mut db = hub.hub.db().await.unwrap();
+    let first = db.first_user().await.unwrap();
+    common::share_a_space(&mut db, &first, person).await;
 }
 
 /// An API token of the hub's first person.
-fn token(hub: &TestHub, write: bool) -> String {
-    let st = hub.hub.lock();
-    let user = st.store.first_user().unwrap();
-    tasks::add_token(st.store.connection(), &user, "test", write, None)
-        .unwrap()
-        .1
+async fn token(hub: &TestHub, write: bool) -> String {
+    let mut db = hub.hub.db().await.unwrap();
+    let user = db.first_user().await.unwrap();
+    tasks::add_token(&mut db, &user, "test", write, None).await.unwrap().1
 }
 
 /// A second person, and a token of theirs that writes.
-fn stranger(hub: &TestHub) -> String {
-    let st = hub.hub.lock();
-    let (user, _, _) = tasks::add_user(st.store.connection(), "Stranger").unwrap();
-    tasks::add_token(st.store.connection(), &user, "theirs", true, None)
-        .unwrap()
-        .1
+async fn stranger(hub: &TestHub) -> String {
+    let mut db = hub.hub.db().await.unwrap();
+    let (user, _, _) = tasks::add_user(&mut db, "Stranger").await.unwrap();
+    tasks::add_token(&mut db, &user, "theirs", true, None).await.unwrap().1
 }
 
 async fn call(
@@ -102,7 +99,7 @@ async fn tool(client: &Client, token: &str, name: &str, arguments: Value) -> (Va
 async fn the_acceptance_path_through_mcp_rest_and_a_device() {
     let hub = TestHub::start(Some(SETUP)).await;
     let api = hub.api();
-    let writer = token(&hub, true);
+    let writer = token(&hub, true).await;
     // The list "Рабочие проекты".
     let made = call(
         &api,
@@ -200,11 +197,11 @@ async fn the_acceptance_path_through_mcp_rest_and_a_device() {
     assert_eq!(listed.json()["tasks"][0]["id"], id.as_str());
 
     // A token that only reads does not write; another person does not see it.
-    let reader = token(&hub, false);
+    let reader = token(&hub, false).await;
     let (refused, error) = tool(&api, &reader, "reopen_task", json!({"task_id": id})).await;
     assert!(error);
     assert_eq!(refused["error"]["code"], "insufficient_scope");
-    let other = stranger(&hub);
+    let other = stranger(&hub).await;
     let (hidden, error) = tool(&api, &other, "get_task", json!({"task_id": id})).await;
     assert!(error);
     assert_eq!(hidden["error"]["code"], "not_found");
@@ -216,7 +213,7 @@ async fn the_acceptance_path_through_mcp_rest_and_a_device() {
 async fn rest_creates_once_per_key_and_edits_only_the_version_read() {
     let hub = TestHub::start(None).await;
     let api = hub.api();
-    let writer = token(&hub, true);
+    let writer = token(&hub, true).await;
     let body = json!({"title": "Купить молоко", "due_date": "2026-12-18", "due_time": "18:30"});
     let first = call(
         &api,
@@ -351,9 +348,9 @@ async fn rest_creates_once_per_key_and_edits_only_the_version_read() {
 async fn access_is_checked_on_every_operation() {
     let hub = TestHub::start(None).await;
     let api = hub.api();
-    let writer = token(&hub, true);
-    let reader = token(&hub, false);
-    let other = stranger(&hub);
+    let writer = token(&hub, true).await;
+    let reader = token(&hub, false).await;
+    let other = stranger(&hub).await;
     let none = api.get("/api/v1/tasks", None).await;
     assert_eq!(none.status, 401);
     let id = call(
@@ -416,8 +413,8 @@ async fn access_is_checked_on_every_operation() {
     let tokens = call(&api, "GET", "/api/v1/tokens", &writer, None, &[]).await;
     assert_eq!(tokens.status, 200);
     let reader_id = {
-        let st = hub.hub.lock();
-        tasks::tokens(st.store.connection(), None).unwrap()[1]["id"]
+        let mut db = hub.hub.db().await.unwrap();
+        tasks::tokens(&mut db, None).await.unwrap()[1]["id"]
             .as_str()
             .unwrap()
             .to_string()
@@ -442,7 +439,7 @@ async fn access_is_checked_on_every_operation() {
 async fn pages_go_through_every_task_once() {
     let hub = TestHub::start(None).await;
     let api = hub.api();
-    let writer = token(&hub, true);
+    let writer = token(&hub, true).await;
     for number in 0..7 {
         let made = call(
             &api,
@@ -494,7 +491,7 @@ async fn a_date_stays_the_date_in_any_time_zone() {
 async fn a_reminder_goes_out_and_says_so() {
     let hub = TestHub::start(Some(SETUP)).await;
     let api = hub.api();
-    let writer = token(&hub, true);
+    let writer = token(&hub, true).await;
     let device = hub.plain();
     let (mut laptop, _) = device.connect_ws(&device.register("Laptop", "gnome").await).await;
     let id = call(
@@ -568,7 +565,7 @@ async fn a_repeating_reminder_steps_on_the_wall_clock() {
 async fn a_repeating_reminder_goes_out_and_moves_on() {
     let hub = TestHub::start(Some(SETUP)).await;
     let api = hub.api();
-    let writer = token(&hub, true);
+    let writer = token(&hub, true).await;
     let device = hub.plain();
     let (mut laptop, _) = device.connect_ws(&device.register("Laptop", "gnome").await).await;
     let (created, _) = tool(
@@ -651,7 +648,7 @@ async fn a_repeating_reminder_goes_out_and_moves_on() {
 async fn devices_make_and_rename_lists() {
     let hub = TestHub::start(Some(SETUP)).await;
     let api = hub.api();
-    let writer = token(&hub, true);
+    let writer = token(&hub, true).await;
     let device = hub.plain();
     let (mut pc, _) = device.connect_ws(&device.register("PC", "windows").await).await;
     let (mut phone, _) = device.connect_ws(&device.register("Phone", "phone").await).await;
@@ -698,17 +695,25 @@ async fn devices_make_and_rename_lists() {
         (Some("Магазин"), Some(1))
     );
     // Another person's device cannot rename it, nor take its id for a list of their own.
-    let st = hub.hub.lock();
-    let db = st.store.connection();
-    let (other, _, _) = tasks::add_user(db, "Stranger").unwrap();
+    let mut db = hub.hub.db().await.unwrap();
+    let db = &mut db;
+    let (other, _, _) = tasks::add_user(db, "Stranger").await.unwrap();
     let put = json!({"id": id, "name": "Чужое", "updated_ms": now + 100});
     assert!(
         tasks::device_list_put(db, &other, put.as_object().unwrap())
+            .await
             .unwrap()
             .is_none()
     );
-    assert!(tasks::lists_of(db, &other).unwrap().iter().all(|list| list.id != id));
-    let mine = tasks::lists_of(db, &st.store.first_user().unwrap()).unwrap();
+    assert!(
+        tasks::lists_of(db, &other)
+            .await
+            .unwrap()
+            .iter()
+            .all(|list| list.id != id)
+    );
+    let first = db.first_user().await.unwrap();
+    let mine = tasks::lists_of(db, &first).await.unwrap();
     assert_eq!(mine.iter().find(|list| list.id == id).unwrap().name, "Магазин");
 }
 
@@ -716,7 +721,7 @@ async fn devices_make_and_rename_lists() {
 async fn mcp_follows_the_transport_rules() {
     let hub = TestHub::start(None).await;
     let api = hub.api();
-    let writer = token(&hub, true);
+    let writer = token(&hub, true).await;
     // No token: 401 that points to the metadata.
     let anonymous = api
         .post("/mcp", None, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
@@ -918,12 +923,12 @@ async fn an_mcp_client_signs_in_with_oauth() {
     assert_eq!(page.status, 200, "{}", page.text());
     assert!(page.text().contains("Test MCP"));
     let (code_read, code_write) = {
-        let st = hub.hub.lock();
-        let user = st.store.first_user().unwrap();
-        let db = st.store.connection();
+        let mut db = hub.hub.db().await.unwrap();
+        let user = db.first_user().await.unwrap();
+        let db = &mut db;
         (
-            ondaero_hub::api::oauth::signin_code(db, &user, false).unwrap(),
-            ondaero_hub::api::oauth::signin_code(db, &user, true).unwrap(),
+            ondaero_hub::api::oauth::signin_code(db, &user, false).await.unwrap(),
+            ondaero_hub::api::oauth::signin_code(db, &user, true).await.unwrap(),
         )
     };
     let post = |pairs: Vec<(String, String)>| {
@@ -993,9 +998,11 @@ async fn an_mcp_client_signs_in_with_oauth() {
     assert_eq!(bad_verifier.status, 400);
     // The code was used up by that try: a new one.
     let code_write = {
-        let st = hub.hub.lock();
-        let user = st.store.first_user().unwrap();
-        ondaero_hub::api::oauth::signin_code(st.store.connection(), &user, true).unwrap()
+        let mut db = hub.hub.db().await.unwrap();
+        let user = db.first_user().await.unwrap();
+        ondaero_hub::api::oauth::signin_code(&mut db, &user, true)
+            .await
+            .unwrap()
     };
     let allowed = post(fields(&code_write, true)).await;
     let back = query_of(allowed.headers["location"].to_str().unwrap());
@@ -1061,17 +1068,17 @@ async fn an_mcp_client_signs_in_with_oauth() {
 async fn team_space_and_list_from_mcp_are_visible_to_rest_members_only() {
     let hub = TestHub::start(Some(SETUP)).await;
     let api = hub.api();
-    let owner = token(&hub, true);
-    let read = token(&hub, false);
-    let outsider = stranger(&hub);
+    let owner = token(&hub, true).await;
+    let read = token(&hub, false).await;
+    let outsider = stranger(&hub).await;
     let (member_id, member) = {
-        let st = hub.hub.lock();
-        let db = st.store.connection();
-        let (id, _, _) = tasks::add_user(db, "Member").unwrap();
-        let token = tasks::add_token(db, &id, "member-test", true, None).unwrap().1;
+        let mut db = hub.hub.db().await.unwrap();
+        let db = &mut db;
+        let (id, _, _) = tasks::add_user(db, "Member").await.unwrap();
+        let token = tasks::add_token(db, &id, "member-test", true, None).await.unwrap().1;
         (id, token)
     };
-    share_a_space(&hub, &member_id);
+    share_a_space(&hub, &member_id).await;
     let (_, error) = tool(&api, &read, "create_space", json!({"name": "Denied"})).await;
     assert!(error);
     let (space, error) = tool(&api, &owner, "create_space", json!({"name": "Build team"})).await;
@@ -1199,13 +1206,15 @@ async fn team_space_and_list_from_mcp_are_visible_to_rest_members_only() {
     assert!(!error);
     // A viewer of the space sees the task but may not comment (403); someone who does not see it gets 404.
     {
-        let st = hub.hub.lock();
+        let mut db = hub.hub.db().await.unwrap();
         let owner_actor = tasks::Actor {
-            user_id: st.store.first_user().unwrap(),
+            user_id: db.first_user().await.unwrap(),
             write: true,
             principal: "test".into(),
         };
-        tasks::set_member(st.store.connection(), &owner_actor, space_id, &member_id, "viewer").unwrap();
+        tasks::set_member(&mut db, &owner_actor, space_id, &member_id, "viewer")
+            .await
+            .unwrap();
     }
     let body = Some(json!({"text": "Viewer comment"}));
     let viewer = call(&api, "POST", &format!("{path}/comments"), &member, body.clone(), &[]).await;
@@ -1218,8 +1227,8 @@ async fn team_space_and_list_from_mcp_are_visible_to_rest_members_only() {
 async fn an_assistant_sees_how_the_team_is_doing() {
     let hub = TestHub::start(Some(SETUP)).await;
     let api = hub.api();
-    let owner = token(&hub, true);
-    let outsider = stranger(&hub);
+    let owner = token(&hub, true).await;
+    let outsider = stranger(&hub).await;
     let (space, _) = tool(&api, &owner, "create_space", json!({"name": "Team"})).await;
     let (space_id, board) = (space["id"].as_str().unwrap(), space["list"]["id"].as_str().unwrap());
     let (second, _) = tool(
@@ -1232,22 +1241,23 @@ async fn an_assistant_sees_how_the_team_is_doing() {
     let second = second["id"].as_str().unwrap();
     // Vera only views the team; Gil is a guest of its first board alone. Both tokens only read.
     let (vera, vera_token, gil_token) = {
-        let st = hub.hub.lock();
-        let db = st.store.connection();
-        let (vera, _, _) = tasks::add_user(db, "Vera").unwrap();
-        let (gil, _, _) = tasks::add_user(db, "Gil").unwrap();
+        let mut db = hub.hub.db().await.unwrap();
+        let db = &mut db;
+        let (vera, _, _) = tasks::add_user(db, "Vera").await.unwrap();
+        let (gil, _, _) = tasks::add_user(db, "Gil").await.unwrap();
         db.execute(
             "INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, 'viewer')",
             [space_id, &vera],
         )
+        .await
         .unwrap();
         db.execute(
-            "INSERT INTO board_access (list_id, user_id, invited_by, role, accepted, expires_ms) VALUES (?1, ?2, ?2, 'viewer', 1, 9999999999999)",
+            "INSERT INTO board_access (id, list_id, user_id, invited_by, role, accepted, expires_ms) VALUES ('access', ?1, ?2, ?2, 'viewer', 1, 9999999999999)",
             [board, &gil],
-        )
+        ).await
         .unwrap();
-        let read = |id: &str| tasks::add_token(db, id, "reads", false, None).unwrap().1;
-        let tokens = (read(&vera), read(&gil));
+        let mut read = async |id: &str| tasks::add_token(db, id, "reads", false, None).await.unwrap().1;
+        let tokens = (read(&vera).await, read(&gil).await);
         (vera, tokens.0, tokens.1)
     };
     let (me, _) = tool(&api, &owner, "list_people", json!({})).await;
@@ -1372,7 +1382,7 @@ async fn an_assistant_sees_how_the_team_is_doing() {
 async fn a_task_is_deleted_by_those_who_may_change_it() {
     let hub = TestHub::start(Some(SETUP)).await;
     let api = hub.api();
-    let (write, read, other) = (token(&hub, true), token(&hub, false), stranger(&hub));
+    let (write, read, other) = (token(&hub, true).await, token(&hub, false).await, stranger(&hub).await);
     let made = call(
         &api,
         "POST",
@@ -1395,7 +1405,7 @@ async fn a_task_is_deleted_by_those_who_may_change_it() {
 async fn a_token_revokes_itself_and_no_other() {
     let hub = TestHub::start(Some(SETUP)).await;
     let api = hub.api();
-    let (one, two) = (token(&hub, true), token(&hub, true));
+    let (one, two) = (token(&hub, true).await, token(&hub, true).await);
     let listed = call(&api, "GET", "/api/v1/tokens", &one, None, &[]).await.json();
     let ids: Vec<String> = listed["tokens"]
         .as_array()

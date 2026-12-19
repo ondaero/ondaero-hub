@@ -1,0 +1,55 @@
+# Shown by Prometheus (/alerts) and Grafana. Nobody is told by itself: add a contact point in Grafana or an
+# Alertmanager (docs/DEPLOYMENT.md).
+groups:
+  - name: ondaero
+    rules:
+      - alert: HubDown
+        expr: up{job="hub"} == 0 or ondaero_serving == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations: { summary: "The hub does not serve devices" }
+      - alert: DatabaseErrors
+        expr: sum(rate(ondaero_db_errors_total{kind=~"unavailable|pool_timeout|statement_timeout"}[5m])) > 0.1
+        for: 5m
+        labels: { severity: critical }
+        annotations: { summary: "Requests fail because of the database" }
+      - alert: PoolFull
+        expr: histogram_quantile(0.95, sum by (le) (rate(ondaero_db_pool_wait_seconds_bucket[5m]))) > 0.25
+        for: 10m
+        labels: { severity: warning }
+        annotations: { summary: "Waiting for a database connection takes over 250 ms (p95)" }
+      - alert: ApiSlow
+        expr: histogram_quantile(0.99, sum by (le) (rate(ondaero_http_request_seconds_bucket[5m]))) > 1
+        for: 10m
+        labels: { severity: warning }
+        annotations: { summary: "API p99 is over a second" }
+      - alert: ApiErrors
+        expr: sum(rate(ondaero_http_request_seconds_count{status=~"5.."}[5m])) / sum(rate(ondaero_http_request_seconds_count[5m])) > 0.01
+        for: 5m
+        labels: { severity: warning }
+        annotations: { summary: "Over 1% of requests fail" }
+      - alert: DeliverySlow
+        expr: histogram_quantile(0.99, sum by (le) (rate(ondaero_delivery_seconds_bucket[5m]))) > 2
+        for: 10m
+        labels: { severity: warning }
+        annotations: { summary: "Changes wait over 2 s in the sockets' queues (p99)" }
+      - alert: SlowSockets
+        expr: rate(ondaero_slow_sockets_closed_total[10m]) > 0.1
+        for: 10m
+        labels: { severity: warning }
+        annotations: { summary: "Many sockets are closed for reading too slowly" }
+      - alert: BackupOld
+        expr: time() - ondaero_backup_timestamp_seconds > 2 * 21600 + 3600
+        for: 15m
+        labels: { severity: critical }
+        annotations: { summary: "No good backup for over 13 hours" }
+      - alert: HubMemory
+        expr: process_resident_memory_bytes{job="hub"} > 1.6e9
+        for: 10m
+        labels: { severity: warning }
+        annotations: { summary: "The hub uses over 80% of its memory limit" }
+      - alert: DiskFull
+        expr: node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"} < 0.15
+        for: 10m
+        labels: { severity: critical }
+        annotations: { summary: "Less than 15% of the disk is free" }

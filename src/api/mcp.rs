@@ -76,7 +76,7 @@ async fn endpoint(State(api): State<Arc<Api>>, headers: HeaderMap, bytes: Bytes)
             .into_response();
         }
     }
-    let actor = match actor(&api, &headers, Door::Mcp) {
+    let actor = match actor(&api, &headers, Door::Mcp).await {
         Ok(actor) => actor,
         Err(problem) => return problem.into_response(),
     };
@@ -138,7 +138,7 @@ async fn endpoint(State(api): State<Arc<Api>>, headers: HeaderMap, bytes: Bytes)
     let result = match method.as_str() {
         "server/discover" => Ok(discover()),
         "tools/list" => Ok(json!({"tools": tools()})),
-        "tools/call" => call(&api, &actor, &params),
+        "tools/call" => call(&api, &actor, &params).await,
         "ping" => Ok(json!({})),
         _ => {
             let status = if modern { StatusCode::NOT_FOUND } else { StatusCode::OK };
@@ -516,7 +516,7 @@ fn tools() -> Vec<Value> {
 
 /// `tools/call`: a tool's own failure (not found, invalid, a conflict) is its result with `isError`; a token
 /// that only reads gets 403 from an OAuth sign-in (it can ask for more) and the same as a tool error otherwise.
-fn call(api: &Api, actor: &Actor, params: &Object) -> Result<Value, Failure> {
+async fn call(api: &Api, actor: &Actor, params: &Object) -> Result<Value, Failure> {
     let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
     let args = match params.get("arguments") {
         Some(Value::Object(args)) => args.clone(),
@@ -528,83 +528,8 @@ fn call(api: &Api, actor: &Actor, params: &Object) -> Result<Value, Failure> {
             ));
         }
     };
-    let outcome = match name {
-        "list_spaces" => ops::only(&args, &[]).and_then(|()| ops::spaces(api, actor)),
-        "team_overview" => ops::required(&args, "space_id").and_then(|space| {
-            let mut fields = args.clone();
-            fields.remove("space_id");
-            ops::team_overview(api, actor, &space, &fields)
-        }),
-        "create_space" => ops::create_space(api, actor, &args),
-        "create_list" => ops::create_list(api, actor, &args),
-        "update_list" => ops::required(&args, "list_id").and_then(|id| {
-            let mut fields = args.clone();
-            fields.remove("list_id");
-            ops::update_list(api, actor, &id, &fields)
-        }),
-        "delete_list" => ops::only(&args, &["list_id"])
-            .and_then(|()| ops::required(&args, "list_id"))
-            .and_then(|id| ops::delete_list(api, actor, &id))
-            .map(|()| json!({})),
-
-        "list_lists" => ops::only(&args, &[]).and_then(|()| ops::lists(api, actor)),
-        "list_people" => ops::only(&args, &[]).and_then(|()| ops::spaces(api, actor)),
-        "list_tasks" => ops::query_of(&args).and_then(|query| ops::list_tasks(api, actor, &query)),
-        "list_personal_plan" => ops::only(&args, &[]).and_then(|()| ops::list_personal_plan(api, actor)),
-        "set_personal_plan" => task_id(&args, &["day"]).and_then(|id| {
-            let mut fields = args.clone();
-            fields.remove("task_id");
-            ops::set_personal_plan(api, actor, &id, &fields)
-        }),
-        "list_invites" => ops::only(&args, &[]).and_then(|()| ops::invite_list(api, actor)),
-        "create_invite" => ops::invite_create(api, actor, &args),
-        "accept_invite" | "revoke_invite" => (|| {
-            ops::only(&args, &["invite_id"])?;
-            let invite = ops::required(&args, "invite_id")?;
-            if name == "accept_invite" {
-                ops::invite_accept(api, actor, &invite)
-            } else {
-                ops::invite_revoke(api, actor, &invite)
-            }
-        })(),
-        "list_comments" => task_id(&args, &[]).and_then(|id| ops::list_comments(api, actor, &id)),
-        "add_comment" => task_id(&args, &["text"]).and_then(|id| {
-            let mut fields = args.clone();
-            fields.remove("task_id");
-            ops::add_comment(api, actor, &id, &fields)
-        }),
-        "get_task" => task_id(&args, &[]).and_then(|id| ops::get_task(api, actor, &id).map(|(task, _)| task)),
-        "create_task" => ops::text(&args, "request_id").and_then(|key| {
-            ops::create_task(api, actor, &args, key.as_deref()).map(|(mut value, replayed)| {
-                value["created"] = json!(!replayed);
-                value
-            })
-        }),
-        "update_task" => (|| {
-            let id = ops::required(&args, "task_id")?;
-            let version = ops::integer(&args, "expected_version")?
-                .ok_or_else(|| tasks::invalid("expected_version", "is required"))?;
-            let patch = ops::patch_of(&args, &["task_id", "expected_version"])?;
-            ops::update_task(api, actor, &id, &patch, Some(version))
-        })(),
-        "complete_task" => task_id(&args, &[]).and_then(|id| ops::set_done(api, actor, &id, true)),
-        "reopen_task" => task_id(&args, &[]).and_then(|id| ops::set_done(api, actor, &id, false)),
-        "set_my_day" => task_id(&args, &["date"]).and_then(|id| {
-            if !args.contains_key("date") {
-                return Err(tasks::invalid("date", "is required (null takes it out)"));
-            }
-            let date = ops::text(&args, "date")?;
-            ops::set_my_day(api, actor, &id, date.as_deref())
-        }),
-        "set_reminder" => task_id(&args, &["at", "repeat"]).and_then(|id| {
-            if !args.contains_key("at") {
-                return Err(tasks::invalid("at", "is required (null takes it away)"));
-            }
-            let at = ops::text(&args, "at")?;
-            let repeat = tasks::Change::of(&args, "repeat")?;
-            ops::set_reminder(api, actor, &id, at.as_deref(), &repeat)
-        }),
-        _ => return Err(Failure::Rpc(-32602, format!("Unknown tool: {name}"))),
+    let Some(outcome) = run(api, actor, name, &args).await.transpose() else {
+        return Err(Failure::Rpc(-32602, format!("Unknown tool: {name}")));
     };
     match outcome {
         Ok(value) => Ok(json!({
@@ -626,6 +551,112 @@ fn call(api: &Api, actor: &Actor, params: &Object) -> Result<Value, Failure> {
             }))
         }
     }
+}
+
+/// Runs a tool; `None` if there is no such tool.
+async fn run(api: &Api, actor: &Actor, name: &str, args: &Object) -> tasks::Result<Option<Value>> {
+    // The arguments without the one that names what is changed.
+    let without = |key: &str| {
+        let mut fields = args.clone();
+        fields.remove(key);
+        fields
+    };
+    Ok(Some(match name {
+        "list_spaces" | "list_people" => {
+            ops::only(args, &[])?;
+            ops::spaces(api, actor).await?
+        }
+        "team_overview" => {
+            let space = ops::required(args, "space_id")?;
+            ops::team_overview(api, actor, &space, &without("space_id")).await?
+        }
+        "create_space" => ops::create_space(api, actor, args).await?,
+        "create_list" => ops::create_list(api, actor, args).await?,
+        "update_list" => {
+            let id = ops::required(args, "list_id")?;
+            ops::update_list(api, actor, &id, &without("list_id")).await?
+        }
+        "delete_list" => {
+            ops::only(args, &["list_id"])?;
+            let id = ops::required(args, "list_id")?;
+            ops::delete_list(api, actor, &id).await?;
+            json!({})
+        }
+        "list_lists" => {
+            ops::only(args, &[])?;
+            ops::lists(api, actor).await?
+        }
+        "list_tasks" => ops::list_tasks(api, actor, &ops::query_of(args)?).await?,
+        "list_personal_plan" => {
+            ops::only(args, &[])?;
+            ops::list_personal_plan(api, actor).await?
+        }
+        "set_personal_plan" => {
+            let id = task_id(args, &["day"])?;
+            ops::set_personal_plan(api, actor, &id, &without("task_id")).await?
+        }
+        "list_invites" => {
+            ops::only(args, &[])?;
+            ops::invite_list(api, actor).await?
+        }
+        "create_invite" => ops::invite_create(api, actor, args).await?,
+        "accept_invite" | "revoke_invite" => {
+            ops::only(args, &["invite_id"])?;
+            let invite = ops::required(args, "invite_id")?;
+            if name == "accept_invite" {
+                ops::invite_accept(api, actor, &invite).await?
+            } else {
+                ops::invite_revoke(api, actor, &invite).await?
+            }
+        }
+        "list_comments" => {
+            let id = task_id(args, &[])?;
+            ops::list_comments(api, actor, &id).await?
+        }
+        "add_comment" => {
+            let id = task_id(args, &["text"])?;
+            ops::add_comment(api, actor, &id, &without("task_id")).await?
+        }
+        "get_task" => {
+            let id = task_id(args, &[])?;
+            ops::get_task(api, actor, &id).await?.0
+        }
+        "create_task" => {
+            let key = ops::text(args, "request_id")?;
+            let (mut value, replayed) = ops::create_task(api, actor, args, key.as_deref()).await?;
+            value["created"] = json!(!replayed);
+            value
+        }
+        "update_task" => {
+            let id = ops::required(args, "task_id")?;
+            let version = ops::integer(args, "expected_version")?
+                .ok_or_else(|| tasks::invalid("expected_version", "is required"))?;
+            let patch = ops::patch_of(args, &["task_id", "expected_version"])?;
+            ops::update_task(api, actor, &id, &patch, Some(version)).await?
+        }
+        "complete_task" | "reopen_task" => {
+            let id = task_id(args, &[])?;
+            ops::set_done(api, actor, &id, name == "complete_task").await?
+        }
+        "set_my_day" => {
+            let id = task_id(args, &["date"])?;
+            if !args.contains_key("date") {
+                return Err(tasks::invalid("date", "is required (null takes it out)"));
+            }
+            let date = ops::text(args, "date")?;
+            ops::set_my_day(api, actor, &id, date.as_deref()).await?
+        }
+        "set_reminder" => {
+            let id = task_id(args, &["at", "repeat"])?;
+            if !args.contains_key("at") {
+                return Err(tasks::invalid("at", "is required (null takes it away)"));
+            }
+            let at = ops::text(args, "at")?;
+            let repeat = tasks::Change::of(args, "repeat")?;
+            ops::set_reminder(api, actor, &id, at.as_deref(), &repeat).await?
+        }
+        _ => return Ok(None),
+    }))
 }
 
 fn task_id(args: &Object, extra: &[&str]) -> tasks::Result<String> {

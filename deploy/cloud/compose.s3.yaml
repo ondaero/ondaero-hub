@@ -1,0 +1,20 @@
+# Files in an S3-compatible bucket instead of the volume:
+#   docker compose -f compose.yaml -f compose.s3.yaml up -d
+# Files already in the volume are moved once with `… run --rm hub files move` (docs/DEPLOYMENT.md).
+x-s3: &s3
+  ONDAERO_HUB_FILES: s3
+  ONDAERO_HUB_S3_ENDPOINT: ${ONDAERO_S3_ENDPOINT:?}
+  ONDAERO_HUB_S3_BUCKET: ${ONDAERO_S3_BUCKET:?}
+  ONDAERO_HUB_S3_REGION: ${ONDAERO_S3_REGION:-us-east-1}
+  ONDAERO_HUB_S3_ACCESS_KEY_FILE: /run/secrets/s3_access_key
+  ONDAERO_HUB_S3_SECRET_KEY_FILE: /run/secrets/s3_secret_key
+services:
+  migrate:
+    environment: *s3
+    secrets: [s3_access_key, s3_secret_key]
+  hub:
+    environment: *s3
+    secrets: [s3_access_key, s3_secret_key]
+secrets:
+  s3_access_key: { file: ./secrets/s3_access_key }
+  s3_secret_key: { file: ./secrets/s3_secret_key }

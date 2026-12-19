@@ -1,0 +1,20 @@
+# HTTPS for the hub. Caddy gets and renews the certificate itself. The hub's metrics and operator ports are not here.
+{$ONDAERO_HOST} {
+	request_body {
+		max_size 30MB
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		-Server
+	}
+	reverse_proxy hub:8080 {
+		# The address Caddy sees, whatever the client claims.
+		header_up X-Forwarded-For {remote_host}
+		# While the hub is replaced, requests wait for the new one instead of failing.
+		lb_try_duration 10s
+		lb_try_interval 250ms
+		# After Caddy's own settings are loaded again, sockets stay this long, not cut at once.
+		stream_close_delay 5m
+	}
+}

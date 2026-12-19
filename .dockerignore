@@ -4,3 +4,7 @@ target
 tests
 compat
 data
+.github
+deploy
+docs
+examples

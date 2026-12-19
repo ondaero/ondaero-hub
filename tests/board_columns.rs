@@ -5,8 +5,9 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
+use common::Store;
 use common::{Client, SETUP, TestHub, Ws};
-use ondaero_hub::store::{Store, now_ms};
+use ondaero_hub::store::now_ms;
 use ondaero_hub::tasks;
 use serde_json::{Value, json};
 
@@ -22,30 +23,31 @@ async fn device_of(hub: &TestHub, name: &str, person: Option<&str>) -> (Ws, Valu
         let (ws, welcome) = client.connect_ws(&token).await;
         let id = welcome["you"]["id"].as_str().unwrap().to_string();
         ws.close().await;
-        let mut st = hub.hub.lock();
-        st.store
-            .connection()
-            .execute("UPDATE devices SET user_id = ? WHERE id = ?", [person, &id])
+        let mut db = hub.hub.db().await.unwrap();
+        db.execute("UPDATE devices SET user_id = ? WHERE id = ?", [person, &id])
+            .await
             .unwrap();
-        st.devices.get_mut(&id).unwrap().user_id = person.into();
+        hub.hub.lock().devices.give(&id, person);
     }
     client.connect_ws(&token).await
 }
 
 /// A new person who already shares a space with the hub's first person.
-fn teammate(hub: &TestHub, name: &str) -> String {
-    let st = hub.hub.lock();
-    let id = tasks::add_user(st.store.connection(), name).unwrap().0;
-    common::share_a_space(st.store.connection(), &st.store.first_user().unwrap(), &id);
+async fn teammate(hub: &TestHub, name: &str) -> String {
+    let mut db = hub.hub.db().await.unwrap();
+    let id = tasks::add_user(&mut db, name).await.unwrap().0;
+    let first = db.first_user().await.unwrap();
+    common::share_a_space(&mut db, &first, &id).await;
     id
 }
 
-fn token(hub: &TestHub, person: Option<&str>) -> String {
-    let st = hub.hub.lock();
-    let user = person.map_or_else(|| st.store.first_user().unwrap(), str::to_string);
-    tasks::add_token(st.store.connection(), &user, "test", true, None)
-        .unwrap()
-        .1
+async fn token(hub: &TestHub, person: Option<&str>) -> String {
+    let mut db = hub.hub.db().await.unwrap();
+    let user = match person {
+        Some(person) => person.to_string(),
+        None => db.first_user().await.unwrap(),
+    };
+    tasks::add_token(&mut db, &user, "test", true, None).await.unwrap().1
 }
 
 async fn call(client: &Client, method: &str, path: &str, token: &str, body: Option<Value>) -> common::Reply {
@@ -107,48 +109,50 @@ async fn team(api: &Client, owner: &str, bob: &str, carol: &str) -> String {
 
 /// The migration adds `lists.columns` and `tasks.column_id` to a file with data, leaves the data as it was, and
 /// does no harm on a file that has them already.
-#[test]
-fn a_database_with_data_gets_board_columns() {
+#[tokio::test]
+async fn a_database_with_data_gets_board_columns() {
     for fixture in ["sync.db", "sync-old.db"] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sync.db");
         std::fs::copy(fixtures().join(fixture), &path).unwrap();
         let before: i64 = {
-            let raw = rusqlite::Connection::open(&path).unwrap();
-            raw.query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
+            let mut raw = common::raw(&path).await;
+            raw.query_row("SELECT COUNT(*) FROM tasks", (), |row| row.get(0))
+                .await
                 .unwrap()
         };
-        let store = Store::open(&path).unwrap();
+        let mut store = Store::open(&path).await.unwrap();
         let db = store.connection();
-        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        let version: i64 = db.query_row("PRAGMA user_version", (), |row| row.get(0)).await.unwrap();
         assert_eq!(version, ondaero_hub::store::SCHEMA_VERSION, "{fixture}");
-        let user = store.first_user().unwrap();
-        let lists = tasks::lists_of(db, &user).unwrap();
+        let user = db.first_user().await.unwrap();
+        let lists = tasks::lists_of(db, &user).await.unwrap();
         assert!(!lists.is_empty());
         for list in &lists {
             assert!(list.columns.is_empty());
             assert_eq!(list.wire()["columns"], json!([]));
         }
-        let kept = tasks::tasks_of(db, &user).unwrap();
+        let kept = tasks::tasks_of(db, &user).await.unwrap();
         assert_eq!(kept.len() as i64, before, "{fixture}");
         assert!(kept.iter().all(|task| task.column_id.is_none()));
         assert!(kept.iter().all(|task| task.wire()["column_id"].is_null()));
         // As a file where the step ran but was not counted: it runs again without failing, and loses nothing.
-        db.execute_batch("PRAGMA user_version = 7").unwrap();
-        db.execute("UPDATE lists SET columns = '[{\"id\":\"a\",\"name\":\"A\"}]'", [])
+        db.execute_batch("PRAGMA user_version = 7").await.unwrap();
+        db.execute("UPDATE lists SET columns = '[{\"id\":\"a\",\"name\":\"A\"}]'", ())
+            .await
             .unwrap();
-        drop(store);
-        let store = Store::open(&path).unwrap();
+        store.close().await;
+        let mut store = Store::open(&path).await.unwrap();
         let db = store.connection();
-        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        let version: i64 = db.query_row("PRAGMA user_version", (), |row| row.get(0)).await.unwrap();
         assert_eq!(version, ondaero_hub::store::SCHEMA_VERSION);
-        let lists = tasks::lists_of(db, &user).unwrap();
+        let lists = tasks::lists_of(db, &user).await.unwrap();
         assert!(lists.iter().all(|list| list.columns
             == vec![tasks::Column {
                 id: "a".into(),
                 name: "A".into()
             }]));
-        assert_eq!(tasks::tasks_of(db, &user).unwrap().len() as i64, before);
+        assert_eq!(tasks::tasks_of(db, &user).await.unwrap().len() as i64, before);
     }
 }
 
@@ -158,9 +162,9 @@ fn a_database_with_data_gets_board_columns() {
 async fn columns_and_task_columns_on_the_socket() {
     let hub = TestHub::start(Some(SETUP)).await;
     let api = hub.api();
-    let owner = token(&hub, None);
-    let bob = teammate(&hub, "Bob");
-    let carol = teammate(&hub, "Carol");
+    let owner = token(&hub, None).await;
+    let bob = teammate(&hub, "Bob").await;
+    let carol = teammate(&hub, "Carol").await;
     let (mut pc, welcome) = device_of(&hub, "PC", None).await;
     assert_eq!(welcome["team_capabilities"]["board_columns"], true);
     assert!(
@@ -283,11 +287,10 @@ async fn columns_and_task_columns_on_the_socket() {
     let shrunk = next_where(&mut pc, "list", |m| m["list"]["id"] == "board").await["list"].clone();
     assert_eq!(column_ids(&shrunk), [doing.clone(), "todo".to_string()]);
     {
-        let st = hub.hub.lock();
-        let column: Option<String> = st
-            .store
-            .connection()
-            .query_row("SELECT column_id FROM tasks WHERE id = 't-2'", [], |row| row.get(0))
+        let mut db = hub.hub.db().await.unwrap();
+        let column: Option<String> = db
+            .query_row("SELECT column_id FROM tasks WHERE id = 't-2'", (), |row| row.get(0))
+            .await
             .unwrap();
         assert_eq!(column, None);
     }
@@ -358,10 +361,10 @@ async fn columns_and_task_columns_on_the_socket() {
 async fn device_reminders_across_rest_and_native_clients() {
     let hub = TestHub::start_cloud().await;
     let api = hub.client();
-    let user = common::account(&hub, "reminders@example.test");
-    let (owner, _) = common::device_for(&hub, &user, "Browser", "web", "owner");
-    let (desktop, _) = common::device_for(&hub, &user, "Desktop", "windows", "owner");
-    let (phone, _) = common::device_for(&hub, &user, "Android", "phone", "owner");
+    let user = common::account(&hub, "reminders@example.test").await;
+    let (owner, _) = common::device_for(&hub, &user, "Browser", "web", "owner").await;
+    let (desktop, _) = common::device_for(&hub, &user, "Desktop", "windows", "owner").await;
+    let (phone, _) = common::device_for(&hub, &user, "Android", "phone", "owner").await;
     let (mut pc, _) = api.connect_ws(&desktop).await;
     let made = call(
         &api,
@@ -396,9 +399,9 @@ async fn device_reminders_across_rest_and_native_clients() {
 async fn columns_over_rest() {
     let hub = TestHub::start(Some(SETUP)).await;
     let api = hub.api();
-    let owner = token(&hub, None);
-    let bob = teammate(&hub, "Bob");
-    let carol = teammate(&hub, "Carol");
+    let owner = token(&hub, None).await;
+    let bob = teammate(&hub, "Bob").await;
+    let carol = teammate(&hub, "Carol").await;
     let space = team(&api, &owner, &bob, &carol).await;
     let (mut pc, _) = device_of(&hub, "PC", None).await;
     let list = call(
@@ -453,7 +456,7 @@ async fn columns_over_rest() {
         &api,
         "PATCH",
         &path,
-        &token(&hub, Some(&carol)),
+        &token(&hub, Some(&carol)).await,
         Some(json!({"columns": []})),
     )
     .await;
@@ -534,10 +537,10 @@ async fn columns_over_rest() {
 async fn layouts_are_private_and_independent_of_board_permissions() {
     let hub = TestHub::start(Some(SETUP)).await;
     let api = hub.api();
-    let owner = token(&hub, None);
-    let bob = teammate(&hub, "Bob");
-    let carol = teammate(&hub, "Carol");
-    let viewer = token(&hub, Some(&carol));
+    let owner = token(&hub, None).await;
+    let bob = teammate(&hub, "Bob").await;
+    let carol = teammate(&hub, "Carol").await;
+    let viewer = token(&hub, Some(&carol)).await;
     let space = team(&api, &owner, &bob, &carol).await;
     let list = call(
         &api,
@@ -587,13 +590,12 @@ async fn layouts_are_private_and_independent_of_board_permissions() {
         "list"
     );
     call(&api, "DELETE", &format!("/api/v1/lists/{id}"), &owner, None).await;
-    let st = hub.hub.lock();
-    let n: i64 = st
-        .store
-        .connection()
+    let mut db = hub.hub.db().await.unwrap();
+    let n: i64 = db
         .query_row("SELECT COUNT(*) FROM member_list_layout WHERE list_id=?", [id], |r| {
             r.get(0)
         })
+        .await
         .unwrap();
     assert_eq!(n, 0);
 }

@@ -1,0 +1,29 @@
+name: Release
+# A tag makes a draft: only after every check passed, and published by hand.
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+  draft:
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: The tag is the version
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: The binary of the image (static, x86-64)
+        run: |
+          docker build -t ondaero-hub:release .
+          id=$(docker create ondaero-hub:release)
+          docker cp "$id:/ondaero-hub" "ondaero-hub-x86_64-linux"
+          sha256sum ondaero-hub-x86_64-linux > SHA256SUMS
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" ondaero-hub-x86_64-linux SHA256SUMS

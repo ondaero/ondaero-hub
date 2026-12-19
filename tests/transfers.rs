@@ -14,17 +14,21 @@ struct Person {
     device: String,
 }
 
-fn person(hub: &TestHub, name: &str) -> Person {
-    let id = account(hub, &format!("{name}@example.test"));
-    let (token, device) = device_for(hub, &id, &format!("{name}'s PC"), "windows", "owner");
+async fn person(hub: &TestHub, name: &str) -> Person {
+    let id = account(hub, &format!("{name}@example.test")).await;
+    let (token, device) = device_for(hub, &id, &format!("{name}'s PC"), "windows", "owner").await;
     Person { id, token, device }
 }
 
 /// Two people of one space, and a stranger.
 async fn pair() -> (TestHub, Client, Person, Person, Person) {
     let hub = TestHub::start_cloud().await;
-    let (ann, bob, eve) = (person(&hub, "ann"), person(&hub, "bob"), person(&hub, "eve"));
-    share_a_space(hub.hub.lock().store.connection(), &ann.id, &bob.id);
+    let (ann, bob, eve) = (
+        person(&hub, "ann").await,
+        person(&hub, "bob").await,
+        person(&hub, "eve").await,
+    );
+    share_a_space(&mut hub.hub.db().await.unwrap(), &ann.id, &bob.id).await;
     let client = hub.client();
     (hub, client, ann, bob, eve)
 }
@@ -69,7 +73,7 @@ async fn team(ws: &mut Ws, op: &str, extra: Value) -> Value {
 #[tokio::test]
 async fn a_file_is_fetched_only_after_a_yes_and_only_by_that_device() {
     let (hub, client, ann, bob, eve) = pair().await;
-    let (bob_phone, _) = device_for(&hub, &bob.id, "Bob's phone", "phone", "owner");
+    let (bob_phone, _) = device_for(&hub, &bob.id, "Bob's phone", "phone", "owner").await;
     let (mut ann_ws, welcome) = client.connect_ws(&ann.token).await;
     assert_eq!(welcome["team_capabilities"]["people_transfers"], true);
     let (mut bob_ws, _) = client.connect_ws(&bob.token).await;
@@ -158,13 +162,14 @@ async fn an_offer_waits_for_someone_away_and_may_be_refused_or_taken_back() {
     // Out of time: no yes any more, and the sweep ends it.
     let id = offered(&client, &ann, &bob).await;
     hub.hub
-        .lock()
-        .store
-        .connection()
+        .db()
+        .await
+        .unwrap()
         .execute("UPDATE transfers SET expires_ms = 1 WHERE id = ?", [&id])
+        .await
         .unwrap();
     assert_eq!(act(&client, &bob.token, &id, "accept").await.status, 409);
-    hub.hub.transfers_sweep();
+    hub.hub.transfers_sweep().await.unwrap();
     let listed = client.get("/v1/transfers", Some(&ann.token)).await.json();
     let last = listed["transfers"].as_array().unwrap().last().unwrap().clone();
     assert_eq!((&last["id"], &last["status"]), (&json!(id), &json!("expired")));
@@ -227,13 +232,14 @@ async fn who_leaves_the_space_gets_nothing_more() {
     let (hub, client, ann, bob, _) = pair().await;
     let space = format!("household-{}-{}", ann.id, bob.id);
     hub.hub
-        .lock()
-        .store
-        .connection()
+        .db()
+        .await
+        .unwrap()
         .execute(
             "UPDATE space_members SET role = 'owner' WHERE space_id = ? AND user_id = ?",
             [&space, &ann.id],
         )
+        .await
         .unwrap();
     let waiting = offered(&client, &ann, &bob).await;
     let accepted = offered(&client, &ann, &bob).await;
@@ -254,7 +260,7 @@ async fn who_leaves_the_space_gets_nothing_more() {
 #[tokio::test]
 async fn a_removed_device_frees_what_it_took_and_ends_its_tokens() {
     let (hub, client, ann, bob, _) = pair().await;
-    let (stolen, stolen_id) = device_for(&hub, &bob.id, "Stolen", "phone", "owner");
+    let (stolen, stolen_id) = device_for(&hub, &bob.id, "Stolen", "phone", "owner").await;
     let id = offered(&client, &ann, &bob).await;
     assert_eq!(act(&client, &stolen, &id, "accept").await.status, 200);
     let mut made = Vec::new();
@@ -282,9 +288,9 @@ async fn an_account_gone_or_blocked_takes_its_offers_along() {
     let id = offered(&client, &ann, &bob).await;
     let (mut bob_ws, _) = client.connect_ws(&bob.token).await;
     {
-        let mut st = hub.hub.lock();
-        hub.hub.set_disabled(&mut st, &ann.id, true).unwrap();
-        hub.hub.set_disabled(&mut st, &ann.id, false).unwrap();
+        let mut db = hub.db().await;
+        hub.hub.set_disabled(&mut db, &ann.id, true).await.unwrap();
+        hub.hub.set_disabled(&mut db, &ann.id, false).await.unwrap();
     }
     assert_eq!(
         bob_ws.next_of("people_transfer").await["transfer"]["status"],
@@ -293,8 +299,8 @@ async fn an_account_gone_or_blocked_takes_its_offers_along() {
     assert!(!stored(&hub, &id).exists());
     let id = offered(&client, &ann, &bob).await;
     {
-        let mut st = hub.hub.lock();
-        assert!(hub.hub.delete_account(&mut st, &ann.id).unwrap());
+        let mut db = hub.db().await;
+        assert!(hub.hub.delete_account(&mut db, &ann.id).await.unwrap());
     }
     assert!(!stored(&hub, &id).exists());
     let listed = client.get("/v1/transfers", Some(&bob.token)).await.json();
@@ -306,7 +312,11 @@ async fn an_account_gone_or_blocked_takes_its_offers_along() {
 async fn a_board_guest_can_be_changed_and_removed() {
     let hub = TestHub::start_cloud().await;
     let client = hub.client();
-    let (ann, guest, eve) = (person(&hub, "ann"), person(&hub, "guest"), person(&hub, "eve"));
+    let (ann, guest, eve) = (
+        person(&hub, "ann").await,
+        person(&hub, "guest").await,
+        person(&hub, "eve").await,
+    );
     let space = client
         .post("/api/v1/spaces", Some(&ann.token), json!({"name": "Team"}))
         .await
@@ -388,8 +398,8 @@ async fn uploads_at_once_stay_within_the_storage() {
     cloud.limits.storage = 2_000_000;
     cloud.limits.file = 1_500_000;
     let hub = TestHub::start_cloud_with(cloud).await;
-    let (ann, bob) = (person(&hub, "ann"), person(&hub, "bob"));
-    share_a_space(hub.hub.lock().store.connection(), &ann.id, &bob.id);
+    let (ann, bob) = (person(&hub, "ann").await, person(&hub, "bob").await);
+    share_a_space(&mut hub.hub.db().await.unwrap(), &ann.id, &bob.id).await;
     let mut uploads = tokio::task::JoinSet::new();
     for number in 0..12 {
         let (client, token) = (hub.client(), ann.token.clone());
@@ -424,18 +434,19 @@ async fn a_guest_account_keeps_less() {
     cloud.limits.file = 60 * 1024 * 1024;
     let hub = TestHub::start_cloud_with(cloud).await;
     let client = hub.client();
-    let ann = person(&hub, "ann");
+    let ann = person(&hub, "ann").await;
     let body = || Some(vec![0; 51 * 1024 * 1024]);
     let path = "/v1/files?name=x";
     assert_eq!(client.request("POST", path, Some(&ann.token), body()).await.status, 200);
     hub.hub
-        .lock()
-        .store
-        .connection()
+        .db()
+        .await
+        .unwrap()
         .execute(
             "UPDATE users SET created_via = 'guest', email = NULL WHERE id = ?",
             [&ann.id],
         )
+        .await
         .unwrap();
     assert_eq!(
         client
@@ -450,8 +461,8 @@ async fn a_guest_account_keeps_less() {
 #[tokio::test]
 async fn a_self_hosted_hub_has_it_too() {
     let hub = TestHub::start(None).await;
-    let (ann, bob) = (person(&hub, "ann"), person(&hub, "bob"));
-    share_a_space(hub.hub.lock().store.connection(), &ann.id, &bob.id);
+    let (ann, bob) = (person(&hub, "ann").await, person(&hub, "bob").await);
+    share_a_space(&mut hub.hub.db().await.unwrap(), &ann.id, &bob.id).await;
     let client = hub.client();
     let id = offered(&client, &ann, &bob).await;
     assert_eq!(act(&client, &bob.token, &id, "accept").await.status, 200);

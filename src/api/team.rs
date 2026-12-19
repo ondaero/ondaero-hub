@@ -2,7 +2,8 @@
 //! How a team is doing, in one answer: who has what, what is late, what was done and said lately. Only of a space (or
 //! a board, as its guest) the caller is in, and only what they see there.
 
-use rusqlite::{Connection, params};
+use crate::db::Db;
+use crate::params;
 use serde_json::{Value, json};
 
 use crate::py;
@@ -56,12 +57,13 @@ fn shown<'a>(tasks: impl Iterator<Item = &'a Seen>) -> Vec<Value> {
 }
 
 /// The team's overview over the last `days` days (today included).
-pub fn overview(db: &Connection, actor: &Actor, clock: &Clock, space: &str, days: Option<i64>) -> Result<Value> {
+pub async fn overview(db: &mut Db, actor: &Actor, clock: &Clock, space: &str, days: Option<i64>) -> Result<Value> {
     let days = days.unwrap_or(DAYS);
     if !(1..=DAYS_MAX).contains(&days) {
         return Err(invalid("days", format!("from 1 to {DAYS_MAX}")));
     }
-    let (_, name, role) = tasks::spaces(db, &actor.user_id)?
+    let (_, name, role) = tasks::spaces(db, &actor.user_id)
+        .await?
         .into_iter()
         .find(|(id, _, _)| id == space)
         .ok_or(Error::NotFound("space"))?;
@@ -74,7 +76,8 @@ pub fn overview(db: &Connection, actor: &Actor, clock: &Clock, space: &str, days
     let (since, soon, today) = (day(1 - days), day(6), day(0));
     let since_ms = clock.moment(&since, None).unwrap_or(0);
 
-    let mut seen: Vec<Seen> = tasks::tasks_of(db, &actor.user_id)?
+    let mut seen: Vec<Seen> = tasks::tasks_of(db, &actor.user_id)
+        .await?
         .into_iter()
         .filter(|task| task.space_id == space)
         .map(|task| {
@@ -89,19 +92,20 @@ pub fn overview(db: &Connection, actor: &Actor, clock: &Clock, space: &str, days
         .collect();
     seen.sort_by(|a, b| a.task.due_date.cmp(&b.task.due_date));
 
-    let lists: Vec<_> = tasks::lists_of(db, &actor.user_id)?
+    let lists: Vec<_> = tasks::lists_of(db, &actor.user_id)
+        .await?
         .into_iter()
         .filter(|list| list.space_id == space)
         .collect();
     let mut people = Vec::new();
-    for person in tasks::members(db, space)? {
-        people.extend(tasks::member_wire(db, space, &person)?);
+    for person in tasks::members(db, space).await? {
+        people.extend(tasks::member_wire(db, space, &person).await?);
     }
     // The guests of its boards have tasks there too (a guest sees their own board's people among its members).
     for list in &lists {
-        for guest in tasks::guests(db, &list.id)? {
+        for guest in tasks::guests(db, &list.id).await? {
             if !people.iter().any(|known| known["person_id"] == guest.as_str())
-                && let Some(mut member) = tasks::member_wire(db, &format!("board:{}", list.id), &guest)?
+                && let Some(mut member) = tasks::member_wire(db, &format!("board:{}", list.id), &guest).await?
             {
                 member["guest"] = json!(true);
                 people.push(member);
@@ -151,36 +155,37 @@ pub fn overview(db: &Connection, actor: &Actor, clock: &Clock, space: &str, days
         "due_in_7_days": shown(seen.iter().filter(|seen| seen.due_soon)),
         "unassigned": shown(seen.iter().filter(nobody)),
         "done": shown(done.into_iter()),
-        "comments": comments(db, &seen, since_ms)?,
+        "comments": comments(db, actor, &seen, since_ms).await?,
     }))
 }
 
 /// The newest comments on these tasks since `since_ms`.
-fn comments(db: &Connection, seen: &[Seen], since_ms: i64) -> Result<Vec<Value>> {
-    let mut query = db.prepare(
-        "SELECT c.task_id, c.created_by, COALESCE(u.name, ''), c.text, c.created_ms FROM comments c \
+async fn comments(db: &mut Db, actor: &Actor, seen: &[Seen], since_ms: i64) -> Result<Vec<Value>> {
+    let titles: std::collections::HashMap<&str, &str> = seen
+        .iter()
+        .map(|seen| (seen.task.id.as_str(), seen.task.title.as_str()))
+        .collect();
+    let space = match seen.first() {
+        Some(seen) => seen.task.space_id.as_str(),
+        None => return Ok(Vec::new()),
+    };
+    // A guest's space is their board; its tasks carry the space the list is in.
+    let query = "SELECT c.task_id, c.created_by, COALESCE(u.name, ''), c.text, c.created_ms FROM comments c \
+         JOIN tasks t ON t.id = c.task_id AND t.deleted = 0 \
+         JOIN list_access a ON a.list_id = t.list_id AND a.user_id = ? AND a.space_id = ? \
          LEFT JOIN users u ON u.id = c.created_by \
-         WHERE c.task_id = ? AND c.deleted = 0 AND c.created_ms >= ? ORDER BY c.created_ms DESC, c.rowid DESC LIMIT ?",
-    )?;
-    let mut found: Vec<(i64, Value)> = Vec::new();
-    for seen in seen {
-        let rows = query.query_map(params![seen.task.id, since_ms, SHOWN as i64], |row| {
-            let at: i64 = row.get(4)?;
+         WHERE c.deleted = 0 AND c.created_ms >= ? ORDER BY c.created_ms DESC, c.rowid DESC LIMIT ?";
+    let rows = db
+        .query_map(query, params![actor.user_id, space, since_ms, SHOWN as i64], |row| {
+            let task: String = row.get(0)?;
             let text: String = row.get(3)?;
-            Ok((
-                at,
-                json!({
-                    "task_id": row.get::<_, String>(0)?, "task_title": seen.task.title,
-                    "by": row.get::<_, String>(1)?, "by_name": row.get::<_, String>(2)?,
-                    "text": py::cut(&text, TEXT), "created_at": tasks::utc(at),
-                }),
-            ))
-        })?;
-        for row in rows {
-            found.push(row?);
-        }
-    }
-    found.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-    found.truncate(SHOWN);
-    Ok(found.into_iter().map(|(_, comment)| comment).collect())
+            let title = titles.get(task.as_str()).copied().unwrap_or_default();
+            Ok(json!({
+                "task_id": task, "task_title": title,
+                "by": row.get::<_, String>(1)?, "by_name": row.get::<_, String>(2)?,
+                "text": py::cut(&text, TEXT), "created_at": tasks::utc(row.get(4)?),
+            }))
+        })
+        .await?;
+    Ok(rows)
 }

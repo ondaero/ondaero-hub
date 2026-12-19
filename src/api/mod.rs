@@ -3,7 +3,7 @@
 //!
 //! It is a listener of its own (`ONDAERO_HUB_API_PORT`, 47803), plain HTTP on 127.0.0.1 by default: only this
 //! computer reaches it, until a reverse proxy with a real certificate puts it on the internet (`PUBLIC_URL`).
-//! REST and MCP both call `ops`, which calls `tasks` under the hub's lock and tells the devices through `hub`:
+//! REST and MCP both call `ops`, which calls `tasks` and tells the devices through `hub`:
 //! one database, one set of rules, one sync.
 //!
 //! Nothing here logs a token or what a task says.
@@ -25,6 +25,8 @@ pub mod oauth;
 pub mod ops;
 mod rest;
 mod team;
+
+pub(crate) use fetch::connector as tls_connector;
 
 /// A request body is at most this big.
 pub const BODY_MAX: usize = 256 * 1024;
@@ -63,6 +65,7 @@ pub fn router(api: Arc<Api>) -> Router {
         .merge(oauth::routes())
         .fallback(|| async { not_found() })
         .layer(DefaultBodyLimit::max(BODY_MAX))
+        .layer(axum::middleware::from_fn(crate::http::watched))
         .with_state(api)
 }
 
@@ -91,16 +94,18 @@ pub enum Door {
 
 /// Who the request's bearer token is: an API token, an MCP client's OAuth token (MCP only, and only one issued
 /// for this server), or a device's own token (REST only).
-pub fn actor(api: &Api, headers: &HeaderMap, door: Door) -> Result<Actor, Problem> {
+pub async fn actor(api: &Api, headers: &HeaderMap, door: Door) -> Result<Actor, Problem> {
     let token = crate::http::bearer(headers);
     if token.is_empty() {
         return Err(Problem::unauthorized(api, door, "a bearer token is needed"));
     }
-    let st = api.hub.lock();
-    let db = st.store.connection();
+    let mut db = api.hub.db().await?;
+    let db = &mut db;
     if token.starts_with("odt_") {
-        if let Some((id, user, write)) = tasks::token_user(db, &token).map_err(|error| Problem::of(api, error))?
-            && !st.disabled.contains(&user)
+        if let Some((id, user, write)) = tasks::token_user(db, &token)
+            .await
+            .map_err(|error| Problem::of(api, error))?
+            && !api.hub.lock().disabled.contains(&user)
         {
             return Ok(Actor {
                 user_id: user,
@@ -110,12 +115,12 @@ pub fn actor(api: &Api, headers: &HeaderMap, door: Door) -> Result<Actor, Proble
         }
     } else if token.starts_with("oda_") {
         if door == Door::Mcp
-            && let Some(found) = oauth::access(db, &token, &api.mcp_url).map_err(Problem::from)?
+            && let Some(found) = oauth::access(db, &token, &api.mcp_url).await.map_err(Problem::from)?
         {
             return Ok(found);
         }
     } else if door == Door::Rest
-        && let Some(device) = api.hub.device_of(&st, &token)
+        && let Some(device) = api.hub.device_of(db, &token).await?
     {
         return Ok(Actor {
             user_id: device.user_id,
@@ -229,15 +234,13 @@ impl Problem {
     }
 }
 
-impl From<rusqlite::Error> for Problem {
-    fn from(error: rusqlite::Error) -> Problem {
+impl From<crate::db::Error> for Problem {
+    fn from(error: crate::db::Error) -> Problem {
         // The error's kind only: a query's values may be what a task says.
-        tracing::error!(
-            "api database: {}",
-            error
-                .sqlite_error_code()
-                .map_or("other".into(), |code| format!("{code:?}"))
-        );
+        tracing::error!("api database: {error}");
+        if error.is_unavailable() {
+            return Problem::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "try again in a moment");
+        }
         Problem::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the hub could not do it")
     }
 }

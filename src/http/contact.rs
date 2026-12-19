@@ -42,9 +42,15 @@ async fn contact(
         Some("project") => "Ondaero website / Project",
         _ => return StatusCode::BAD_REQUEST,
     };
-    let email = data["email"].as_str().unwrap_or_default().trim();
+    let raw_email = data["email"].as_str().unwrap_or_default();
+    let email = raw_email.trim();
+    // Use the form field only. The visitor's message must never supply mail headers.
+    let Ok(reply_to) = email.parse::<lettre::Address>() else {
+        return StatusCode::BAD_REQUEST;
+    };
     let message = data["message"].as_str().unwrap_or_default().trim();
-    if crate::tasks::clean_email(email).is_none()
+    if raw_email.chars().any(char::is_control)
+        || crate::tasks::clean_email(email).is_none()
         || message.is_empty()
         || message.chars().count() > 3000
         || message
@@ -61,7 +67,7 @@ async fn contact(
         }
     }
     let body = format!("Unverified visitor email: {email}\n\n{message}");
-    if hub.send_mail("info@ondaero.com", subject, &body) {
+    if hub.send_mail_with_reply_to("info@ondaero.com", subject, &body, Some(reply_to)) {
         StatusCode::ACCEPTED
     } else {
         StatusCode::SERVICE_UNAVAILABLE

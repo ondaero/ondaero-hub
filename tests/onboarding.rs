@@ -7,9 +7,10 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use common::Store;
 use common::{Client, SETUP, TestHub, Ws};
 use ondaero_hub::joining;
-use ondaero_hub::store::{SCHEMA_VERSION, Store, now_ms};
+use ondaero_hub::store::{SCHEMA_VERSION, now_ms};
 use ondaero_hub::tasks;
 use serde_json::{Value, json};
 
@@ -25,20 +26,19 @@ async fn device_of(hub: &TestHub, name: &str, person: Option<&str>) -> (Ws, Valu
         let (ws, welcome) = client.connect_ws(&token).await;
         let id = welcome["you"]["id"].as_str().unwrap().to_string();
         ws.close().await;
-        let mut st = hub.hub.lock();
-        st.store
-            .connection()
-            .execute("UPDATE devices SET user_id = ? WHERE id = ?", [person, &id])
+        let mut db = hub.hub.db().await.unwrap();
+        db.execute("UPDATE devices SET user_id = ? WHERE id = ?", [person, &id])
+            .await
             .unwrap();
-        st.devices.get_mut(&id).unwrap().user_id = person.into();
+        hub.hub.lock().devices.give(&id, person);
     }
     let (ws, welcome) = client.connect_ws(&token).await;
     (ws, welcome, token)
 }
 
-fn person(hub: &TestHub, name: &str) -> String {
-    let st = hub.hub.lock();
-    tasks::add_user(st.store.connection(), name).unwrap().0
+async fn person(hub: &TestHub, name: &str) -> String {
+    let mut db = hub.hub.db().await.unwrap();
+    tasks::add_user(&mut db, name).await.unwrap().0
 }
 
 /// The mail the hub sends, kept: `(to, subject, text)`.
@@ -106,44 +106,48 @@ fn setup_body(hub: &TestHub, code: &str) -> Value {
 
 // H1: the migration
 
-#[test]
-fn migration_9_gives_people_an_email_on_a_database_with_data() {
+#[tokio::test]
+async fn migration_9_gives_people_an_email_on_a_database_with_data() {
     for fixture in ["sync.db", "sync-old.db"] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sync.db");
         std::fs::copy(fixtures().join(fixture), &path).unwrap();
-        let store = Store::open(&path).unwrap();
+        let mut store = Store::open(&path).await.unwrap();
         let db = store.connection();
-        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        let version: i64 = db.query_row("PRAGMA user_version", (), |row| row.get(0)).await.unwrap();
         assert_eq!(version, SCHEMA_VERSION, "{fixture}");
-        assert_eq!(SCHEMA_VERSION, 16);
-        let user = store.first_user().unwrap();
-        let tasks_before = tasks::tasks_of(db, &user).unwrap().len();
-        assert_eq!(tasks::me_wire(db, &user).unwrap()["email"], Value::Null);
-        assert_eq!(tasks::me_wire(db, &user).unwrap()["name"], "Owner");
+        assert_eq!(SCHEMA_VERSION, 17);
+        let user = db.first_user().await.unwrap();
+        let tasks_before = tasks::tasks_of(db, &user).await.unwrap().len();
+        assert_eq!(tasks::me_wire(db, &user).await.unwrap()["email"], Value::Null);
+        assert_eq!(tasks::me_wire(db, &user).await.unwrap()["name"], "Owner");
         // Unique whatever the case, and several people may have none.
-        let other = tasks::add_user(db, "Bob").unwrap().0;
-        tasks::set_profile(db, &user, None, Some("a@example.test")).unwrap();
+        let other = tasks::add_user(db, "Bob").await.unwrap().0;
+        tasks::set_profile(db, &user, None, Some("a@example.test"))
+            .await
+            .unwrap();
         assert!(matches!(
-            tasks::set_profile(db, &other, None, Some("A@EXAMPLE.test")),
+            tasks::set_profile(db, &other, None, Some("A@EXAMPLE.test")).await,
             Err(tasks::Error::EmailTaken)
         ));
         assert!(
             db.execute("UPDATE users SET email = 'A@Example.Test' WHERE id = ?", [&other])
+                .await
                 .is_err()
         );
-        tasks::add_user(db, "Carol").unwrap();
+        tasks::add_user(db, "Carol").await.unwrap();
         // Run again, as on a file where the step ran but was not counted: no harm, nothing lost.
-        db.execute_batch("PRAGMA user_version = 8").unwrap();
-        drop(store);
-        let store = Store::open(&path).unwrap();
+        db.execute_batch("PRAGMA user_version = 8").await.unwrap();
+        store.close().await;
+        let mut store = Store::open(&path).await.unwrap();
         let db = store.connection();
-        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        let version: i64 = db.query_row("PRAGMA user_version", (), |row| row.get(0)).await.unwrap();
         assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(tasks::me_wire(db, &user).unwrap()["email"], "a@example.test");
-        assert_eq!(tasks::tasks_of(db, &user).unwrap().len(), tasks_before);
+        assert_eq!(tasks::me_wire(db, &user).await.unwrap()["email"], "a@example.test");
+        assert_eq!(tasks::tasks_of(db, &user).await.unwrap().len(), tasks_before);
         let invites: i64 = db
-            .query_row("SELECT COUNT(*) FROM person_invites", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM person_invites", (), |row| row.get(0))
+            .await
             .unwrap();
         assert_eq!(invites, 0);
     }
@@ -175,7 +179,7 @@ async fn info_tells_setup_and_email_signin() {
 async fn a_hub_is_set_up_from_an_app() {
     let hub = TestHub::start(None).await;
     let client = hub.tls();
-    let code = hub.first_code().unwrap();
+    let code = hub.first_code().await.unwrap();
     // A wrong code, and fields that do not pass, take nothing.
     let mut wrong = setup_body(&hub, "AAAA-AAAA-AAAA");
     assert_eq!(client.post("/v1/setup", None, wrong.take()).await.status, 403);
@@ -185,7 +189,7 @@ async fn a_hub_is_set_up_from_an_app() {
     let mut bad_email = setup_body(&hub, &code);
     bad_email["owner_email"] = json!("not an address");
     assert_eq!(client.post("/v1/setup", None, bad_email).await.status, 400);
-    assert_eq!(hub.first_code().as_deref(), Some(code.as_str()));
+    assert_eq!(hub.first_code().await.as_deref(), Some(code.as_str()));
 
     let reply = client.post("/v1/setup", None, setup_body(&hub, &code)).await;
     assert_eq!(reply.status, 200, "{}", reply.text());
@@ -194,10 +198,10 @@ async fn a_hub_is_set_up_from_an_app() {
     assert_eq!(made["name"], "Home");
     let token = made["token"].as_str().unwrap();
     let person = made["person_id"].as_str().unwrap();
-    assert_eq!(person, hub.hub.lock().store.first_user().unwrap());
+    assert_eq!(person, hub.hub.db().await.unwrap().first_user().await.unwrap());
     assert_eq!(made["device"]["id"], made["device_id"]);
     assert_eq!(made["server"]["fingerprint"], hub.fingerprint);
-    assert_eq!(hub.first_code(), None);
+    assert_eq!(hub.first_code().await, None);
 
     let info = client.get("/v1/info", None).await.json();
     assert_eq!(info["setup"], false);
@@ -226,15 +230,15 @@ async fn a_hub_is_set_up_from_an_app() {
 async fn setup_is_refused_after_the_first_device() {
     let hub = TestHub::start(None).await;
     let client = hub.tls();
-    let code = hub.first_code().unwrap();
+    let code = hub.first_code().await.unwrap();
     // The old way in (an older app): the first code on /v1/join.
     joined_at_once(&client, &hub, &code, "Desk").await;
     let reply = client.post("/v1/setup", None, setup_body(&hub, &code)).await;
     assert_eq!(reply.status, 409);
-    let st = hub.hub.lock();
-    let first = st.store.first_user().unwrap();
+    let mut db = hub.hub.db().await.unwrap();
+    let first = db.first_user().await.unwrap();
     assert_eq!(
-        tasks::user_name(st.store.connection(), &first).unwrap().as_deref(),
+        tasks::user_name(&mut db, &first).await.unwrap().as_deref(),
         Some("Owner")
     );
 }
@@ -247,7 +251,7 @@ async fn wrong_setup_codes_wait() {
         let reply = client.post("/v1/setup", None, setup_body(&hub, "BBBB-BBBB-BBBB")).await;
         assert_eq!(reply.status, 403);
     }
-    let code = hub.first_code().unwrap();
+    let code = hub.first_code().await.unwrap();
     assert_eq!(
         client.post("/v1/setup", None, setup_body(&hub, &code)).await.status,
         429
@@ -258,33 +262,44 @@ async fn wrong_setup_codes_wait() {
 async fn the_setup_code_runs_out_after_a_day() {
     let hub = TestHub::start(None).await;
     let client = hub.tls();
-    let old = hub.first_code().unwrap();
-    let made: i64 = hub.hub.lock().store.get("first_code_ms").unwrap().as_i64().unwrap();
+    let old = hub.first_code().await.unwrap();
+    let made: i64 = hub
+        .hub
+        .db()
+        .await
+        .unwrap()
+        .get("first_code_ms")
+        .await
+        .unwrap()
+        .as_i64()
+        .unwrap();
     assert!((now_ms() - made).abs() < 60_000);
     // A day later, while running: the old code no longer works, and a new one is made.
     {
-        let mut st = hub.hub.lock();
-        st.store
-            .put("first_code_ms", &json!(now_ms() - joining::SETUP_CODE_MS - 1000))
+        let mut db = hub.hub.db().await.unwrap();
+        db.put("first_code_ms", &json!(now_ms() - joining::SETUP_CODE_MS - 1000))
+            .await
             .unwrap();
-        for invite in st.invites.values_mut() {
+        for invite in hub.hub.lock().invites.values_mut() {
             invite.until = Some(std::time::Instant::now());
         }
     }
     assert_eq!(client.post("/v1/setup", None, setup_body(&hub, &old)).await.status, 403);
-    let new = hub.first_code().unwrap();
+    let new = hub.first_code().await.unwrap();
     assert_ne!(new, old);
     // A restart keeps a code still good...
     let hub = TestHub::start_in(hub.dir, None).await;
-    assert_eq!(hub.first_code().as_deref(), Some(new.as_str()));
+    assert_eq!(hub.first_code().await.as_deref(), Some(new.as_str()));
     // ...and replaces one that ran out while the hub was off.
     hub.hub
-        .lock()
-        .store
+        .db()
+        .await
+        .unwrap()
         .put("first_code_ms", &json!(now_ms() - joining::SETUP_CODE_MS - 1000))
+        .await
         .unwrap();
     let hub = TestHub::start_in(hub.dir, None).await;
-    let newer = hub.first_code().unwrap();
+    let newer = hub.first_code().await.unwrap();
     assert_ne!(newer, new);
     let reply = hub.tls().post("/v1/setup", None, setup_body(&hub, &newer)).await;
     assert_eq!(reply.status, 200, "{}", reply.text());
@@ -295,10 +310,11 @@ async fn the_setup_code_runs_out_after_a_day() {
 #[tokio::test]
 async fn people_change_their_name_and_email() {
     let hub = TestHub::start(Some(SETUP)).await;
-    let bob = person(&hub, "Bob");
+    let bob = person(&hub, "Bob").await;
     {
-        let st = hub.hub.lock();
-        common::share_a_space(st.store.connection(), &st.store.first_user().unwrap(), &bob);
+        let mut db = hub.hub.db().await.unwrap();
+        let first = db.first_user().await.unwrap();
+        common::share_a_space(&mut db, &first, &bob).await;
     }
     let (mut owner, welcome, _) = device_of(&hub, "Owner PC", None).await;
     assert_eq!(welcome["me"]["email"], Value::Null);
@@ -368,14 +384,11 @@ async fn people_change_their_name_and_email() {
     let reply = patch(json!({"email": "bobby@example.test"})).await;
     assert_eq!(reply.status, 200);
     {
-        let st = hub.hub.lock();
-        tasks::set_profile(
-            st.store.connection(),
-            &st.store.first_user().unwrap(),
-            None,
-            Some("owner@example.test"),
-        )
-        .unwrap();
+        let mut db = hub.hub.db().await.unwrap();
+        let first = db.first_user().await.unwrap();
+        tasks::set_profile(&mut db, &first, None, Some("owner@example.test"))
+            .await
+            .unwrap();
     }
     let reply = patch(json!({"email": "Owner@example.test"})).await;
     assert_eq!(reply.status, 409);
@@ -424,11 +437,10 @@ async fn an_invited_person_joins_at_once_and_into_the_workspace() {
     assert!(text.contains(&code) && text.contains(link));
     // Not in the database as such.
     {
-        let st = hub.hub.lock();
-        let kept: String = st
-            .store
-            .connection()
-            .query_row("SELECT proof_hash FROM person_invites", [], |row| row.get(0))
+        let mut db = hub.hub.db().await.unwrap();
+        let kept: String = db
+            .query_row("SELECT proof_hash FROM person_invites", (), |row| row.get(0))
+            .await
             .unwrap();
         assert!(!kept.contains(&joining::normal(&code)));
     }
@@ -469,16 +481,15 @@ async fn an_invited_person_joins_at_once_and_into_the_workspace() {
 async fn person_invites_are_for_owners_and_can_be_revoked() {
     let hub = TestHub::start(Some(SETUP)).await;
     let (mut owner, _, _) = device_of(&hub, "Owner PC", None).await;
-    let carol = person(&hub, "Carol");
+    let carol = person(&hub, "Carol").await;
     let (mut member, welcome, _) = device_of(&hub, "Carol phone", Some(&carol)).await;
     {
         let id = welcome["you"]["id"].as_str().unwrap().to_string();
-        let mut st = hub.hub.lock();
-        st.store
-            .connection()
-            .execute("UPDATE devices SET role = 'member' WHERE id = ?", [&id])
+        let mut db = hub.hub.db().await.unwrap();
+        db.execute("UPDATE devices SET role = 'member' WHERE id = ?", [&id])
+            .await
             .unwrap();
-        st.devices.get_mut(&id).unwrap().role = "member".into();
+        hub.hub.lock().devices.get_mut(&id).unwrap().role = "member".into();
     }
     // A member device without a workspace it owns: refused.
     member
@@ -487,8 +498,10 @@ async fn person_invites_are_for_owners_and_can_be_revoked() {
     assert_eq!(member.next_of("team_result").await["error"], "forbidden");
     // Without mail, nothing is e-mailed; a taken e-mail and a bad role are refused.
     {
-        let st = hub.hub.lock();
-        tasks::set_profile(st.store.connection(), &carol, None, Some("carol@example.test")).unwrap();
+        let mut db = hub.hub.db().await.unwrap();
+        tasks::set_profile(&mut db, &carol, None, Some("carol@example.test"))
+            .await
+            .unwrap();
     }
     owner
         .send(
@@ -532,12 +545,17 @@ async fn person_invites_are_for_owners_and_can_be_revoked() {
 async fn a_person_signs_in_with_an_emailed_code() {
     let hub = TestHub::start(Some(SETUP)).await;
     let client = hub.tls();
-    let bob = person(&hub, "Bob");
+    let bob = person(&hub, "Bob").await;
     {
-        let st = hub.hub.lock();
-        let db = st.store.connection();
-        tasks::set_profile(db, &st.store.first_user().unwrap(), None, Some("owner@example.test")).unwrap();
-        tasks::set_profile(db, &bob, None, Some("bob@example.test")).unwrap();
+        let mut db = hub.hub.db().await.unwrap();
+        let db = &mut db;
+        let first = db.first_user().await.unwrap();
+        tasks::set_profile(db, &first, None, Some("owner@example.test"))
+            .await
+            .unwrap();
+        tasks::set_profile(db, &bob, None, Some("bob@example.test"))
+            .await
+            .unwrap();
     }
     let (mut owner, _, _) = device_of(&hub, "Owner PC", None).await;
     // Without mail: 202, and nothing.

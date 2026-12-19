@@ -16,20 +16,19 @@ async fn device_of(hub: &TestHub, name: &str, person: Option<&str>) -> (Ws, Valu
         let (ws, welcome) = client.connect_ws(&token).await;
         let id = welcome["you"]["id"].as_str().unwrap().to_string();
         ws.close().await;
-        let mut st = hub.hub.lock();
-        st.store
-            .connection()
-            .execute("UPDATE devices SET user_id = ? WHERE id = ?", [person, &id])
+        let mut db = hub.hub.db().await.unwrap();
+        db.execute("UPDATE devices SET user_id = ? WHERE id = ?", [person, &id])
+            .await
             .unwrap();
-        st.devices.get_mut(&id).unwrap().user_id = person.into();
+        hub.hub.lock().devices.give(&id, person);
     }
     let (ws, welcome) = client.connect_ws(&token).await;
     (ws, welcome, token)
 }
 
-fn person(hub: &TestHub, name: &str) -> String {
-    let st = hub.hub.lock();
-    tasks::add_user(st.store.connection(), name).unwrap().0
+async fn person(hub: &TestHub, name: &str) -> String {
+    let mut db = hub.hub.db().await.unwrap();
+    tasks::add_user(&mut db, name).await.unwrap().0
 }
 
 #[tokio::test]
@@ -39,7 +38,7 @@ async fn workspace_email_invites_require_private_sink_and_single_use_claim() {
         atomic::{AtomicBool, Ordering},
     };
     let hub = TestHub::start(Some(SETUP)).await;
-    let bob = person(&hub, "Bob");
+    let bob = person(&hub, "Bob").await;
     let (mut owner, welcome, owner_token) = device_of(&hub, "Owner PC", None).await;
     assert_eq!(welcome["team_capabilities"]["invite_email"], false);
     let (mut recipient, _, _) = device_of(&hub, "Bob phone", Some(&bob)).await;
@@ -69,11 +68,10 @@ async fn workspace_email_invites_require_private_sink_and_single_use_claim() {
     owner_enabled.send(invite("failed", "bob@example.test")).await;
     assert_eq!(owner_enabled.next_of("team_result").await["error"], "mail_failed");
     {
-        let st = hub.hub.lock();
-        let count: i64 = st
-            .store
-            .connection()
-            .query_row("SELECT COUNT(*) FROM email_space_invites", [], |r| r.get(0))
+        let mut db = hub.hub.db().await.unwrap();
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM email_space_invites", (), |r| r.get(0))
+            .await
             .unwrap();
         assert_eq!(count, 0);
     }
@@ -143,8 +141,8 @@ impl Team {
         let hub = TestHub::start_cloud_with(cloud).await;
         let mail = mail_on(&hub);
         let invited = invites_on(&hub);
-        let anna = account(&hub, "anna@example.test");
-        let (token, _) = device_for(&hub, &anna, "Anna PC", "windows", "owner");
+        let anna = account(&hub, "anna@example.test").await;
+        let (token, _) = device_for(&hub, &anna, "Anna PC", "windows", "owner").await;
         let (mut owner, _) = hub.client().connect_ws(&token).await;
         let made = ask(&mut owner, json!({"op":"space_create","name":"Studio"})).await;
         let space = made["result"]["space_id"].as_str().unwrap().to_string();
@@ -274,11 +272,10 @@ async fn a_mailed_link_makes_the_account_and_joins_the_space_once() {
     let again = email_signin(&team.hub, &team.mail, "bob@example.test", json!({"intent": "signin"})).await;
     assert_eq!(again.json()["person_id"], came["person_id"]);
     // The database has the code's hash only.
-    let st = team.hub.hub.lock();
-    let kept: String = st
-        .store
-        .connection()
-        .query_row("SELECT code_hash FROM email_space_invites", [], |r| r.get(0))
+    let mut db = team.hub.hub.db().await.unwrap();
+    let kept: String = db
+        .query_row("SELECT code_hash FROM email_space_invites", (), |r| r.get(0))
+        .await
         .unwrap();
     assert_eq!(kept.len(), 64);
 }
@@ -286,7 +283,7 @@ async fn a_mailed_link_makes_the_account_and_joins_the_space_once() {
 #[tokio::test]
 async fn a_mailed_link_never_opens_an_account_that_exists() {
     let mut team = Team::start().await;
-    let bob = account(&team.hub, "bob@example.test");
+    let bob = account(&team.hub, "bob@example.test").await;
     team.invite("bob@example.test").await;
     let code = team.last().1;
     assert_eq!(team.look(&code).await.json()["account"], true);
@@ -295,7 +292,7 @@ async fn a_mailed_link_never_opens_an_account_that_exists() {
     assert_eq!(refused.json()["error"]["code"], "account_exists");
     assert!(!refused.text().contains("token"));
     // The refusal used nothing up: signed in, they are in with one step.
-    let (token, _) = device_for(&team.hub, &bob, "Bob phone", "phone", "owner");
+    let (token, _) = device_for(&team.hub, &bob, "Bob phone", "phone", "owner").await;
     let client = team.hub.client();
     let claim = |token| client.post("/v1/invite-claim", Some(token), json!({"code": code}));
     assert_eq!(claim("nobody").await.status, 401);
@@ -307,7 +304,7 @@ async fn a_mailed_link_never_opens_an_account_that_exists() {
 #[tokio::test]
 async fn sharing_a_list_mails_everyone_alike_and_lets_in_to_that_list_only() {
     let team = Team::start().await;
-    account(&team.hub, "known@example.test");
+    account(&team.hub, "known@example.test").await;
     let (known, unknown) = (
         team.share("known@example.test").await,
         team.share("new@example.test").await,
@@ -329,10 +326,10 @@ async fn sharing_a_list_mails_everyone_alike_and_lets_in_to_that_list_only() {
     assert_eq!(team.sent(), 2);
     // Nobody but an owner's own device mails: an API key shares as before, with no letter.
     let person = {
-        let st = team.hub.hub.lock();
-        let db = st.store.connection();
-        let anna = tasks::person_by_email(db, "anna@example.test").unwrap().unwrap();
-        tasks::add_token(db, &anna, "Key", true, None).unwrap().1
+        let mut db = team.hub.hub.db().await.unwrap();
+        let db = &mut db;
+        let anna = tasks::person_by_email(db, "anna@example.test").await.unwrap().unwrap();
+        tasks::add_token(db, &anna, "Key", true, None).await.unwrap().1
     };
     let keyed = team
         .hub
@@ -350,7 +347,7 @@ async fn sharing_a_list_mails_everyone_alike_and_lets_in_to_that_list_only() {
 #[tokio::test]
 async fn a_mailed_invitation_ends_with_a_newer_one_a_removal_or_its_time() {
     let mut team = Team::start().await;
-    let bob = account(&team.hub, "bob@example.test");
+    let bob = account(&team.hub, "bob@example.test").await;
     team.invite("bob@example.test").await;
     let first = team.last().1;
     team.invite("bob@example.test").await;
@@ -359,14 +356,13 @@ async fn a_mailed_invitation_ends_with_a_newer_one_a_removal_or_its_time() {
     assert_eq!(team.look(&second).await.status, 200);
     // Bob comes in another way, then is taken out: the letter does not bring him back.
     {
-        let st = team.hub.hub.lock();
-        st.store
-            .connection()
-            .execute(
-                "INSERT INTO space_members(space_id,user_id,role) VALUES(?,?,'editor')",
-                [&team.space, &bob],
-            )
-            .unwrap();
+        let mut db = team.hub.hub.db().await.unwrap();
+        db.execute(
+            "INSERT INTO space_members(space_id,user_id,role) VALUES(?,?,'editor')",
+            [&team.space, &bob],
+        )
+        .await
+        .unwrap();
     }
     let space = team.space.clone();
     let gone = ask(
@@ -380,17 +376,19 @@ async fn a_mailed_invitation_ends_with_a_newer_one_a_removal_or_its_time() {
     team.invite("new@example.test").await;
     let third = team.last().1;
     {
-        let st = team.hub.hub.lock();
-        let db = st.store.connection();
-        db.execute("UPDATE email_space_invites SET expires_ms=1", []).unwrap();
+        let mut db = team.hub.hub.db().await.unwrap();
+        let db = &mut db;
+        db.execute("UPDATE email_space_invites SET expires_ms=1", ())
+            .await
+            .unwrap();
     }
     assert_eq!(team.come_in(&third).await.status, 403);
-    team.hub.hub.transfers_sweep();
-    let st = team.hub.hub.lock();
-    let left: i64 = st
-        .store
-        .connection()
-        .query_row("SELECT COUNT(*) FROM email_space_invites", [], |r| r.get(0))
+    let mut db = team.hub.hub.db().await.unwrap();
+    // As the hub does every ten minutes.
+    ondaero_hub::tasks::forget_old(&mut db).await.unwrap();
+    let left: i64 = db
+        .query_row("SELECT COUNT(*) FROM email_space_invites", (), |r| r.get(0))
+        .await
         .unwrap();
     assert_eq!(left, 0);
 }
@@ -422,12 +420,13 @@ async fn closed_sign_up_stays_closed_and_names_are_no_links() {
     cloud.signup_open = false;
     let mut team = Team::start_with(cloud).await;
     {
-        let st = team.hub.hub.lock();
-        let db = st.store.connection();
+        let mut db = team.hub.hub.db().await.unwrap();
+        let db = &mut db;
         db.execute(
             "UPDATE spaces SET name='Win at prize.example' WHERE id=?",
             [&team.space],
         )
+        .await
         .unwrap();
     }
     team.invite("bob@example.test").await;
@@ -447,16 +446,17 @@ async fn a_code_from_before_still_joins() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sync.db");
     {
-        let store = ondaero_hub::store::Store::open(&path).unwrap();
+        let mut store = common::Store::open(&path).await.unwrap();
         store
             .connection()
             .execute_batch(
                 "DROP INDEX email_space_invites_email; ALTER TABLE email_space_invites DROP COLUMN list_id; \
                  ALTER TABLE email_space_invites DROP COLUMN email; PRAGMA user_version = 15;",
             )
+            .await
             .unwrap();
         let db = store.connection();
-        let (anna, space, _) = tasks::add_user(db, "Anna").unwrap();
+        let (anna, space, _) = tasks::add_user(db, "Anna").await.unwrap();
         let old = "q2kD_8-xY0pLm4TzvS9aBcD1eF2gH3iJ4kL5mN6oP7q";
         let hash = hex::encode(ring::digest::digest(&ring::digest::SHA256, old.as_bytes()).as_ref());
         db.execute(
@@ -464,17 +464,18 @@ async fn a_code_from_before_still_joins() {
              VALUES(?,?,?,'viewer',1,9000000000000)",
             [&hash, &space, &anna],
         )
+        .await
         .unwrap();
     }
-    let store = ondaero_hub::store::Store::open(&path).unwrap();
+    let mut store = common::Store::open(&path).await.unwrap();
     let db = store.connection();
-    let (bob, _, _) = tasks::add_user(db, "Bob").unwrap();
+    let (bob, _, _) = tasks::add_user(db, "Bob").await.unwrap();
     let actor = tasks::Actor {
         user_id: bob,
         write: true,
         principal: "device:x".into(),
     };
     let old = "q2kD_8-xY0pLm4TzvS9aBcD1eF2gH3iJ4kL5mN6oP7q";
-    assert!(tasks::mailed_invite(db, old).unwrap().email.is_none());
-    assert!(tasks::claim_email_invite(db, &actor, old).unwrap().1);
+    assert!(tasks::mailed_invite(db, old).await.unwrap().email.is_none());
+    assert!(tasks::claim_email_invite(db, &actor, old).await.unwrap().1);
 }

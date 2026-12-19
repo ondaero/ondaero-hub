@@ -149,6 +149,8 @@ pub struct Join {
     pub device: Option<Device>,
     /// The devices that answer it: those of this mesh.
     pub mesh: crate::hub::Mesh,
+    /// It is being let in at this moment (`Hub::admit`).
+    pub admitting: bool,
     /// Set once the answer is known.
     pub changed: watch::Sender<bool>,
 }

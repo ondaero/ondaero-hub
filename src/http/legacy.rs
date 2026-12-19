@@ -94,9 +94,9 @@ async fn told(State(hub): State<AppState>, uri: Uri) -> Answer {
                 .find(|device| device.name == name && device.kind != "phone")
                 .map(|d| d.id.clone());
             if let Some(joined) = joined {
-                let crate::hub::State { store, devices, .. } = &mut *st;
-                if let Some(device) = devices.get_mut(&joined) {
-                    crate::hub::logged(store.set_battery(device, level, charging));
+                if let Some(device) = st.devices.get_mut(&joined) {
+                    (device.battery, device.charging) = (Some(level), charging);
+                    st.unsaved.insert(joined.clone());
                 }
                 if st.legacy_devices.shift_remove(&key).is_some() {
                     hub.send(
@@ -245,10 +245,7 @@ async fn ask(State(hub): State<AppState>, uri: Uri) -> Answer {
 }
 
 async fn health(State(hub): State<AppState>, headers: HeaderMap, uri: Uri) -> Answer {
-    let device = {
-        let st = hub.lock();
-        hub.device_of(&st, &bearer(&headers))
-    };
+    let device = hub.device_of(&mut hub.db().await?, &bearer(&headers)).await?;
     let token = query(&uri).get("token").cloned().unwrap_or_default();
     if device.is_none() && !hub.is_setup(&token) {
         return Err(Failure::status(StatusCode::FORBIDDEN));

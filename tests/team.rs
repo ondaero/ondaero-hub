@@ -17,40 +17,41 @@ async fn device_of(hub: &TestHub, name: &str, person: Option<&str>) -> (Ws, Valu
         let (ws, welcome) = client.connect_ws(&token).await;
         let id = welcome["you"]["id"].as_str().unwrap().to_string();
         ws.close().await;
-        let mut st = hub.hub.lock();
-        st.store
-            .connection()
-            .execute("UPDATE devices SET user_id = ? WHERE id = ?", [person, &id])
+        let mut db = hub.hub.db().await.unwrap();
+        db.execute("UPDATE devices SET user_id = ? WHERE id = ?", [person, &id])
+            .await
             .unwrap();
-        st.devices.get_mut(&id).unwrap().user_id = person.into();
+        hub.hub.lock().devices.give(&id, person);
     }
     let (ws, welcome) = client.connect_ws(&token).await;
     (ws, welcome, token)
 }
 
-fn person(hub: &TestHub, name: &str) -> String {
-    let st = hub.hub.lock();
-    tasks::add_user(st.store.connection(), name).unwrap().0
+async fn person(hub: &TestHub, name: &str) -> String {
+    let mut db = hub.hub.db().await.unwrap();
+    tasks::add_user(&mut db, name).await.unwrap().0
 }
 
 /// A new person who already shares a space ("Household") with the hub's first person.
-fn teammate(hub: &TestHub, name: &str) -> String {
-    let id = person(hub, name);
-    share_a_space(hub, &id);
+async fn teammate(hub: &TestHub, name: &str) -> String {
+    let id = person(hub, name).await;
+    share_a_space(hub, &id).await;
     id
 }
 
 /// Puts `person` in a space with the hub's first person, who may then put them in a space or invite them by id.
-fn share_a_space(hub: &TestHub, person: &str) {
-    let st = hub.hub.lock();
-    common::share_a_space(st.store.connection(), &st.store.first_user().unwrap(), person);
+async fn share_a_space(hub: &TestHub, person: &str) {
+    let mut db = hub.hub.db().await.unwrap();
+    let first = db.first_user().await.unwrap();
+    common::share_a_space(&mut db, &first, person).await;
 }
-fn token(hub: &TestHub, person: Option<&str>) -> String {
-    let st = hub.hub.lock();
-    let user = person.map_or_else(|| st.store.first_user().unwrap(), str::to_string);
-    tasks::add_token(st.store.connection(), &user, "test", true, None)
-        .unwrap()
-        .1
+async fn token(hub: &TestHub, person: Option<&str>) -> String {
+    let mut db = hub.hub.db().await.unwrap();
+    let user = match person {
+        Some(person) => person.to_string(),
+        None => db.first_user().await.unwrap(),
+    };
+    tasks::add_token(&mut db, &user, "test", true, None).await.unwrap().1
 }
 
 async fn call(client: &Client, method: &str, path: &str, token: &str, body: Option<Value>) -> common::Reply {
@@ -110,7 +111,7 @@ async fn pinning_tags_and_subtasks_merge_like_the_other_fields() {
     assert_eq!(kept["subtasks"], task["subtasks"]);
     // The API filters by them.
     let api = hub.api();
-    let writer = token(&hub, None);
+    let writer = token(&hub, None).await;
     let found = call(
         &api,
         "GET",
@@ -141,9 +142,9 @@ async fn pinning_tags_and_subtasks_merge_like_the_other_fields() {
 async fn people_share_a_space_assign_and_leave() {
     let hub = TestHub::start(Some(SETUP)).await;
     let api = hub.api();
-    let owner = token(&hub, None);
-    let bob = teammate(&hub, "Bob");
-    let carol = teammate(&hub, "Carol");
+    let owner = token(&hub, None).await;
+    let bob = teammate(&hub, "Bob").await;
+    let carol = teammate(&hub, "Carol").await;
     let (mut owner_pc, _, _) = device_of(&hub, "Owner's PC", None).await;
     let (mut bob_phone, bob_welcome, _) = device_of(&hub, "Bob's phone", Some(&bob)).await;
     assert_eq!(bob_welcome["me"]["name"], "Bob");
@@ -162,7 +163,7 @@ async fn people_share_a_space_assign_and_leave() {
     let space = made.json()["id"].as_str().unwrap().to_string();
     let list = made.json()["list"]["id"].as_str().unwrap().to_string();
     // Someone who shares no space with the owner, and an id of no one, are refused alike.
-    let stranger = person(&hub, "Stranger");
+    let stranger = person(&hub, "Stranger").await;
     let mut refusals = Vec::new();
     for who in [stranger.as_str(), "no-such-person"] {
         let path = format!("/api/v1/spaces/{space}/members/{who}");
@@ -236,7 +237,7 @@ async fn people_share_a_space_assign_and_leave() {
     };
     assert_eq!(kept["assignee_ids"], json!([bob]));
     // Carol sees the space; a stranger sees none of it.
-    let people = call(&api, "GET", "/api/v1/spaces", &token(&hub, Some(&carol)), None)
+    let people = call(&api, "GET", "/api/v1/spaces", &token(&hub, Some(&carol)).await, None)
         .await
         .json();
     assert!(
@@ -246,20 +247,20 @@ async fn people_share_a_space_assign_and_leave() {
             .iter()
             .any(|info| info["id"] == space.as_str())
     );
-    let dave = person(&hub, "Dave");
+    let dave = person(&hub, "Dave").await;
     let hidden = call(
         &api,
         "GET",
         &format!("/api/v1/tasks/{task_id}"),
-        &token(&hub, Some(&dave)),
+        &token(&hub, Some(&dave)).await,
         None,
     )
     .await;
     assert_eq!(hidden.status, 404);
     // Only owners change who is in it; Bob leaves on his own, and is no longer assigned.
-    let not_owner = call(&api, "DELETE", &path_carol, &token(&hub, Some(&bob)), None).await;
+    let not_owner = call(&api, "DELETE", &path_carol, &token(&hub, Some(&bob)).await, None).await;
     assert_eq!(not_owner.status, 403);
-    let left = call(&api, "DELETE", &path, &token(&hub, Some(&bob)), None).await;
+    let left = call(&api, "DELETE", &path, &token(&hub, Some(&bob)).await, None).await;
     assert_eq!(left.status, 204, "{}", left.text());
     let gone = bob_phone.next_of("member").await;
     assert_eq!(
@@ -271,7 +272,7 @@ async fn people_share_a_space_assign_and_leave() {
         .json();
     assert_eq!(read["assignee_ids"], json!([]));
     // The last owner stays.
-    let me = owner_pc_person(&hub);
+    let me = owner_pc_person(&hub).await;
     let last = call(
         &api,
         "DELETE",
@@ -283,16 +284,16 @@ async fn people_share_a_space_assign_and_leave() {
     assert_eq!(last.status, 422);
 }
 
-fn owner_pc_person(hub: &TestHub) -> String {
-    hub.hub.lock().store.first_user().unwrap()
+async fn owner_pc_person(hub: &TestHub) -> String {
+    hub.hub.db().await.unwrap().first_user().await.unwrap()
 }
 
 #[tokio::test]
 async fn a_reminder_rings_for_the_assignee() {
     let hub = TestHub::start(Some(SETUP)).await;
     let api = hub.api();
-    let owner = token(&hub, None);
-    let bob = teammate(&hub, "Bob");
+    let owner = token(&hub, None).await;
+    let bob = teammate(&hub, "Bob").await;
     let (mut owner_pc, _, _) = device_of(&hub, "Owner's PC", None).await;
     let (mut bob_phone, _, _) = device_of(&hub, "Bob's phone", Some(&bob)).await;
     let space = call(&api, "POST", "/api/v1/spaces", &owner, Some(json!({"name": "Team"})))
@@ -350,9 +351,9 @@ async fn a_reminder_rings_for_the_assignee() {
 async fn files_go_on_a_task_for_those_who_may_change_it() {
     let hub = TestHub::start(Some(SETUP)).await;
     let api = hub.api();
-    let owner = token(&hub, None);
-    let viewer = teammate(&hub, "Viewer");
-    let stranger = person(&hub, "Stranger");
+    let owner = token(&hub, None).await;
+    let viewer = teammate(&hub, "Viewer").await;
+    let stranger = person(&hub, "Stranger").await;
     let (mut pc, _, pc_token) = device_of(&hub, "PC", None).await;
     let (_, _, viewer_token) = device_of(&hub, "Viewer's phone", Some(&viewer)).await;
     let (_, _, stranger_token) = device_of(&hub, "Stranger's phone", Some(&stranger)).await;
@@ -438,8 +439,8 @@ async fn files_go_on_a_task_for_those_who_may_change_it() {
 async fn comments_are_told_to_the_space_and_kept() {
     let hub = TestHub::start(Some(SETUP)).await;
     let api = hub.api();
-    let owner = token(&hub, None);
-    let bob = teammate(&hub, "Bob");
+    let owner = token(&hub, None).await;
+    let bob = teammate(&hub, "Bob").await;
     let (mut pc, _, _) = device_of(&hub, "PC", None).await;
     let (mut phone, _, _) = device_of(&hub, "Bob's phone", Some(&bob)).await;
     let space = call(&api, "POST", "/api/v1/spaces", &owner, Some(json!({"name": "Team"})))
@@ -510,7 +511,7 @@ async fn comments_are_told_to_the_space_and_kept() {
         (Some("delete"), Some("c-1"))
     );
     // Another person's device asking for them learns nothing.
-    let dave = person(&hub, "Dave");
+    let dave = person(&hub, "Dave").await;
     let (mut theirs, _, _) = device_of(&hub, "Dave's", Some(&dave)).await;
     theirs.send(json!({"t": "comments", "task_id": task})).await;
     let none = theirs.next_of("comments").await;
@@ -523,8 +524,8 @@ async fn comments_are_told_to_the_space_and_kept() {
 #[tokio::test]
 async fn team_invites_use_the_authenticated_device_user() {
     let hub = TestHub::start(Some(SETUP)).await;
-    let teammate = person(&hub, "Teammate");
-    let outsider = person(&hub, "Outsider");
+    let teammate = person(&hub, "Teammate").await;
+    let outsider = person(&hub, "Outsider").await;
     let (mut pc, _, _) = device_of(&hub, "PC", None).await;
     let (mut phone, _, _) = device_of(&hub, "Phone", Some(&teammate)).await;
     let (mut other, _, _) = device_of(&hub, "Other", Some(&outsider)).await;
@@ -547,7 +548,7 @@ async fn team_invites_use_the_authenticated_device_user() {
             (json!(false), json!("not_found"))
         );
     }
-    share_a_space(&hub, &teammate);
+    share_a_space(&hub, &teammate).await;
     pc.send(
         json!({"t":"team","op":"invite_create","request_id":"i","space_id":space,
                    "person_id":teammate,"role":"editor"}),
@@ -574,21 +575,21 @@ async fn team_invites_use_the_authenticated_device_user() {
 #[tokio::test]
 async fn personal_plan_stays_private_on_shared_tasks_and_survives_reconnect() {
     let hub = TestHub::start(Some(SETUP)).await;
-    let bob = teammate(&hub, "Bob");
-    let outsider = person(&hub, "Outsider");
+    let bob = teammate(&hub, "Bob").await;
+    let outsider = person(&hub, "Outsider").await;
     let (mut alice_device, _, alice_token) = device_of(&hub, "Alice", None).await;
     let (mut bob_device, _, _) = device_of(&hub, "Bob", Some(&bob)).await;
     let (mut third_device, _, _) = device_of(&hub, "Outsider", Some(&outsider)).await;
     let (shared, personal) = {
-        let st = hub.hub.lock();
-        let db = st.store.connection();
+        let mut db = hub.hub.db().await.unwrap();
+        let db = &mut db;
         let actor = tasks::Actor {
-            user_id: st.store.first_user().unwrap(),
+            user_id: db.first_user().await.unwrap(),
             write: true,
             principal: "alice".into(),
         };
-        let (team, list) = tasks::create_space(db, &actor, "Team").unwrap();
-        tasks::set_member(db, &actor, &team, &bob, "viewer").unwrap();
+        let (team, list) = tasks::create_space(db, &actor, "Team").await.unwrap();
+        tasks::set_member(db, &actor, &team, &bob, "viewer").await.unwrap();
         let shared = tasks::NewTask {
             list_id: Some(list.id),
             title: "Shared task".into(),
@@ -597,6 +598,7 @@ async fn personal_plan_stays_private_on_shared_tasks_and_survives_reconnect() {
             ..Default::default()
         };
         let shared = tasks::create_task(db, &actor, &tasks::Clock::utc(), &shared, None)
+            .await
             .unwrap()
             .task;
         let personal = tasks::NewTask {
@@ -605,6 +607,7 @@ async fn personal_plan_stays_private_on_shared_tasks_and_survives_reconnect() {
             ..Default::default()
         };
         let personal = tasks::create_task(db, &actor, &tasks::Clock::utc(), &personal, None)
+            .await
             .unwrap()
             .task;
         (shared, personal)
@@ -635,25 +638,31 @@ async fn personal_plan_stays_private_on_shared_tasks_and_survives_reconnect() {
         reconnected.next_of("team_result").await["result"],
         json!([{"task_id":shared.id,"day":"2026-12-26"}])
     );
-    let st = hub.hub.lock();
-    let db = st.store.connection();
+    let mut db = hub.hub.db().await.unwrap();
+    let db = &mut db;
     let bob_actor = tasks::Actor {
         user_id: bob,
         write: true,
         principal: "bob".into(),
     };
-    let kept = tasks::get_task(db, &bob_actor, &shared.id).unwrap();
+    let kept = tasks::get_task(db, &bob_actor, &shared.id).await.unwrap();
     assert_eq!(kept.due_date, shared.due_date);
     assert_eq!(kept.plan_day, shared.plan_day);
     assert_eq!(kept.version, shared.version);
     let owner_actor = tasks::Actor {
-        user_id: st.store.first_user().unwrap(),
+        user_id: db.first_user().await.unwrap(),
         write: true,
         principal: "alice".into(),
     };
-    tasks::remove_member(db, &owner_actor, &shared.space_id, &bob_actor.user_id).unwrap();
-    assert!(tasks::personal_plan(db, &bob_actor).unwrap().is_empty());
-    assert!(tasks::set_personal_plan(db, &bob_actor, &shared.id, None).is_err());
+    tasks::remove_member(db, &owner_actor, &shared.space_id, &bob_actor.user_id)
+        .await
+        .unwrap();
+    assert!(tasks::personal_plan(db, &bob_actor).await.unwrap().is_empty());
+    assert!(
+        tasks::set_personal_plan(db, &bob_actor, &shared.id, None)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -661,7 +670,7 @@ async fn hosted_assistant_socket_is_disabled_by_default_and_rejects_an_actor_ove
     let hub = TestHub::start(Some(SETUP)).await;
     let (mut first, _, _) = device_of(&hub, "Own first device", None).await;
     let (mut second, _, _) = device_of(&hub, "Own paired device", None).await;
-    let other = person(&hub, "Workspace outsider");
+    let other = person(&hub, "Workspace outsider").await;
     let (mut outsider, _, _) = device_of(&hub, "Other device", Some(&other)).await;
     first
         .send(json!({"t":"assistant_chat","op":"send","request_id":"first","text":"Synthetic text only"}))
@@ -687,7 +696,7 @@ async fn hosted_assistant_socket_is_disabled_by_default_and_rejects_an_actor_ove
 #[tokio::test]
 async fn the_welcome_tells_what_the_hub_offers_this_device() {
     let hub = TestHub::start(Some(SETUP)).await;
-    let other = person(&hub, "Someone else");
+    let other = person(&hub, "Someone else").await;
     for who in [None, Some(other.as_str())] {
         let (_ws, welcome, _) = device_of(&hub, "Device", who).await;
         assert_eq!(
@@ -704,9 +713,9 @@ async fn the_welcome_tells_what_the_hub_offers_this_device() {
 async fn a_list_is_deleted_with_its_tasks() {
     let hub = TestHub::start(Some(SETUP)).await;
     let api = hub.api();
-    let owner = token(&hub, None);
-    let bob = teammate(&hub, "Bob");
-    let carol = teammate(&hub, "Carol");
+    let owner = token(&hub, None).await;
+    let bob = teammate(&hub, "Bob").await;
+    let carol = teammate(&hub, "Carol").await;
     let (mut pc, pc_welcome, _) = device_of(&hub, "PC", None).await;
     let (mut bob_phone, _, _) = device_of(&hub, "Bob's phone", Some(&bob)).await;
     let (mut carol_phone, _, _) = device_of(&hub, "Carol's phone", Some(&carol)).await;
@@ -754,7 +763,7 @@ async fn a_list_is_deleted_with_its_tasks() {
         &api,
         "PUT",
         &format!("/api/v1/personal-plan/{task}"),
-        &token(&hub, Some(&bob)),
+        &token(&hub, Some(&bob)).await,
         Some(json!({"day": "2026-12-30"})),
     )
     .await;
@@ -764,19 +773,19 @@ async fn a_list_is_deleted_with_its_tasks() {
     {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, b"bytes").unwrap();
-        let st = hub.hub.lock();
-        st.store
-            .connection()
-            .execute(
-                "INSERT INTO attachments (id, task_id, name, size, mime, created_ms, created_by) \
+        let mut db = hub.hub.db().await.unwrap();
+        let first = db.first_user().await.unwrap();
+        db.execute(
+            "INSERT INTO attachments (id, task_id, name, size, mime, created_ms, created_by) \
                  VALUES ('file-1', ?, 'a.txt', 5, 'text/plain', 0, ?)",
-                [&task, &st.store.first_user().unwrap()],
-            )
-            .unwrap();
+            [&task, &first],
+        )
+        .await
+        .unwrap();
     }
 
     // A viewer is refused (403 over REST; on the socket `forbidden`, and the list and its task come back).
-    let carol_token = token(&hub, Some(&carol));
+    let carol_token = token(&hub, Some(&carol)).await;
     let refused = call(&api, "DELETE", &format!("/api/v1/lists/{list}"), &carol_token, None).await;
     assert_eq!(refused.status, 403, "{}", refused.text());
     carol_phone
@@ -844,17 +853,20 @@ async fn a_list_is_deleted_with_its_tasks() {
         (Some("delete"), Some(list.as_str()), Some(at))
     );
     {
-        let st = hub.hub.lock();
-        let db = st.store.connection();
-        let count = |sql: &str| -> i64 { db.query_row(sql, [&task], |row| row.get(0)).unwrap() };
-        assert_eq!(count("SELECT COUNT(*) FROM tasks WHERE id = ?"), 0);
+        let mut db = hub.hub.db().await.unwrap();
+        let db = &mut db;
+        let mut count = async |sql: &str| -> i64 { db.query_row(sql, [&task], |row| row.get(0)).await.unwrap() };
+        assert_eq!(count("SELECT COUNT(*) FROM tasks WHERE id = ?").await, 0);
         assert_eq!(
-            count("SELECT COUNT(*) FROM retired_objects WHERE kind='task' AND id = ?"),
+            count("SELECT COUNT(*) FROM retired_objects WHERE kind='task' AND id = ?").await,
             1
         );
-        assert_eq!(count("SELECT COUNT(*) FROM comments WHERE task_id = ?"), 0);
-        assert_eq!(count("SELECT COUNT(*) FROM attachments WHERE task_id = ?"), 0);
-        assert_eq!(count("SELECT COUNT(*) FROM member_task_plan WHERE task_id = ?"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM comments WHERE task_id = ?").await, 0);
+        assert_eq!(count("SELECT COUNT(*) FROM attachments WHERE task_id = ?").await, 0);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM member_task_plan WHERE task_id = ?").await,
+            0
+        );
     }
     let lists = call(&api, "GET", "/api/v1/lists", &owner, None).await.json();
     assert!(
@@ -899,11 +911,13 @@ async fn next_where(ws: &mut Ws, kind: &str, check: impl Fn(&Value) -> bool) -> 
 async fn board_invites_cross_rest_and_device_boundaries() {
     let hub = TestHub::start(Some(SETUP)).await;
     let api = hub.api();
-    let owner = token(&hub, None);
-    let bob = person(&hub, "Bob");
-    let guest = token(&hub, Some(&bob));
+    let owner = token(&hub, None).await;
+    let bob = person(&hub, "Bob").await;
+    let guest = token(&hub, Some(&bob)).await;
     let mail = "bob@example.org";
-    tasks::set_profile(hub.hub.lock().store.connection(), &bob, None, Some(mail)).unwrap();
+    tasks::set_profile(&mut hub.hub.db().await.unwrap(), &bob, None, Some(mail))
+        .await
+        .unwrap();
     let (mut phone, _, _) = device_of(&hub, "Phone", Some(&bob)).await;
     let (mut pc, _, _) = device_of(&hub, "Desktop", None).await;
     let space = call(&api, "POST", "/api/v1/spaces", &owner, Some(json!({"name":"First"})))
@@ -1010,7 +1024,7 @@ async fn workspace_lifecycle_over_socket() {
 async fn workspace_pc_phone_rest_replay_and_restart() {
     let hub = TestHub::start(Some(SETUP)).await;
     let api = hub.api();
-    let web = token(&hub, None);
+    let web = token(&hub, None).await;
     let (mut pc, _, pc_token) = device_of(&hub, "Windows", None).await;
     let (mut phone, _, phone_token) = device_of(&hub, "Android", None).await;
     let request = json!({"t":"team","op":"space_create","request_id":"pc-ws-1","name":"Launch"});

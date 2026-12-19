@@ -3,24 +3,26 @@
 //! uploads at once cannot add up to more than one at a time could.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::extract::Request;
 use axum::http::{StatusCode, header};
 use futures_util::StreamExt;
-use rusqlite::OptionalExtension;
 use tokio::io::AsyncWriteExt;
 
-use super::files::{FILE_HOURS, FILES_TOTAL, clean_files, owned_bytes};
-use super::{AppState, Failure};
-use crate::hub::{Hub, db_error, logged};
+use super::{AppState, Failure, files};
+use crate::db::{Db, OptionalExtension};
+use crate::hub::{Hub, db_error};
+use crate::metrics::metrics;
+use crate::storage::{Kind, Storage};
 
 /// A cloud account without an e-mail (a guest) keeps at most this much.
 pub const GUEST_STORAGE: u64 = 50 * 1024 * 1024;
-/// On a cloud hub one account's sent files take at most this much of `FILES_TOTAL`.
-pub const FILES_PERSON: u64 = FILES_TOTAL / 16;
+/// On a cloud hub one account's sent files take at most this part of the room for all (one in so many).
+pub const FILES_PERSON: u64 = 16;
 /// A cloud hub leaves this much of its disk free, for the database and the system.
 const DISK_FREE: u64 = 1024 * 1024 * 1024;
 /// An upload that says nothing for this long is dropped, and its room with it.
@@ -33,13 +35,12 @@ pub struct Uploads(Mutex<Taken>);
 #[derive(Default)]
 struct Taken {
     people: HashMap<String, u64>,
-    /// Of `FILES_TOTAL`.
+    /// Of the room for files on their way.
     pool: u64,
     all: u64,
 }
 
-/// Room taken for one upload, given back when dropped. Never drop it with the hub's lock held: `take` asks for that
-/// lock while it holds this one's.
+/// Room taken for one upload, given back when dropped: after it is noted in the database as kept.
 pub struct Room {
     hub: AppState,
     person: String,
@@ -69,62 +70,59 @@ impl Drop for Room {
 }
 
 /// What a person may keep in all on a cloud hub.
-fn storage_of(hub: &Hub, person: &str, storage: u64) -> u64 {
-    let guest: Option<Option<bool>> = logged(
-        hub.lock()
-            .store
-            .connection()
-            .query_row(
-                "SELECT created_via = 'guest' AND email IS NULL FROM users WHERE id = ?",
-                [person],
-                |row| row.get(0),
-            )
-            .optional(),
-    );
-    if guest.flatten() == Some(true) {
+async fn storage_of(db: &mut Db, person: &str, storage: u64) -> crate::db::Result<u64> {
+    let guest: Option<i64> = db
+        .query_row(
+            "SELECT CASE WHEN created_via = 'guest' AND email IS NULL THEN 1 ELSE 0 END FROM users WHERE id = ?",
+            [person],
+            |row| row.get(0),
+        )
+        .await
+        .optional()?;
+    Ok(if guest == Some(1) {
         storage.min(GUEST_STORAGE)
     } else {
         storage
-    }
+    })
 }
 
-/// The most `person` may upload now, what others take at this moment counted.
-fn limit(hub: &Hub, taken: &Taken, person: &str, most: u64, pool: bool) -> u64 {
+/// The most `person` may upload now, what others take at this moment (`taken`) counted.
+async fn limit(
+    hub: &Hub,
+    db: &mut Db,
+    (theirs, pooled, all): (u64, u64, u64),
+    person: &str,
+    most: u64,
+    pool: bool,
+) -> Result<u64, Failure> {
     let mut limit = most;
-    let data = hub.config.data_dir.as_deref();
-    let files = data.map(|data| data.join("files"));
-    let (attached, offered, offered_in_all) = {
-        let st = hub.lock();
-        let db = st.store.connection();
-        (
-            logged(crate::tasks::attachment_bytes(db, person).map_err(db_error)),
-            logged(crate::transfers::bytes_of(db, person)),
-            logged(crate::transfers::bytes_in_all(db)),
-        )
-    };
-    if pool && let Some(files) = &files {
-        let used = clean_files(files, FILE_HOURS) + offered_in_all + taken.pool;
-        limit = limit.min(FILES_TOTAL.saturating_sub(used));
-    }
-    let Some(cloud) = hub.cloud() else { return limit };
-    let theirs = taken.people.get(person).copied().unwrap_or(0);
-    let sent = offered + files.map_or(0, |files| owned_bytes(&files, person));
     if pool {
-        limit = limit.min(FILES_PERSON.saturating_sub(sent + theirs));
+        let used = files::sent_in_all(db).await? + crate::transfers::bytes_in_all(db).await? + pooled;
+        limit = limit.min(hub.config.files_total.saturating_sub(used));
     }
-    let storage = storage_of(hub, person, cloud.limits.storage);
+    let Some(cloud) = hub.cloud() else { return Ok(limit) };
+    let attached = crate::tasks::attachment_bytes(db, person).await.map_err(db_error)?;
+    let sent = files::sent_by(db, person).await? + crate::transfers::bytes_of(db, person).await?;
+    if pool {
+        limit = limit.min((hub.config.files_total / FILES_PERSON).saturating_sub(sent + theirs));
+    }
+    let storage = storage_of(db, person, cloud.limits.storage).await?;
     limit = limit
         .min(cloud.limits.file)
         .min(storage.saturating_sub(sent + attached + theirs));
     // A disk that cannot be asked stops nothing.
-    if let Some(free) = data.and_then(|data| fs4::available_space(data).ok()) {
-        limit = limit.min(free.saturating_sub(DISK_FREE + taken.all));
+    if let Some(free) = hub
+        .storage
+        .as_ref()
+        .and_then(|storage| fs4::available_space(storage.data()).ok())
+    {
+        limit = limit.min(free.saturating_sub(DISK_FREE + all));
     }
-    limit
+    Ok(limit)
 }
 
 /// Takes room for an upload of `length` bytes (unknown: the most there may be), at most `most`. `pool`: it is one of
-/// the files that share `FILES_TOTAL`. Refused with `too_large(limit, length)`.
+/// the files that share the hub's room for files on their way. Refused with `too_large(limit, length)`.
 pub async fn take(
     hub: &AppState,
     person: &str,
@@ -133,31 +131,32 @@ pub async fn take(
     pool: bool,
     too_large: fn(u64, u64) -> Failure,
 ) -> Result<Room, Failure> {
-    let (hub, person) = (hub.clone(), person.to_string());
-    tokio::task::spawn_blocking(move || {
-        let bytes = {
-            let mut taken = hub.uploads.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let limit = limit(&hub, &taken, &person, most, pool);
-            let bytes = length.unwrap_or(limit);
-            if bytes > limit || limit == 0 {
-                return Err(too_large(limit, bytes));
-            }
-            taken.all += bytes;
-            if pool {
-                taken.pool += bytes;
-            }
-            *taken.people.entry(person.clone()).or_default() += bytes;
-            bytes
-        };
-        Ok(Room {
-            hub,
-            person,
-            pool,
-            bytes,
-        })
+    let mut db = hub.db().await?;
+    // One at a time, so nothing else is taken in between. What was under way before the database is asked is counted
+    // as that, also if it is noted there meanwhile: then it counts twice for a moment, never not at all.
+    let _turn = hub.turn("uploads").await;
+    let taken = || hub.uploads.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let before = {
+        let taken = taken();
+        (taken.people.get(person).copied().unwrap_or(0), taken.pool, taken.all)
+    };
+    let limit = limit(hub, &mut db, before, person, most, pool).await?;
+    let bytes = length.unwrap_or(limit);
+    if bytes > limit || limit == 0 {
+        return Err(too_large(limit, bytes));
+    }
+    let mut taken = taken();
+    taken.all += bytes;
+    if pool {
+        taken.pool += bytes;
+    }
+    *taken.people.entry(person.to_string()).or_default() += bytes;
+    Ok(Room {
+        hub: hub.clone(),
+        person: person.to_string(),
+        pool,
+        bytes,
     })
-    .await
-    .map_err(|_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR))?
 }
 
 pub fn length_of(request: &Request) -> Option<u64> {
@@ -170,15 +169,33 @@ pub fn length_of(request: &Request) -> Option<u64> {
 
 /// An upload written beside its place; gone unless `keep` puts it there.
 pub struct Partial {
+    hub: AppState,
+    kind: Kind,
+    pub id: String,
     part: PathBuf,
-    path: PathBuf,
     pub size: u64,
     pub sha256: String,
 }
 
 impl Partial {
-    pub fn keep(&self) -> Result<(), Failure> {
-        std::fs::rename(&self.part, &self.path).map_err(|_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR))
+    /// Puts it in its place. What fails after that is undone with `Storage::remove`; if even that does not happen,
+    /// the regular cleaning finds a file of no one (`files::sweep`).
+    pub async fn keep(&self) -> Result<(), Failure> {
+        let storage = storage(&self.hub)?;
+        storage
+            .keep(self.kind, &self.id, &self.part, self.size, &self.sha256)
+            .await
+            .map_err(failed)?;
+        metrics().uploaded.fetch_add(self.size, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub async fn discard(&self) {
+        if let Ok(storage) = storage(&self.hub)
+            && let Err(error) = storage.remove(self.kind, &self.id).await
+        {
+            tracing::warn!("a file nobody needs is left for the cleaning: {error}");
+        }
     }
 }
 
@@ -188,20 +205,31 @@ impl Drop for Partial {
     }
 }
 
-/// The request's body, written to `<path>.part`: at most the room taken for it.
+pub fn failed(error: std::io::Error) -> Failure {
+    tracing::error!("files: {error}");
+    Failure::status(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// The hub's files; a hub with no data folder has none.
+pub fn storage(hub: &Hub) -> Result<&Storage, Failure> {
+    hub.storage.as_ref().ok_or(Failure::status(StatusCode::NOT_FOUND))
+}
+
+/// The request's body, written to this computer's disk under a new id: at most the room taken for it.
 pub async fn receive(
     request: Request,
-    path: &Path,
+    kind: Kind,
     room: &Room,
     too_large: fn(u64, u64) -> Failure,
 ) -> Result<Partial, Failure> {
-    let failed = |_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR);
-    let mut part = path.as_os_str().to_owned();
-    part.push(".part");
+    let id = crate::random::token_urlsafe(18);
+    let part = storage(&room.hub)?.incoming(kind, &id).await.map_err(failed)?;
     // Before the file it is opened as, so that is closed first.
     let mut partial = Partial {
-        part: part.into(),
-        path: path.to_path_buf(),
+        hub: room.hub.clone(),
+        kind,
+        id,
+        part,
         size: 0,
         sha256: String::new(),
     };
