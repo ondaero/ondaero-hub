@@ -1,0 +1,44 @@
+# Shared Ondaero release notes policy. Pin the reviewed workflow revision.
+name: Release Notes Check
+
+on:
+  release:
+    types: [published, edited]
+  schedule:
+    - cron: '17 3 * * *'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release-notes-check.yml'
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: 'Release notes to check before publishing (leave blank to audit releases)'
+        type: string
+        required: false
+        default: ''
+      release_tag:
+        description: 'Check a specific existing release or draft by tag'
+        type: string
+        required: false
+        default: ''
+  workflow_call:
+    inputs:
+      notes:
+        type: string
+        required: false
+        default: ''
+      release_tag:
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    uses: ondaero/.github/.github/workflows/release-notes-check.yml@2d495f4a89e9cdd1cc49efb25554dac47b427e88
+    with:
+      notes: ${{ inputs.notes || '' }}
+      release_tag: ${{ inputs.release_tag || '' }}
