@@ -631,3 +631,8 @@ A linked task marked complete or placed in Done closes the published submission 
 inbox and moves it to Завершено. Clearing both completion signals reopens it in В разработке.
 This transaction preserves the approved copy, public ID and votes. The website groups released
 ideas separately. A revoked proposal is never published or updated by these transitions.
+## Manual order from MCP
+
+set_task_rank calls the rank-only subset of POST /tasks/{id}/move. get_task_order reads GET /order.
+set_list_sort calls PUT /order/views/{id} for a list. All three share REST access checks.
+See [MCP](mcp.md#manual-board-order).

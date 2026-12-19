@@ -15,6 +15,7 @@
 - Schema 22 adds an optional private suggestions inbox, owner-approved community ideas and anonymous roadmap votes.
 - Personal routines can share the next action and exchange acknowledged PC events with selected owner devices.
   This optional device channel is independent of board access, REST personal access tokens and MCP.
+- MCP: set_task_rank, set_list_sort and get_task_order for shared task positions and personal sorting.
 
 - Tasks in an order made by hand: shared on a list or board (`rank`, `POST /tasks/{id}/move`), each person's own in My
   day, and a choice per view between by hand and by due date ([task-order.md](docs/task-order.md)). Older apps keep

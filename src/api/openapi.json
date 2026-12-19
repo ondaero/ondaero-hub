@@ -74,7 +74,7 @@
           "tags": {"$ref": "#/components/schemas/Tags"},
           "subtasks": {"$ref": "#/components/schemas/Subtasks"},
           "assignee_ids": {"$ref": "#/components/schemas/Assignees"},
-          "rank": {"type": ["string", "null"], "description": "Its place in the order made by hand, compared byte by byte; null: none yet"},
+          "rank": {"type": ["string", "null"], "description": "Shared manual position (MCP set_task_rank), compared byte by byte. Null uses creation order."},
           "column_id": {"type": ["string", "null"], "description": "Its board column: the id of one of its list's columns, or null (shown in the first column)."},
           "attachments": {"type": "array", "description": "Files on it (devices put them over /v1/tasks/{id}/attachments).", "items": {"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}, "size": {"type": "integer"}, "mime": {"type": "string"}, "created_ms": {"type": "integer"}, "by": {"type": "string"}}}},
           "created_at": {"type": "string", "format": "date-time"},

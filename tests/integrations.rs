@@ -1279,6 +1279,53 @@ async fn what_the_security_review_found_stays_fixed() {
 }
 
 #[tokio::test]
+async fn manual_column_order_is_scoped_and_repeatable() {
+    let hub = cloud().await;
+    let c = hub.client();
+    let (_, device) = person(&hub, "order@example.test").await;
+    let (space_id, list) = space(&c, &device, "Board").await;
+    let (_, private) = space(&c, &device, "Private").await;
+    let hidden = task(&c, &device, &private, "Secret").await;
+    let id = task(&c, &device, &list, "Card").await;
+    let grants = json!({"write":true,"spaces":[{"space_id":space_id,"access":"write"}]});
+    let (me, _, _) = connect(&c, &device, "Order", grants).await;
+    for (name, args) in [
+        ("set_task_rank", json!({"task_id":hidden,"rank":"A"})),
+        ("set_list_sort", json!({"list_id":private,"sort":"manual"})),
+    ] {
+        assert_eq!(
+            tool(&c, &me, name, args).await.unwrap_err()["error"]["code"],
+            "not_found"
+        );
+    }
+    let rank = json!({"task_id":id,"rank":"0001V"});
+    for changed in [true, false] {
+        let result = tool(&c, &me, "set_task_rank", rank.clone()).await.unwrap();
+        assert_eq!(result["changed"], changed);
+    }
+    for args in [
+        json!({"task_id":id}),
+        json!({"task_id":id,"rank":"00"}),
+        json!({"task_id":id,"rank":"B","column_id":"other"}),
+    ] {
+        assert!(tool(&c, &me, "set_task_rank", args).await.is_err());
+    }
+    let card = tool(&c, &me, "get_task", json!({"task_id":id})).await.unwrap();
+    assert_eq!(card["rank"], "0001V");
+    assert_eq!(card["list_id"], list);
+    tool(&c, &me, "set_list_sort", json!({"list_id":list,"sort":"manual"}))
+        .await
+        .unwrap();
+    let prefs = tool(&c, &me, "get_task_order", json!({})).await.unwrap();
+    assert_eq!(prefs["sorts"][list.as_str()], "manual");
+    assert!(prefs["sorts"].get(private.as_str()).is_none());
+    tool(&c, &me, "set_task_rank", json!({"task_id":id,"rank":null}))
+        .await
+        .unwrap();
+    assert!(tool(&c, &me, "get_task", json!({"task_id":id})).await.unwrap()["rank"].is_null());
+}
+
+#[tokio::test]
 async fn planning_batches_steps_and_confirmation() {
     let hub = cloud().await;
     let c = hub.client();
