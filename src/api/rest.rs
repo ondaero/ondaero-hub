@@ -53,6 +53,10 @@ pub fn routes() -> Router<Arc<Api>> {
         .route("/api/v1/personal-plan", get(list_personal_plan))
         .route("/api/v1/lists/{id}/layout", put(set_layout))
         .route("/api/v1/personal-plan/{id}", put(set_personal_plan))
+        .route("/api/v1/order", get(personal_order))
+        .route("/api/v1/order/views/{id}", put(set_sort))
+        .route("/api/v1/order/my-day/{id}", put(set_day_rank))
+        .route("/api/v1/tasks/{id}/move", post(move_task))
         .route("/api/v1/board-invites", post(board_invite))
         .route("/api/v1/invites", get(invite_list).post(invite_create))
         .route("/api/v1/invites/{id}/accept", post(invite_accept))
@@ -390,6 +394,36 @@ async fn set_layout(State(api): Shared, headers: HeaderMap, Path(id): Path<Strin
             .await
             .map_err(fail(&api))?,
     ))
+}
+
+async fn personal_order(State(api): Shared, headers: HeaderMap) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest).await?;
+    let value = ops::personal_order(&api, &actor).await.map_err(fail(&api))?;
+    Ok(reply(StatusCode::OK, &value))
+}
+
+async fn set_sort(State(api): Shared, headers: HeaderMap, Path(id): Path<String>, bytes: Bytes) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest).await?;
+    let value = ops::set_sort(&api, &actor, &id, &body(&bytes)?)
+        .await
+        .map_err(fail(&api))?;
+    Ok(reply(StatusCode::OK, &value))
+}
+
+async fn set_day_rank(State(api): Shared, headers: HeaderMap, Path(id): Path<String>, bytes: Bytes) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest).await?;
+    let value = ops::set_day_rank(&api, &actor, &id, &body(&bytes)?)
+        .await
+        .map_err(fail(&api))?;
+    Ok(reply(StatusCode::OK, &value))
+}
+
+async fn move_task(State(api): Shared, headers: HeaderMap, Path(id): Path<String>, bytes: Bytes) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest).await?;
+    let value = ops::move_task(&api, &actor, &id, &body(&bytes)?)
+        .await
+        .map_err(fail(&api))?;
+    Ok(reply(StatusCode::OK, &value))
 }
 
 async fn set_personal_plan(State(api): Shared, headers: HeaderMap, Path(id): Path<String>, bytes: Bytes) -> Answer {
