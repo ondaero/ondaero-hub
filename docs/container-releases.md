@@ -37,8 +37,10 @@ Promotion copies the same OCI graph into both registries with ORAS. Cosign keyle
 cover the index, including the digests of both platforms and their BuildKit attestation manifests.
 The job verifies the signer, workflow commit and issuer, reads back each graph, verifies blob
 digests, checks the SBOM and provenance subjects and confirms each selected tag resolves to the
-expected index and platform descriptors. These are embedded attestations covered by the index
-signature, not separate Cosign attestations. Candidate tags are staging references, never a
+expected index and platform descriptors. Static binaries can yield sparse runtime package lists.
+Trivy also generates a CycloneDX inventory from Cargo.lock. CI requires core crates to appear
+and promotion signs and verifies this separate attestation for the same index in each registry.
+Candidate tags are staging references, never a
 deployment channel. Review the workflow summary for digests and compressed layer sizes.
 
 ## Verify and recover
@@ -51,6 +53,9 @@ summary, `COMMIT` to the full commit SHA and `REF` to the signing workflow ref (
 cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity "https://github.com/ondaero/ondaero-hub/.github/workflows/docker-publish.yml@$REF" \
   --certificate-github-workflow-sha "$COMMIT" "$REPO@$DIGEST"
+cosign verify-attestation --type cyclonedx --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity "https://github.com/ondaero/ondaero-hub/.github/workflows/docker-publish.yml@$REF" \
+  --certificate-github-workflow-sha "$COMMIT" "$REPO@$DIGEST" > verified-cargo-attestation.jsonl
 docker buildx imagetools inspect "$REPO@$DIGEST"
 docker buildx imagetools inspect "$REPO@$DIGEST" --format '{{json .Provenance}}'
 docker buildx imagetools inspect "$REPO@$DIGEST" --format '{{json .SBOM}}'

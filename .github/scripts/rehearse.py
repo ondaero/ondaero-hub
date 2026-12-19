@@ -14,9 +14,9 @@ expected = json.loads(Path("release/index.json").read_bytes())["manifests"][0]["
 execute = publish.command
 
 
-def local(*args):
+def local(*args, **kwargs):
     if args[0] != "cosign":
-        execute(*args)
+        execute(*args, **kwargs)
 
 
 with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {

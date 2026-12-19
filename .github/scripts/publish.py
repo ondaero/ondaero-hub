@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import tomllib
 
-from layout import read, check, validate
+from layout import INDEX, read, check, validate
 
 REPOS = ("docker.io/ondaero/ondaero-hub", "ghcr.io/ondaero/ondaero-hub")
 ISSUER = "https://token.actions.githubusercontent.com"
@@ -28,8 +28,8 @@ def plan(version, sha, tag, prerelease):
     return fixed, [f"{major}.{minor}", major, "latest"]
 
 
-def command(*args):
-    subprocess.run(args, check=True)
+def command(*args, stdout=None):
+    subprocess.run(args, check=True, stdout=stdout)
 
 
 def lookup(ref):
@@ -49,13 +49,18 @@ def fetch(ref):
 
 
 def verify(ref, sha):
-    command("cosign", "verify", "--certificate-identity-regexp", IDENTITY,
-            "--certificate-oidc-issuer", ISSUER, "--certificate-github-workflow-sha", sha, ref)
+    policy = ["--certificate-identity-regexp", IDENTITY, "--certificate-oidc-issuer", ISSUER,
+              "--certificate-github-workflow-sha", sha, ref]
+    command("cosign", "verify", *policy)
+    command("cosign", "verify-attestation", "--type", "cyclonedx", *policy,
+            stdout=subprocess.DEVNULL)
 
 
 def inspect(root, expected, version, sha):
-    head, = json.loads((root / "index.json").read_bytes())["manifests"]
-    check(head["digest"] == expected, "different index digest")
+    # ORAS may also record untagged descriptors in the layout's top-level catalog.
+    catalog = json.loads((root / "index.json").read_bytes())["manifests"]
+    head = next((d for d in catalog if d["digest"] == expected and d["mediaType"] == INDEX), None)
+    check(head is not None, "missing expected multi-platform index")
     manifest = json.loads(read(root, head))
     labels = manifest["annotations"]
     check(labels["org.opencontainers.image.revision"] == sha, "commit mismatch or short SHA collision")
@@ -137,6 +142,8 @@ def main():
             command("oras", "cp", "--from-oci-layout", f"{root}:hub", stage)
             check(lookup(stage) == expected, "registry changed index")
             command("cosign", "sign", "--yes", ref)
+            command("cosign", "attest", "--yes", "--type", "cyclonedx",
+                    "--predicate", "cargo.cdx.json", ref)
         verify(ref, sha)
         with tempfile.TemporaryDirectory() as temp:
             entries = download(repo, expected, Path(temp), version, sha)
