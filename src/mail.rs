@@ -86,12 +86,17 @@ pub fn install(hub: &Hub, plain: bool) -> Result<(), &'static str> {
     // A message to the queue: whether it was taken.
     let queue = Arc::new(move |to: &str, subject: &str, text: String| {
         let Ok(to) = to.parse() else { return false };
-        let Ok(message) = Message::builder()
+        let builder = Message::builder()
             .to(to)
             .from(from.clone())
-            .subject(subject)
-            .multipart(letter(subject, text))
-        else {
+            .subject(subject);
+        // Never turn visitor content into invitation links or branded sign-in instructions.
+        let message = if subject.starts_with("Ondaero website / ") {
+            builder.body(text)
+        } else {
+            builder.multipart(letter(subject, text))
+        };
+        let Ok(message) = message else {
             return false;
         };
         tx.try_send(message).is_ok()

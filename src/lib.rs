@@ -118,7 +118,8 @@ pub fn public_port(public_url: &str) -> u16 {
 /// A cloud hub's one router: the device side and the API on the same port, behind the platform's proxy.
 pub fn cloud_router(hub: Arc<hub::Hub>, public_url: &str) -> axum::Router {
     let api = api::Api::new(Arc::clone(&hub), public_url, Vec::new());
-    http::cloud_routes(hub)
+    http::cloud_routes(Arc::clone(&hub))
+        .merge(http::contact::routes(hub, public_url))
         .merge(api::cloud_routes(api))
         .fallback(|uri: axum::http::Uri| async move {
             if uri.path().starts_with("/api/") {
