@@ -2390,9 +2390,17 @@ async fn roadmap_board() -> (TestHub, String, String) {
 }
 
 async fn roadmap_mode(automatic: bool) -> (TestHub, String, String) {
+    roadmap_fixture(automatic, false).await
+}
+
+async fn roadmap_fixture(automatic: bool, ideas: bool) -> (TestHub, String, String) {
     let mut config = ondaero_hub::config::Cloud::new(common::CLOUD_URL);
     config.roadmap = "demo-space".into();
     config.roadmap_auto = automatic;
+    if ideas {
+        config.ideas_space = "ideas-space".into();
+        config.ideas_list = "inbox".into();
+    }
     let hub = TestHub::start_cloud_with(config).await;
     let (owner, device) = person(&hub, "demo@example.test").await;
     {
@@ -2405,10 +2413,30 @@ async fn roadmap_mode(automatic: bool) -> (TestHub, String, String) {
         .unwrap();
         db.execute(
             "INSERT INTO space_members(space_id,user_id,role) VALUES('demo-space',?,'owner')",
-            [owner],
+            [&owner],
         )
         .await
         .unwrap();
+        if ideas {
+            db.execute(
+                "INSERT INTO spaces(id,name,created_ms) VALUES('ideas-space','Ondaero Community Ideas',1)",
+                (),
+            )
+            .await
+            .unwrap();
+            db.execute(
+                "INSERT INTO space_members(space_id,user_id,role) VALUES('ideas-space',?,'owner')",
+                [owner],
+            )
+            .await
+            .unwrap();
+            db.execute(
+                "INSERT INTO lists(id,space_id,name,created_ms,updated_ms) VALUES('inbox','ideas-space','Inbox',1,1)",
+                (),
+            )
+            .await
+            .unwrap();
+        }
     }
     let list = ok(
         &hub.client(),
@@ -2422,6 +2450,145 @@ async fn roadmap_mode(automatic: bool) -> (TestHub, String, String) {
     )
     .await;
     (hub, device, list["id"].as_str().unwrap().to_owned())
+}
+
+#[tokio::test]
+async fn roadmap_community_moderation_and_votes() {
+    let (hub, device, list) = roadmap_fixture(true, true).await;
+    let c = hub.client();
+    let path = "/api/v1/roadmap";
+    let post = "/api/v1/roadmap/ideas";
+    let votes = "/api/v1/roadmap/votes";
+    let dev = task(&c, &device, &list, "SECRET development").await;
+    let visitor = [
+        ("Content-Type".into(), "application/json".into()),
+        ("X-Roadmap-Voter".into(), "a".repeat(32)),
+    ];
+    let other = [visitor[0].clone(), ("X-Roadmap-Voter".into(), "b".repeat(32))];
+    let send = |v: Value| Some(v.to_string().into_bytes());
+    let idea = json!({"title":"SECRET private submission","description":"SECRET unreviewed text"});
+    let mut attack = idea.clone();
+    attack["list_id"] = json!(list);
+    assert_eq!(c.send_with("POST", post, &visitor, send(attack)).await.status, 422);
+    for _ in 0..2 {
+        let response = c.send_with("POST", post, &visitor, send(idea.clone())).await;
+        assert_eq!(response.status, 202, "{}", response.text());
+        assert_eq!(response.json(), json!({"queued":true}));
+    }
+    let rows = hub
+        .db()
+        .await
+        .query_map(
+            "SELECT id,note FROM tasks WHERE list_id='inbox' AND space_id='ideas-space'",
+            (),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let (id, note) = &rows[0];
+    assert_eq!(note, "SECRET unreviewed text");
+    let manage = format!("/api/v1/tasks/{id}/roadmap");
+    let before = c.get(path, None).await;
+    assert!(!before.text().contains("SECRET"));
+    assert_eq!(before.json()["ideas"], json!([]));
+    assert_eq!(before.json()["total"], 1);
+    assert_eq!(
+        c.send_with("POST", votes, &visitor, send(json!({"id":id,"choice":1})))
+            .await
+            .status,
+        404
+    );
+    let copy = json!({"title":"Public idea","description":"Reviewed text","area":"cloud","platforms":[]});
+    let (_, foreign) = person(&hub, "other@example.test").await;
+    assert_eq!(rest(&c, "PUT", &manage, &foreign, copy.clone()).await.status, 404);
+    assert_eq!(
+        rest(
+            &c,
+            "PUT",
+            &format!("/api/v1/tasks/{dev}/roadmap"),
+            &device,
+            copy.clone()
+        )
+        .await
+        .status,
+        404
+    );
+    let ordinary = task(&c, &device, "inbox", "SECRET internal").await;
+    assert_eq!(
+        rest(
+            &c,
+            "PUT",
+            &format!("/api/v1/tasks/{ordinary}/roadmap"),
+            &device,
+            copy.clone()
+        )
+        .await
+        .status,
+        404
+    );
+    assert_eq!(c.get(&manage, Some(&device)).await.json()["idea"], true);
+    ok(&c, "PUT", &manage, &device, copy).await;
+    let approved = c.get(path, None).await;
+    assert!(!approved.text().contains("SECRET"));
+    assert!(!approved.text().contains(id));
+    let data = approved.json();
+    assert_eq!(data["ideas"][0]["description"], "Reviewed text");
+    assert_eq!(data["total"], 1);
+    for target in [&data["ideas"][0]["id"], &data["cards"][0]["id"]] {
+        let vote = |v: i64| send(json!({"id":target,"choice":v}));
+        assert_eq!(c.send_with("POST", votes, &visitor, vote(3)).await.status, 422);
+        for _ in 0..2 {
+            let up = c.send_with("POST", votes, &visitor, vote(1)).await;
+            assert_eq!(up.json(), json!({"up":1,"down":0,"mine":1}));
+        }
+        assert_eq!(c.send_with("POST", votes, &other, vote(1)).await.json()["up"], 2);
+        assert_eq!(
+            c.send_with("POST", votes, &visitor, vote(-1)).await.json(),
+            json!({"up":1,"down":1,"mine":-1})
+        );
+        assert_eq!(
+            c.send_with("POST", votes, &other, vote(0)).await.json(),
+            json!({"up":0,"down":1,"mine":0})
+        );
+    }
+    assert_eq!(c.get(path, None).await.json()["ideas"][0]["votes"]["mine"], 0);
+    assert_eq!(
+        c.send_with("GET", path, &visitor, None).await.json()["cards"][0]["votes"]["mine"],
+        -1
+    );
+    ok(&c, "DELETE", &manage, &device, Value::Null).await;
+    assert_eq!(c.get(path, None).await.json()["ideas"], json!([]));
+    assert_eq!(
+        c.send_with(
+            "POST",
+            votes,
+            &visitor,
+            send(json!({"id":data["ideas"][0]["id"],"choice":1}))
+        )
+        .await
+        .status,
+        404
+    );
+    db_move_idea(&hub, &list, id).await;
+    assert_eq!(c.get(path, None).await.json()["total"], 1);
+    hub.db()
+        .await
+        .execute("UPDATE spaces SET name='Renamed' WHERE id='ideas-space'", ())
+        .await
+        .unwrap();
+    assert_eq!(c.send_with("POST", post, &visitor, send(idea)).await.status, 404);
+}
+
+async fn db_move_idea(hub: &TestHub, list: &str, id: &str) {
+    hub.db()
+        .await
+        .execute(
+            "UPDATE tasks SET list_id=?,space_id='demo-space' WHERE id=?",
+            [list, id],
+        )
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

@@ -2399,6 +2399,24 @@ async fn roadmap_change(db: &mut Db, before: &Task, task: &Task) -> Result<()> {
     Ok(())
 }
 
+/// Intake at a locked, operator-selected inbox. Visitors cannot choose any other task fields.
+pub(crate) async fn receive_idea(db: &mut Db, space: &str, list: &str, heading: &str, details: &str) -> Result<Task> {
+    let now = now_ms();
+    let task = Task {
+        id: crate::random::id(),
+        title: title(&format!("Идея с сайта · {heading}"))?,
+        note: note(details)?,
+        created_ms: now,
+        updated_ms: now,
+        list_id: list.to_owned(),
+        space_id: space.to_owned(),
+        version: 1,
+        ..Task::default()
+    };
+    save(db, &task).await?;
+    Ok(task)
+}
+
 async fn save(db: &mut Db, task: &Task) -> Result<()> {
     db.execute(
         "INSERT INTO tasks (id, title, done, done_at_ms, created_ms, updated_ms, deleted, due_ms, list_id, space_id, \

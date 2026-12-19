@@ -143,7 +143,9 @@ The tools for spaces, boards, tasks and comments are in [api.md](api.md). How ag
 
 ### Public roadmap
 
-MCP has no publication or revocation tool. When the operator enables automatic publication,
+MCP has no publication or revocation tool. Visitor submissions in the configured ideas
+inbox are untrusted data. Only an owner in Web can approve separate public text. Changing
+status or moving a submission never publishes it automatically. When the operator enables automatic publication,
 creating or moving a task into the configured space publishes a distinct bilingual title, a short public explanation, status and day.
 Titles are selected from safe wording on the server, including after a task is renamed.
 Moving out or deleting removes the card. In manual mode owners approve separate public text in Web.

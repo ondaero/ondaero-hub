@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! One explicitly configured cloud space. Public responses never serialize a Task.
+//! One automatic feed and a separate, explicitly moderated suggestions inbox. Public responses never serialize a Task.
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -27,6 +27,7 @@ use crate::{
     tasks, work,
 };
 
+mod community;
 mod titles;
 
 const SPACE: &str = "Ondaero Development Dashboard";
@@ -37,6 +38,8 @@ pub fn routes() -> Router<Arc<Api>> {
     Router::new()
         .route("/api/v1/roadmap", get(page))
         .route("/api/v1/roadmap/events", get(events))
+        .route("/api/v1/roadmap/ideas", axum::routing::post(community::submit))
+        .route("/api/v1/roadmap/votes", axum::routing::post(community::vote))
         .route("/api/v1/tasks/{id}/roadmap", get(manage).put(manage).delete(manage))
 }
 
@@ -73,10 +76,13 @@ async fn manage(
     method: Method,
     bytes: Bytes,
 ) -> Answer {
-    let space = source(&api)?;
-    if automatic(&api) {
-        return Err(missing());
-    }
+    let ideas = automatic(&api);
+    let (space, board, name) = if ideas {
+        let (space, list) = community::inbox(&api)?;
+        (space, list, community::SPACE)
+    } else {
+        (source(&api)?, "", SPACE)
+    };
     let who = actor(&api, &headers, Door::Rest).await?;
     agents::own_app(&who).map_err(fail(&api))?;
     let mut db = api.hub.db().await?;
@@ -84,15 +90,28 @@ async fn manage(
     let sql = format!(
         "SELECT t.list_id FROM tasks t JOIN lists l ON l.id=t.list_id AND l.space_id=t.space_id
         JOIN spaces s ON s.id=t.space_id JOIN space_members m ON m.space_id=s.id
-        WHERE t.id=? AND t.deleted=0 AND l.deleted=0 AND s.id=? AND s.name=? AND m.user_id=? AND m.role='owner'{}",
+        WHERE t.id=? AND t.deleted=0 AND l.deleted=0 AND s.id=? AND s.name=? AND m.user_id=? AND m.role='owner'{}{}",
+        if ideas {
+            " AND EXISTS(SELECT 1 FROM roadmap_ideas i WHERE i.task_id=t.id)"
+        } else {
+            ""
+        },
         tx.for_update()
     );
     let list: String = tx
-        .query_row(&sql, [&id, space, SPACE, &who.eyes], |r| r.get(0))
+        .query_row(&sql, [&id, space, name, &who.eyes], |r| r.get(0))
         .await
         .optional()?
         .ok_or_else(missing)?;
+    if ideas && list != board {
+        return Err(missing());
+    }
     if method == Method::DELETE {
+        tx.execute(
+            "DELETE FROM roadmap_votes WHERE card_id IN (SELECT public_id FROM roadmap_cards WHERE task_id=?)",
+            [&id],
+        )
+        .await?;
         tx.execute("DELETE FROM roadmap_cards WHERE task_id=?", [&id]).await?;
     } else if method == Method::PUT {
         let args = body(&bytes)?;
@@ -107,7 +126,7 @@ async fn manage(
             .get("platforms")
             .and_then(Value::as_array)
             .filter(|a| {
-                !a.is_empty()
+                (ideas || !a.is_empty())
                     && a.len() <= PLATFORMS.len()
                     && a.iter()
                         .enumerate()
@@ -129,7 +148,11 @@ async fn manage(
         .await
         .optional()?;
     tx.commit().await?;
-    Ok(reply(StatusCode::OK, &json!({"card":card})))
+    let mut result = json!({"card":card});
+    if ideas {
+        result["idea"] = json!(true);
+    }
+    Ok(reply(StatusCode::OK, &result))
 }
 
 fn fields(r: &crate::db::Row) -> crate::db::Result<Value> {
@@ -280,6 +303,7 @@ async fn automatic_rows(api: &Api, space: &str) -> Result<Rows, Problem> {
          FROM tasks t JOIN lists l ON l.id=t.list_id AND l.space_id=t.space_id
          JOIN spaces s ON s.id=t.space_id
          WHERE s.id=? AND s.name=? AND t.deleted=0 AND l.deleted=0
+         AND NOT EXISTS(SELECT 1 FROM roadmap_ideas i WHERE i.task_id=t.id)
          ORDER BY t.updated_ms / 86400000 DESC,t.id",
             [space, SPACE],
             |r| {
@@ -422,7 +446,8 @@ async fn page(State(api): Shared, Address(ip): Address, uri: Uri, headers: Heade
     if !(1..=100).contains(&limit) {
         return Err(Problem::invalid("limit", "expected 1 to 100"));
     }
-    let data = snapshot(&api, platform, area, stage, offset as usize, limit).await?;
+    let mut data = snapshot(&api, platform, area, stage, offset as usize, limit).await?;
+    community::decorate(&api, &mut data, offset == 0, community::visitor(&headers)).await?;
     // Conditional requests only. Never put a revocable response in a shared or persistent cache.
     let tag = format!("\"{}\"", digest(&data.to_string()));
     let mut response = if headers.get(header::IF_NONE_MATCH).is_some_and(|v| v == tag.as_str()) {
@@ -462,7 +487,7 @@ async fn events(State(api): Shared, Address(ip): Address) -> Answer {
                 if updates.receiver_count() == 0 {
                     continue;
                 }
-                let mark = snapshot(&api, "", "", "", 0, usize::MAX)
+                let mark = community::public_snapshot(&api)
                     .await
                     .map(|v| digest(&v.to_string()))
                     .unwrap_or_default();

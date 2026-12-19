@@ -60,6 +60,8 @@ const DELETES_AN_HOUR: usize = 30;
 struct Limits {
     calls: Window,
     roadmap: Window,
+    proposals: Window,
+    votes: Window,
     deletes: Window,
 }
 
@@ -80,6 +82,8 @@ impl Api {
             roadmap: roadmap::Feed::default(),
             limits: Mutex::new(Limits {
                 roadmap: Window::new(120, 60),
+                proposals: Window::new(5, 3600),
+                votes: Window::new(45, 60),
                 calls: Window::new(CALLS_A_MINUTE, 60),
                 deletes: Window::new(DELETES_AN_HOUR, 3600),
             }),

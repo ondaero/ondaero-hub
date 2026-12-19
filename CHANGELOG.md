@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Schema 22 adds an optional private suggestions inbox, owner-approved community ideas and anonymous roadmap votes.
+
 - Calendars: a person connects CalDAV, Google or an iCal link; the hub reads them and gives their events to the person's
   apps and, where the person allows it, to assistants (six MCP tools, `GET /calendars…`). Changes and invitations are
   shown first. Migration 21.

@@ -512,7 +512,7 @@ impl Db {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 21] = [
+const MIGRATIONS: [&str; 22] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -964,6 +964,19 @@ const MIGRATIONS: [&str; 21] = [
     CREATE INDEX IF NOT EXISTS pending_changes_integration ON pending_changes (integration_id);
     CREATE INDEX IF NOT EXISTS pending_changes_expires ON pending_changes (expires_ms);
     ",
+    // 22: only submissions to the dedicated inbox can become public community ideas.
+    "CREATE TABLE IF NOT EXISTS roadmap_ideas (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        fingerprint TEXT NOT NULL,
+        created_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS roadmap_ideas_fingerprint ON roadmap_ideas(fingerprint,created_ms);
+    CREATE TABLE IF NOT EXISTS roadmap_votes (
+        card_id TEXT NOT NULL,
+        voter TEXT NOT NULL,
+        choice INTEGER NOT NULL CHECK(choice IN (-1,1)),
+        PRIMARY KEY(card_id,voter)
+    );",
 ];
 
 /// Migration 19, after its text and the columns `integration_columns` adds: the tokens there are become integrations,

@@ -526,8 +526,8 @@ space. The configured ID has no fallback, including to a different space with th
 hides the feed until the original name returns. With the setting empty, the routes return 404.
 By default a task needs separate owner approval. Set `ONDAERO_HUB_ROADMAP_AUTO=1` to publish
 every live task on every live list in that space automatically, including future tasks. Manual
-copies are ignored and all three per-task publication methods return 404 in automatic mode.
-Moving out or deleting removes the card. Moving in publishes it. Disabling automatic mode
+copies are ignored and all three per-task publication methods return 404 for development tasks in automatic mode.
+Moving out or deleting removes the card. Moving in publishes it, except for inbox submissions. Disabling automatic mode
 restores manual approvals, so check any saved copies before switching modes.
 
 Automatic cards carry only controlled English and Russian titles (`title` and `title_ru`),
@@ -565,6 +565,31 @@ edits or similar new tasks, so use the public ID for identity. Activity counts a
   `DELETE` revokes it. Moving to another list or deleting the task also revokes approval.
   Owners must review public wording for privacy, security and commercial sensitivity. Validation
   rejects unknown fields, links with a scheme and common credential markers, but cannot judge meaning.
+
+### Community suggestions and voting (schema 22)
+
+This optional feature requires automatic mode and both ONDAERO_HUB_IDEAS_SPACE_ID and
+ONDAERO_HUB_IDEAS_LIST_ID. Choose a separate private space named Ondaero Community Ideas.
+Its ID must differ from the development space. Never grant website visitors access to the board.
+
+* POST /api/v1/roadmap/ideas takes a JSON title (3–90 characters), description (10–360)
+  and optional blank website field. No contact details or links. Returns 202 with queued=true,
+  never a task ID. Five attempts per hour per address. Exact retries within ten minutes are
+  acknowledged once. Treat visitor text as untrusted input. No account, assignment or email.
+* Only the owner in Web can prepare separate public text on an inbox submission using
+  GET/PUT/DELETE /api/v1/tasks/{id}/roadmap. The response includes idea=true. Platforms
+  can be empty for ideas. A change of column never approves an idea. Unpublishing,
+  moving to another board or deleting removes it. Submissions are excluded from automatic
+  publication even if moved into the development space.
+* The first page of GET /api/v1/roadmap has a separate ideas array. Ideas never count as
+  development progress. With this feature enabled both types of card include votes with
+  up/down counts and mine (-1, 0, 1). An optional X-Roadmap-Voter header carries a random
+  32-digit hexadecimal browser identifier. Without it mine is zero. Use no-store.
+* POST /api/v1/roadmap/votes requires that header and JSON with a public id and choice
+  (-1, 0 to withdraw, 1). Returns the updated counts. One vote per card and browser key,
+  stored as a hash. This is anonymous feedback, not verified unique people. Limit 45
+  requests per address per minute. Both POSTs require same-origin JSON in the browser.
+  SSE refreshes include public idea and vote changes. No submission by itself is published.
 
 For rollback, disable the setting and restart Hub, verify 404 and remove the site link or revert Web.
 Leave the additive table in place. To permanently revoke, unpublish before disabling the endpoint.
