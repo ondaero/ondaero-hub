@@ -517,3 +517,51 @@ Not checked:
 - Board invitations expire in seven days. They appear in `GET /api/v1/invites` with `list_id` and the board title in `space_name`. Use the existing acceptance and pending revocation endpoints with the encoded invite ID. Acceptance creates a board-specific group with ID `board:<list_id>` for navigation and role checks. It grants no rights to sibling lists or workspace administration. Existing workspace membership takes precedence.
 - Invite a person who already shares a space with you using `create_invite(space_id,person_id,role)` or REST `POST /api/v1/invites`; anyone else, like an unknown id, is not found (others are invited by email from a device). Role is editor or viewer. Membership changes only after that person accepts via `accept_invite(invite_id)` or `POST /api/v1/invites/{id}/accept`. Their `list_invites` or REST GET shows pending invites; the owner can revoke with `revoke_invite` or REST DELETE. This does not email the recipient.
 - For **your own** My Day in a shared workspace, use `list_personal_plan()` and `set_personal_plan(task_id,day)`, or REST `GET /api/v1/personal-plan` and `PUT /api/v1/personal-plan/{task_id}` with `{"day":"YYYY-MM-DD"}`. Pass `null` explicitly to clear a selection. The result lists task IDs and plan dates visible only to the caller. This does not change other members’ plans or the task’s deadline; `my_day` on the legacy task endpoints keeps its previous semantics.
+
+## Public roadmap (cloud only, schema 20)
+
+Disabled by default. The operator sets `ONDAERO_HUB_ROADMAP_SPACE_ID` to the single approved space ID.
+The space must also be named exactly **Ondaero Development Dashboard**. The request never selects a
+space. The configured ID has no fallback, including to a different space with the same name. A rename
+hides the feed until the original name returns. With the setting empty, the routes return 404.
+By default a task needs separate owner approval. Set `ONDAERO_HUB_ROADMAP_AUTO=1` to publish
+every live task on every live list in that space automatically, including future tasks. Manual
+copies are ignored and all three per-task publication methods return 404 in automatic mode.
+Moving out or deleting removes the card. Moving in publishes it. Disabling automatic mode
+restores manual approvals, so check any saved copies before switching modes.
+
+Automatic cards carry only controlled English and Russian topic labels (`title` and `title_ru`),
+a public ID derived with a private per-database salt, a stage, the UTC day of the last task
+update in `updated_ms` and fixed area and platform classifications (possibly no platforms).
+No description, source text, source IDs, links, people, or precise timestamps are returned.
+An unmatched subject gets a neutral product label. Activity counts and dates are public.
+
+* `GET /api/v1/roadmap` requires no authentication. Optional `area` and `platform` filters combine.
+  Use `offset` (default 0) and `limit` (1–100, default 40). The answer contains `cards`, `total`, `counts`
+  by stage, `next` (offset or null), `completed_7d` and `completed_30d`. Counts cover all matching
+  cards before the optional `stage` filter. This filter accepts planned, developing, testing and
+  released. It applies to cards, total and next. Completion counts use the current completed tasks with a recorded completion in the
+  rolling window, including completions before approval. Reopening or revoking removes them.
+  Each manually approved card has a separate random `id`, `title`, `description`, `area`, `platforms`, `status` and
+  `updated_ms` (Unix milliseconds of publication, public edit or task status/column change).
+  Done tasks or Done columns map to `released`, Review and Testing to `testing`, In Progress to
+  `developing`, everything else to `planned`. Column matching follows Hub status aliases.
+* `GET /api/v1/roadmap/events` is anonymous SSE. Each message says only `refresh`. Re-fetch the
+  current page on connect, reconnect and events. One worker checks the public snapshot every two
+  seconds while subscribed. The two public routes share 120 requests per minute per client address.
+  Configure trusted proxies correctly and proxy SSE without buffering. No CDN or disk cache. Use
+  the ETag in memory with If-None-Match. The Hub rechecks the current projection before replying 304.
+* `GET /api/v1/tasks/{id}/roadmap` returns `{"card":null}` or the approved copy. In manual mode only a device
+  session belonging to a space owner can read or change it. Outside this space and for other
+  members it returns 404. API keys and MCP clients cannot manage publication.
+  `PUT` replaces the approved copy and publishes it immediately. Supply only `title` (1–90),
+  `description` (1–360), `platforms` (one or more distinct Web, Windows, Linux, Android, Hub)
+  and `area` (workspace, devices, island, integrations, cloud). No private fields are copied.
+  `DELETE` revokes it. Moving to another list or deleting the task also revokes approval.
+  Owners must review public wording for privacy, security and commercial sensitivity. Validation
+  rejects unknown fields, links with a scheme and common credential markers, but cannot judge meaning.
+
+For rollback, disable the setting and restart Hub, verify 404 and remove the site link or revert Web.
+Leave the additive table in place. To permanently revoke, unpublish before disabling the endpoint.
+Take a database backup before migration. Older PostgreSQL binaries require their matching schema.
+Do not downgrade a live database or overwrite newer tasks with a backup.

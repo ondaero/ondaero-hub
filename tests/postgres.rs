@@ -232,6 +232,11 @@ async fn full(path: &Path) -> Vec<String> {
             params![last, anna],
         ),
         (
+            "INSERT INTO roadmap_cards (task_id, list_id, space_id, public_id, headline, description, platforms, area, updated_ms) \
+             SELECT id, list_id, space_id, 'card', 'Calendar', 'Team calendar', '[\"Web\"]', 'workspace', 1 FROM tasks WHERE id = ?",
+            params![last],
+        ),
+        (
             "INSERT INTO task_reports (id, task_id, outcome, summary, created_by, created_ms) \
              VALUES ('r', ?, 'passed', 'x', ?, 1)",
             params![last, anna],
@@ -278,7 +283,7 @@ async fn a_full_file_is_imported_whole() {
         .await
         .unwrap();
     let mut db = database.acquire().await.unwrap();
-    for table in ["users", "tasks", "kv", "devices"] {
+    for table in ["users", "tasks", "kv", "devices", "roadmap_cards"] {
         let rows: i64 = db
             .query_row(&format!("SELECT COUNT(*) FROM {table}"), (), |row| row.get(0))
             .await
@@ -292,6 +297,7 @@ async fn a_full_file_is_imported_whole() {
         assert_eq!(report, &tried["tables"][table], "{table}");
     }
     assert_eq!(done["tables"]["tasks"]["rows"], TASKS);
+    assert_eq!(done["tables"]["roadmap_cards"]["rows"], 1);
     assert_eq!(std::fs::read(&path).unwrap(), before, "the file was changed");
     // What is kept of it is a whole database, of the version it was.
     let mut kept = common::raw(done["backup"].as_str().unwrap()).await;

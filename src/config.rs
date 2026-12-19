@@ -56,6 +56,9 @@ pub struct Cloud {
     /// The MCP server's address for outside clients (`ONDAERO_HUB_MCP_URL`; `/mcp` of the hub's own if not given): what
     /// their OAuth tokens are for.
     pub mcp_url: String,
+    /// Optional public roadmap source, exactly one space id.
+    pub roadmap: String,
+    pub roadmap_auto: bool,
     /// Whether an e-mail with no account yet may make one (`ONDAERO_HUB_SIGNUP=open`); closed by default.
     pub signup_open: bool,
     /// A verified, single-use sign-in code suffices even for an account with existing devices.
@@ -75,6 +78,8 @@ impl Cloud {
         let public_url = normal_url(public_url).unwrap_or_else(|_| public_url.trim_end_matches('/').to_string());
         Cloud {
             app_url: public_url.clone(),
+            roadmap: String::new(),
+            roadmap_auto: false,
             mcp_url: format!("{public_url}/mcp"),
             public_url,
             signup_open: true,
@@ -442,6 +447,8 @@ impl Config {
                     public_url: public_url.clone(),
                     app_url,
                     mcp_url,
+                    roadmap: setting("ROADMAP_SPACE_ID", ""),
+                    roadmap_auto: setting("ROADMAP_AUTO", "") == "1",
                     signup_open,
                     email_code_only,
                     limits: Limits {

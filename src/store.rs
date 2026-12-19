@@ -229,7 +229,7 @@ async fn migrate_postgres(db: &mut Db) -> Result<()> {
         if number == 18 {
             integration_columns(&mut tx).await?;
         }
-        if number == 19 {
+        if number == 20 {
             planning_columns(&mut tx).await?;
         }
         tx.execute("INSERT INTO schema_version VALUES (?, ?)", [number + 1, now_ms()])
@@ -512,7 +512,7 @@ impl Db {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 20] = [
+const MIGRATIONS: [&str; 21] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -870,7 +870,19 @@ const MIGRATIONS: [&str; 20] = [
     );
     CREATE INDEX IF NOT EXISTS task_reports_task ON task_reports (task_id);
     ",
-    // 20: calendars people connect (`calendar`), what integrations ask to be allowed (`planning`), and, in
+    // 20: approval is separate from the task and cannot follow it to another board.
+    "CREATE TABLE IF NOT EXISTS roadmap_cards (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        list_id TEXT NOT NULL REFERENCES lists(id) ON DELETE CASCADE,
+        space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+        public_id TEXT NOT NULL UNIQUE,
+        headline TEXT NOT NULL,
+        description TEXT NOT NULL,
+        platforms TEXT NOT NULL,
+        area TEXT NOT NULL,
+        updated_ms INTEGER NOT NULL
+    );",
+    // 21: calendars people connect (`calendar`), what integrations ask to be allowed (`planning`), and, in
     // `planning_columns`, what an integration may do with them and a time zone a person chose.
     "
     CREATE TABLE IF NOT EXISTS calendar_accounts (
@@ -1023,7 +1035,7 @@ async fn migrate(db: &mut Db) -> Result<()> {
             16 => attachment_digests(&mut tx).await?,
             17 => device_installs(&mut tx).await?,
             18 => integration_columns(&mut tx).await?,
-            19 => planning_columns(&mut tx).await?,
+            20 => planning_columns(&mut tx).await?,
             _ => {}
         }
         tx.execute_batch(&format!("PRAGMA user_version = {}", number + 1))
@@ -1150,7 +1162,7 @@ async fn integration_columns(db: &mut Db) -> Result<()> {
     db.execute_batch(INTEGRATIONS).await
 }
 
-/// Migration 20, after its text: each column added only if it is missing. An integration from before sees no calendar
+/// Migration 21, after its text: each column added only if it is missing. An integration from before sees no calendar
 /// and asks for no approval.
 async fn planning_columns(db: &mut Db) -> Result<()> {
     for (table, column) in [

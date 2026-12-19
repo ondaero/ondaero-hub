@@ -30,6 +30,7 @@ pub mod oauth;
 pub mod ops;
 mod planning;
 mod rest;
+mod roadmap;
 mod team;
 
 pub(crate) use approval::forget_old as forget_old_approvals;
@@ -48,6 +49,7 @@ pub struct Api {
     pub oauth: Mutex<oauth::Memory>,
     /// How often each integration asks, and deletes.
     limits: Mutex<Limits>,
+    roadmap: roadmap::Feed,
 }
 
 /// An integration's requests a minute, and the tasks it may delete in an hour: one gone wrong neither floods the hub
@@ -57,6 +59,7 @@ const DELETES_AN_HOUR: usize = 30;
 
 struct Limits {
     calls: Window,
+    roadmap: Window,
     deletes: Window,
 }
 
@@ -74,7 +77,9 @@ impl Api {
             public_url,
             origins,
             oauth: Mutex::new(oauth::Memory::default()),
+            roadmap: roadmap::Feed::default(),
             limits: Mutex::new(Limits {
+                roadmap: Window::new(120, 60),
                 calls: Window::new(CALLS_A_MINUTE, 60),
                 deletes: Window::new(DELETES_AN_HOUR, 3600),
             }),
@@ -125,6 +130,7 @@ pub fn cloud_routes(api: Arc<Api>) -> Router {
     Router::new()
         .merge(rest::routes())
         .merge(rest::cloud_routes())
+        .merge(roadmap::routes())
         .merge(integrations::routes())
         .merge(integrations::cloud_routes())
         .merge(mcp::routes())

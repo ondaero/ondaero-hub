@@ -2004,7 +2004,7 @@ pub fn clean_columns(value: &Value) -> Option<Vec<Column>> {
 }
 
 /// Columns as the database keeps them (none, or not a list of them: none).
-fn columns_of_text(text: Option<String>) -> Vec<Column> {
+pub(crate) fn columns_of_text(text: Option<String>) -> Vec<Column> {
     let Some(Ok(Value::Array(items))) = text.map(|text| serde_json::from_str::<Value>(&text)) else {
         return Vec::new();
     };
@@ -2382,6 +2382,21 @@ pub async fn newer(db: &mut Db, known: &Task) -> Result<Option<(Task, bool)>> {
         None => Some((known.clone(), true)),
         Some((task, gone)) => (gone || task.version != known.version).then_some((task, gone)),
     })
+}
+
+// Public dates track status changes, never edits to private notes, assignments or reminders.
+async fn roadmap_change(db: &mut Db, before: &Task, task: &Task) -> Result<()> {
+    if before.list_id != task.list_id || before.space_id != task.space_id {
+        db.execute("DELETE FROM roadmap_cards WHERE task_id = ?", [&task.id])
+            .await?;
+    } else if before.done != task.done || before.column_id != task.column_id {
+        db.execute(
+            "UPDATE roadmap_cards SET updated_ms = ? WHERE task_id = ?",
+            params![now_ms(), task.id],
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 async fn save(db: &mut Db, task: &Task) -> Result<()> {
@@ -3164,6 +3179,7 @@ async fn finish(db: &mut Db, actor: &Actor, before: &Task, mut task: Task) -> Re
     task.assignees = keep_assignees(db, &task.list_id, &task.assignees).await?;
     task.touched();
     save(db, &task).await?;
+    roadmap_change(db, before, &task).await?;
     Ok(Changed::of(Some(before), task, &actor.user_id))
 }
 
@@ -3773,6 +3789,9 @@ pub async fn device_put(db: &mut Db, user: &str, clock: &Clock, put: &Object) ->
     task.version += 1;
     task.updated_ms = updated;
     save(db, &task).await?;
+    if let Some(previous) = &before {
+        roadmap_change(db, previous, &task).await?;
+    }
     tx.commit().await?;
     Ok(Some(Changed::of(before.as_ref(), task, user)))
 }
@@ -3788,6 +3807,7 @@ pub async fn delete_task(db: &mut Db, actor: &Actor, id: &str) -> Result<(String
         params![updated, id],
     )
     .await?;
+    tx.execute("DELETE FROM roadmap_cards WHERE task_id = ?", [id]).await?;
     tx.commit().await?;
     Ok((task.space_id, updated))
 }
@@ -3809,6 +3829,7 @@ pub async fn device_delete(db: &mut Db, user: &str, id: &str, updated: i64) -> R
         params![updated, id],
     )
     .await?;
+    tx.execute("DELETE FROM roadmap_cards WHERE task_id = ?", [id]).await?;
     tx.commit().await?;
     Ok(Some(task.space_id))
 }
