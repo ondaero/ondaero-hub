@@ -626,3 +626,7 @@ The development task is excluded from standalone automatic cards. Completion or 
 Review or Testing displays testing, Blocked displays blocked, In Progress displays developing and other
 columns display planned. If the target leaves the dashboard or is deleted the published idea displays
 approved. The website never receives the internal link or task text.
+A linked task marked complete or placed in Done closes the published submission in the configured
+inbox and moves it to Завершено. Clearing both completion signals reopens it in В разработке.
+This transaction preserves the approved copy, public ID and votes. The website groups released
+ideas separately. A revoked proposal is never published or updated by these transitions.

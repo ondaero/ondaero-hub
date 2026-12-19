@@ -2095,9 +2095,8 @@ impl Hub {
     }
 
     pub async fn task_changed(self: &Arc<Self>, db: &mut Db, changed: &tasks::Changed) {
-        if let Some(linked) = &changed.development {
-            self.announce_task(db, &tasks::Changed::of(None, linked.clone(), &changed.by))
-                .await;
+        if let Some(linked) = &changed.companion {
+            self.announce_task(db, linked).await;
         }
         self.announce_task(db, changed).await;
     }

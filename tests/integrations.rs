@@ -2480,7 +2480,7 @@ async fn roadmap_links_approved_development_once_and_follows_the_private_task() 
         .unwrap();
         db.execute(
             "UPDATE lists SET columns=? WHERE id='inbox'",
-            [json!([{"id":"in","name":"Inbox"},{"id":"start","name":"В разработке"}]).to_string()],
+            [json!([{"id":"in","name":"Inbox"},{"id":"start","name":"В разработке"},{"id":"finished","name":"Завершено"}]).to_string()],
         )
         .await
         .unwrap();
@@ -2573,6 +2573,13 @@ async fn roadmap_links_approved_development_once_and_follows_the_private_task() 
         let item = &page["ideas"][0];
         assert_eq!(item["id"], public);
         assert_eq!(item["status"], expected);
+        let original = c.get(&route, Some(&device)).await.json();
+        let original = original.get("task").unwrap_or(&original);
+        assert_eq!(original["status"], if expected == "released" { "done" } else { "open" });
+        assert_eq!(
+            original["column_id"],
+            if expected == "released" { "finished" } else { "start" }
+        );
         assert_eq!(item["votes"], json!({"up":1,"down":0,"mine":1}));
         assert_eq!(
             c.get(inbox, Some(&device)).await.json()["links"][&id]["status"],
@@ -2581,11 +2588,27 @@ async fn roadmap_links_approved_development_once_and_follows_the_private_task() 
     }
     ok(&c, "POST", &format!("{dev_route}/complete"), &device, Value::Null).await;
     assert_eq!(c.get(path, None).await.json()["ideas"][0]["status"], "released");
+    for action in ["complete", "reopen", "complete"] {
+        ok(&c, "POST", &format!("{dev_route}/{action}"), &device, Value::Null).await;
+        let done = action == "complete";
+        let original = c.get(&route, Some(&device)).await.json();
+        let original = original.get("task").unwrap_or(&original);
+        assert_eq!(original["status"], if done { "done" } else { "open" });
+        assert_eq!(original["column_id"], if done { "finished" } else { "start" });
+        let page = c.send_with("GET", path, &visitor, None).await.json();
+        assert_eq!(page["ideas"][0]["status"], if done { "released" } else { "developing" });
+        assert_eq!(page["ideas"][0]["id"], public);
+        assert_eq!(page["ideas"][0]["votes"], json!({"up":1,"down":0,"mine":1}));
+    }
     ok(&c, "DELETE", &manage, &device, Value::Null).await;
     let page = c.get(path, None).await.json();
     assert_eq!(page["ideas"], json!([]));
     assert_eq!(page["total"], 0);
     assert_eq!(c.get(target, Some(&device)).await.json()["votes"], json!({}));
+    ok(&c, "POST", &format!("{dev_route}/reopen"), &device, Value::Null).await;
+    let original = c.get(&route, Some(&device)).await.json();
+    assert_eq!(original.get("task").unwrap_or(&original)["column_id"], "finished");
+    assert_eq!(c.get(path, None).await.json()["ideas"], json!([]));
 }
 
 #[tokio::test]

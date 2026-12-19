@@ -417,6 +417,8 @@ const TITLES: &[(&str, Pair, Pair)] = &[
     ("публичн описан задач", ("Roadmap task summaries", "Пояснения к задачам дорожной карты"),
         ("Each card explains what the work aims to change and why it matters.", "Короткое пояснение в карточке помогает понять цель работы и её пользу.")),
 
+    ("автоматическ завершен предложен реализованн иде", ("Delivered community ideas", "Реализованные идеи сообщества"),
+        ("Move completed suggestions into a dedicated section while preserving all votes.", "Показывать реализованные предложения в отдельном разделе со всеми голосами.")),
     ("связать иде сообществ задач разработк синхрониз", ("Development tasks for community ideas", "Задачи разработки для идей сообщества"),
         ("Keep the status of an approved idea in sync with its development task.", "Обновлять этап одобренной идеи на сайте при изменении статуса задачи разработки.")),
     ("взять предложен разработк сохранен голос", ("Development updates for community ideas", "Этапы разработки идей сообщества"),

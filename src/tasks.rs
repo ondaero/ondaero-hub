@@ -2497,9 +2497,75 @@ pub(crate) async fn start_development(db: &mut Db, actor: &Actor, task: &Task) -
     Ok(Some(development))
 }
 
+// A pre-authorized link drives only completion and the inbox column. The initiating client
+// never receives the companion task. Device notifications use each task's own audience.
+async fn sync_idea_completion(db: &mut Db, before: &Task, task: &Task) -> Result<Option<Changed>> {
+    let Some(boards) = &db.idea_boards else { return Ok(None) };
+    if task.space_id != boards.dashboard || before.space_id != task.space_id {
+        return Ok(None);
+    }
+    let (inbox, community) = (boards.inbox.clone(), boards.community.clone());
+    let link = db
+        .query_row(
+            "SELECT x.idea_id,l.columns FROM roadmap_development x
+         JOIN lists l ON l.id=? AND l.space_id=? AND l.deleted=0
+         JOIN spaces s ON s.id=l.space_id AND s.name='Ondaero Development Dashboard'
+         WHERE x.development_id=?",
+            [&task.list_id, &task.space_id, &task.id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .await
+        .optional()?;
+    let Some((id, columns)) = link else { return Ok(None) };
+    let done_column = crate::work::column_for(&columns_of_text(columns), "done");
+    let released = |t: &Task| t.done || (done_column.is_some() && t.column_id == done_column);
+    let done = released(task);
+    if before.list_id == task.list_id && done == released(before) {
+        return Ok(None);
+    }
+    let Some((old, false)) = task_held(db, &id).await? else {
+        return Ok(None);
+    };
+    if old.space_id != community || old.list_id != inbox {
+        return Ok(None);
+    }
+    let columns = db
+        .query_row(
+            "SELECT l.columns FROM roadmap_cards c JOIN roadmap_ideas i ON i.task_id=c.task_id
+         JOIN lists l ON l.id=c.list_id AND l.space_id=c.space_id AND l.deleted=0
+         JOIN spaces s ON s.id=l.space_id AND s.name='Ondaero Community Ideas'
+         WHERE c.task_id=? AND c.list_id=? AND c.space_id=?",
+            [&id, &inbox, &community],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .await
+        .optional()?;
+    let Some(columns) = columns else { return Ok(None) };
+    let stage = if done { "released" } else { "developing" };
+    let mut idea = old.clone();
+    if let Some(column) = columns_of_text(columns)
+        .into_iter()
+        .find(|c| idea_stage(&c.name) == stage)
+    {
+        idea.column_id = Some(column.id);
+    }
+    if idea.done != done {
+        idea.done = done;
+        idea.done_at_ms = done.then(now_ms);
+    }
+    if idea == old {
+        return Ok(None);
+    }
+    idea.touched();
+    save(db, &idea).await?;
+    Ok(Some(Changed::of(Some(&old), idea, "")))
+}
+
 // Public dates track status changes, never edits to private notes, assignments or reminders.
-async fn roadmap_change(db: &mut Db, before: &Task, task: &Task) -> Result<()> {
+async fn roadmap_change(db: &mut Db, actor: &Actor, before: &Task, task: &Task) -> Result<Option<Box<Changed>>> {
+    let mut companion = None;
     if before.done != task.done || before.column_id != task.column_id || before.list_id != task.list_id {
+        companion = sync_idea_completion(db, before, task).await?.map(Box::new);
         db.execute(
             "UPDATE roadmap_cards SET updated_ms=? WHERE task_id IN
             (SELECT idea_id FROM roadmap_development WHERE development_id=?)",
@@ -2517,7 +2583,12 @@ async fn roadmap_change(db: &mut Db, before: &Task, task: &Task) -> Result<()> {
         )
         .await?;
     }
-    Ok(())
+    if companion.is_none() && (before.column_id != task.column_id || before.done != task.done) {
+        companion = start_development(db, actor, task)
+            .await?
+            .map(|t| Box::new(Changed::of(None, t, &actor.user_id)));
+    }
+    Ok(companion)
 }
 
 /// Intake at a locked, operator-selected inbox. Visitors cannot choose any other task fields.
@@ -3274,7 +3345,7 @@ pub struct Patch {
 
 pub struct Changed {
     pub task: Task,
-    pub(crate) development: Option<Task>,
+    pub(crate) companion: Option<Box<Changed>>,
     /// It was already so: nothing was written, nobody is told.
     pub same: bool,
     /// Its list moved it to another space: the devices of the old one are told it is gone there.
@@ -3299,7 +3370,7 @@ impl Changed {
             .cloned()
             .collect();
         Changed {
-            development: None,
+            companion: None,
             left_list: before.filter(|b| b.list_id != task.list_id).map(|b| b.list_id.clone()),
             task,
             same: false,
@@ -3320,11 +3391,8 @@ async fn finish(db: &mut Db, actor: &Actor, before: &Task, mut task: Task) -> Re
     task.assignees = keep_assignees(db, &task.list_id, &task.assignees).await?;
     task.touched();
     save(db, &task).await?;
-    roadmap_change(db, before, &task).await?;
     let mut changed = Changed::of(Some(before), task, &actor.user_id);
-    if before.column_id != changed.task.column_id || before.done != changed.task.done {
-        changed.development = start_development(db, actor, &changed.task).await?;
-    }
+    changed.companion = roadmap_change(db, actor, before, &changed.task).await?;
     Ok(changed)
 }
 
@@ -3934,15 +4002,9 @@ pub async fn device_put(db: &mut Db, user: &str, clock: &Clock, put: &Object) ->
     task.version += 1;
     task.updated_ms = updated;
     save(db, &task).await?;
-    if let Some(previous) = &before {
-        roadmap_change(db, previous, &task).await?;
-    }
     let mut changed = Changed::of(before.as_ref(), task, user);
-    if before
-        .as_ref()
-        .is_some_and(|b| b.column_id != changed.task.column_id || b.done != changed.task.done)
-    {
-        changed.development = start_development(db, &actor, &changed.task).await?;
+    if let Some(previous) = &before {
+        changed.companion = roadmap_change(db, &actor, previous, &changed.task).await?;
     }
     tx.commit().await?;
     Ok(Some(changed))

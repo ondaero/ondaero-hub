@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Completing a linked development task now closes the approved proposal and moves it to the
+  completed column. Reopening development restores the proposal to the active board.
+
 - Schema 23 links approved suggestions to a dedicated development board. Moving a suggestion into
   development creates one task using only reviewed copy. The website follows that task with the original votes.
 
