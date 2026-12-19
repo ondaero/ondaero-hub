@@ -23,7 +23,7 @@
 
 - PostgreSQL 17 for a cloud hub (`ONDAERO_HUB_DATABASE_BACKEND=postgres`, `ONDAERO_HUB_DATABASE_URL`); a self-hosted
   hub keeps SQLite and needs no new setting. `ondaero-hub import-sqlite` moves everything, compared table by table;
-  devices keep their tokens. `export-sqlite` is the way back. Schema 17.
+  devices keep their tokens. `export-sqlite` is the way back. Schema 18.
 - **Before updating a cloud hub that has a SQLite file, set `ONDAERO_HUB_DATABASE_BACKEND=sqlite`**: a cloud hub no
   longer picks a database by itself and does not start without it.
 - Files in an S3-compatible bucket (`ONDAERO_HUB_FILES=s3`, `ondaero-hub files move`).
@@ -52,7 +52,7 @@
   tasks by `space_id`, by `done_from` / `done_to` and of nobody (`assignee=none`).
 - A cloud hub serves MCP at `/mcp`, with an API token made on a device (no OAuth yet); `team_capabilities.mcp` is true.
 - Files to other people (`/v1/transfers`): offered to someone who shares a space or a board, and fetched only after
-  they accept, by the device that did. Decline, take back, block; 24 hours to answer. Migration 14.
+  they accept, by the device that did. Decline, take back, block; 24 hours to answer. Migration 15.
 - Board guests can be given another role or taken off, and can leave (`board:<list_id>`); `member_role` and
   `member_remove` on the device socket.
 - API tokens made on a device stop working when that device is removed. Tokens made before this are not tied to one.
