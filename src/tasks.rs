@@ -4980,6 +4980,25 @@ pub async fn delete_account(db: &mut Db, person: &str) -> Result<Option<DeletedA
     Ok(Some(gone))
 }
 
+/// Ends every API token and connected assistant of `person` (their devices are `Db::remove_device`'s).
+pub async fn revoke_everything(db: &mut Db, person: &str) -> crate::db::Result<()> {
+    let now = now_ms();
+    for sql in [
+        "UPDATE integrations SET revoked_ms = ?1 WHERE user_id = ?2 AND revoked_ms IS NULL",
+        "UPDATE api_tokens SET revoked_ms = ?1 WHERE user_id = ?2 AND revoked_ms IS NULL",
+    ] {
+        db.execute(sql, params![now, person]).await?;
+    }
+    for sql in [
+        "DELETE FROM oauth_codes WHERE user_id = ?",
+        "DELETE FROM oauth_tokens WHERE user_id = ?",
+        "DELETE FROM signin_codes WHERE user_id = ?",
+    ] {
+        db.execute(sql, [person]).await?;
+    }
+    Ok(())
+}
+
 /// Everything `actor` can read, for them to keep: `{me, spaces, lists, tasks, comments, plan, attachments}`
 /// (attachments as `{id, task_id, name, size, url}`, fetched with the same token).
 pub async fn export(db: &mut Db, actor: &Actor, clock: &Clock) -> Result<Value> {

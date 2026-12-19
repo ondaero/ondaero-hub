@@ -233,10 +233,26 @@ and `person_invite_revoke` `{"invite_id"}`: a hub owner's device sees and revoke
 
 `kind`: `phone`, `windows`, `gnome`, `other`, and on a cloud hub `web` (a browser; a self-hosted hub keeps it as `other`). `platform`: free text such as `Android 16` or `Windows 11 24H2`.
 
+## Taking an account back (cloud)
+
+When an account's e-mail changes, the earlier address gets a letter with a link, `/v1/email-undo?t=<token>&lang=<en|ru>`,
+good for 7 days. `GET` is a page with one button and changes nothing; `POST` to the same address makes the earlier
+address the account's e-mail again and signs everyone out: devices (sockets close with 4001), API tokens, assistants.
+Then one signs in with a code as ever. After several changes each earlier address has its link, and using one ends the
+others. 404: used or too old; 409: the address has another account by now. The operator's `user email` tells nobody.
+While a link is good, `POST /v1/account/delete-code` mails its code to the first such address, not to the new one.
+
 ## Devices and roles
 
 An **owner** invites, lets devices in, renames and removes any device. A **member** uses what is shared and may
 rename or remove only itself. The last owner cannot be removed while other devices are in.
+
+A device talks only to the devices of its own person, on every hub: `welcome.devices`, presence, notes, calls, commands,
+media, shared settings, the timer, the focus log and `/v1/files` never cross to another person (an owner of a self-hosted
+hub is no exception). Being an owner of a self-hosted hub is only about managing it: its `GET /v1/devices` has the
+devices of everyone, each with `person_id`, and it may rename or remove them. What protocol 1 sends and hears is the
+hub's first person's. A hub that shared one mesh before gives its state to the first person as it starts; the others
+keep a copy of the settings.
 
 | Request | Who | Answer |
 |---|---|---|
@@ -270,7 +286,7 @@ After each, the task's devices get it again with its `attachments`.
 
 ### Files to other people
 
-`/v1/files` is for a person's own devices. Someone else gets a file only after they say yes
+`/v1/files` is for a person's own devices (another's file is 404). Someone else gets a file only after they say yes
 (`welcome.team_capabilities.people_transfers`). Only people who share a space, or a board as a guest, may offer each
 other files; that is asked again at the yes and at the download. Everything about another's transfer is 404.
 

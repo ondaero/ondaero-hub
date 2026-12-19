@@ -12,6 +12,14 @@
 
 - Ondaero devices can read website vote totals for accessible roadmap lists and rank suggestions in Web.
 
+- **Security, self-hosted hubs:** the devices of different people no longer see one another. Before, someone invited to
+  the hub got the notes of everyone's devices and could send them commands (`reply`, `lock`). Commands, notes, presence,
+  media, files, the timer and the shared settings now stay with their person. Hub owners still list, rename and remove
+  every device (`GET /v1/devices` gives them `person_id`), but `welcome.devices` has only the person's own. To give
+  someone a file use `/v1/transfers`.
+- **Security, cloud hubs:** when an account's e-mail changes, the earlier address is told and can take the account back
+  for 7 days (`/v1/email-undo`): every device, API token and connected assistant is then signed out. Until then the code
+  that deletes the account goes to that earlier address.
 - Schema 22 adds an optional private suggestions inbox, owner-approved community ideas and anonymous roadmap votes.
 - Personal routines can share the next action and exchange acknowledged PC events with selected owner devices.
   This optional device channel is independent of board access, REST personal access tokens and MCP.

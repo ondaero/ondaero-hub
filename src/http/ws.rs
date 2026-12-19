@@ -141,6 +141,7 @@ async fn welcome(hub: &Arc<Hub>, device_id: &str) -> crate::db::Result<Option<Ve
         return Ok(None);
     };
     let mesh = hub.mesh_of(&device);
+    let managed = hub.managed_by(&device.user_id);
     let user = device.user_id.as_str();
     let person = tasks::Actor::person(user, true, "");
     let team = tasks::team_of(db, &person).await.map_err(db_error)?;
@@ -157,7 +158,7 @@ async fn welcome(hub: &Arc<Hub>, device_id: &str) -> crate::db::Result<Option<Ve
         hub.lock()
             .joins
             .values()
-            .filter(|pending| pending.status == Status::Pending && pending.until > now && pending.mesh == mesh)
+            .filter(|pending| pending.status == Status::Pending && pending.until > now && pending.mesh == managed)
             .map(|pending| pending.request())
             .collect()
     } else {
@@ -165,7 +166,7 @@ async fn welcome(hub: &Arc<Hub>, device_id: &str) -> crate::db::Result<Option<Ve
     };
     let mut asks = Vec::new();
     for request in waiting {
-        asks.push(hub.join_request(db, request, &mesh).await);
+        asks.push(hub.join_request(db, request, &managed).await);
     }
     let _turn = hub.mesh_turn(db, &mesh).await?;
     let _routine = hub.turn(&format!("routine:{user}")).await;

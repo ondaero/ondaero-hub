@@ -41,6 +41,7 @@ pub fn routes(cloud: bool) -> Router<AppState> {
             .route("/v1/guest", post(guest))
             .route("/v1/account/delete-code", post(account_delete_code))
             .route("/v1/account/delete", post(account_delete))
+            .route("/v1/email-undo", get(email_undo_page).post(email_undo))
     } else {
         routes
             .route("/v1/register", post(register))
@@ -465,11 +466,16 @@ async fn join(State(hub): State<AppState>, Address(address): Address, bytes: Byt
         Way::Code(Invite {
             grant: Grant::Asked(by),
             ..
-        }) => hub.mesh_of_id(&hub.lock(), by),
+        }) => {
+            let st = hub.lock();
+            st.devices
+                .get(by)
+                .map_or(Mesh::Hub, |device| hub.managed_by(&device.user_id))
+        }
         Way::Code(Invite {
             grant: Grant::Person(person),
             ..
-        }) => hub.mesh_of_person(person),
+        }) => hub.managed_by(person),
         _ => Mesh::Hub,
     };
     let now = Instant::now();
@@ -518,10 +524,10 @@ async fn join(State(hub): State<AppState>, Address(address): Address, bytes: Byt
             ..
         }) => {
             let st = hub.lock();
-            let mut asked = hub.send(&st, &mesh, &request, by, None, None);
+            let mut asked = hub.send(&st, &hub.mesh_of_id(&st, by), &request, by, None, None);
             for owner in hub.owners(&st, &mesh) {
                 if &owner != by {
-                    asked += hub.send(&st, &mesh, &request, &owner, None, None);
+                    asked += hub.send(&st, &hub.mesh_of_id(&st, &owner), &request, &owner, None, None);
                 }
             }
             tracing::info!("a device asks to join ({kind}), {asked} asked");
@@ -781,7 +787,7 @@ async fn join_answer(
         if pending.until < Instant::now()
             || pending.status != Status::Pending
             || pending.admitting
-            || pending.mesh != hub.mesh_of(&owner)
+            || pending.mesh != hub.managed_by(&owner.user_id)
         {
             return Err(missing());
         }
@@ -855,7 +861,7 @@ async fn join_answer(
         }
     }
     tracing::info!("a join was {}", if allow { "allowed" } else { "refused" });
-    let mesh = hub.mesh_of(&owner);
+    let mesh = hub.managed_by(&owner.user_id);
     let st = hub.lock();
     hub.to_owners(
         &st,
@@ -897,11 +903,16 @@ async fn routine_action(State(hub): State<AppState>, headers: HeaderMap, bytes: 
 async fn devices_list(State(hub): State<AppState>, headers: HeaderMap) -> Answer {
     let asking = authorized(&hub, &headers).await?;
     let st = hub.lock();
-    Ok(json(&json!({"devices": hub.device_list(&st, &hub.mesh_of(&asking))})))
+    let mesh = if asking.is_owner() {
+        hub.managed_by(&asking.user_id)
+    } else {
+        hub.mesh_of(&asking)
+    };
+    Ok(json(&json!({"devices": hub.device_list(&st, &mesh)})))
 }
 
-/// The device id in the path, if the asking device may change it: an owner any of its mesh, a member only itself.
-/// The asking device's mesh, in which the device must be (one of another mesh is not known here).
+/// The device id in the path, if the asking device may change it: an owner any it manages, a member only itself.
+/// Those the asking device manages, among which the device must be (another is not known here).
 async fn allowed_over(hub: &AppState, headers: &HeaderMap, device_id: &str) -> Result<Mesh, Failure> {
     let asking = authorized(hub, headers).await?;
     if !asking.is_owner() && asking.id != device_id {
@@ -910,14 +921,14 @@ async fn allowed_over(hub: &AppState, headers: &HeaderMap, device_id: &str) -> R
             "only an owner changes other devices",
         ));
     }
-    Ok(hub.mesh_of(&asking))
+    Ok(hub.managed_by(&asking.user_id))
 }
 
-/// Whether `device_id` is a device of `mesh`.
+/// Whether `device_id` is a device of `mesh` (`Mesh::Hub`: any).
 fn in_mesh(hub: &AppState, st: &crate::hub::State, mesh: &Mesh, device_id: &str) -> bool {
     st.devices
         .get(device_id)
-        .is_some_and(|device| hub.mesh_of(device) == *mesh)
+        .is_some_and(|device| *mesh == Mesh::Hub || hub.mesh_of(device) == *mesh)
 }
 
 async fn device_rename(
@@ -1235,7 +1246,7 @@ async fn email_signin(
             "this account has as many devices as it may: remove one in Settings, Devices",
         ));
     }
-    let mesh = hub.mesh_of_person(&person);
+    let mesh = hub.managed_by(&person);
     let recovery_ms = crate::hub::logged(crate::hub::recovery_since(db, &person).await);
     let recovered = !cloud.email_code_only
         && py::truthy_of(&data, "recover")
@@ -1491,18 +1502,113 @@ async fn invite_claim(
     Ok(json(&json!({"space_id": space, "joined": joined})))
 }
 
-/// A cloud account's own deletion, step one (a device of it asks): a code to the account's address, purpose
-/// `delete`.
+/// The link an account's earlier mailbox was sent (`Hub::email_changed`): a page with one button. Opening it changes
+/// nothing, as mail filters open links too.
+async fn email_undo_page(State(hub): State<AppState>, uri: Uri) -> Answer {
+    let asked = query(&uri);
+    let token = asked.get("t").map_or("", String::as_str);
+    let ru = asked.get("lang").is_some_and(|lang| lang == "ru");
+    let known = crate::hub::email_undo_of(&mut hub.db().await?, token).await?.is_some();
+    if !known {
+        return Ok(undo_result(crate::hub::EmailUndo::Unknown, ru));
+    }
+    let (title, text, button) = if ru {
+        (
+            "Вернуть аккаунт Ondaero",
+            "Прежний адрес снова станет почтой аккаунта, а все устройства и подключённые приложения выйдут из него.",
+            "Вернуть аккаунт",
+        )
+    } else {
+        (
+            "Take back your Ondaero account",
+            "Your earlier address becomes the account's e-mail again, and every device and connected app is signed out.",
+            "Take the account back",
+        )
+    };
+    // The form posts to the address it is at, the link's token with it.
+    let form = format!("<p>{text}</p><form method=\"post\"><button>{button}</button></form>");
+    Ok(undo_page(StatusCode::OK, title, &form, ru))
+}
+
+async fn email_undo(State(hub): State<AppState>, uri: Uri) -> Answer {
+    let asked = query(&uri);
+    let token = asked.get("t").map_or("", String::as_str);
+    let ru = asked.get("lang").is_some_and(|lang| lang == "ru");
+    let went = hub.email_undo(&mut hub.db().await?, token).await?;
+    Ok(undo_result(went, ru))
+}
+
+fn undo_result(went: crate::hub::EmailUndo, ru: bool) -> axum::response::Response {
+    use crate::hub::EmailUndo;
+    let (status, title, text) = match (went, ru) {
+        (EmailUndo::Done, false) => (
+            StatusCode::OK,
+            "The account is yours again",
+            "Open Ondaero and sign in with this e-mail: a code will be sent to it.",
+        ),
+        (EmailUndo::Done, true) => (
+            StatusCode::OK,
+            "Аккаунт снова ваш",
+            "Откройте Ondaero и войдите с этой почтой: на неё придёт код.",
+        ),
+        (EmailUndo::Unknown, false) => (
+            StatusCode::NOT_FOUND,
+            "This link no longer works",
+            "It was used already or is older than 7 days.",
+        ),
+        (EmailUndo::Unknown, true) => (
+            StatusCode::NOT_FOUND,
+            "Ссылка больше не действует",
+            "Её уже использовали, или прошло больше 7 дней.",
+        ),
+        (EmailUndo::Taken, false) => (
+            StatusCode::CONFLICT,
+            "This e-mail has another account now",
+            "Delete that account in Ondaero (or change its e-mail), then open this link again.",
+        ),
+        (EmailUndo::Taken, true) => (
+            StatusCode::CONFLICT,
+            "На этой почте уже другой аккаунт",
+            "Удалите его в Ondaero или смените ему почту, затем откройте эту ссылку ещё раз.",
+        ),
+    };
+    undo_page(status, title, &format!("<p>{text}</p>"), ru)
+}
+
+/// A small page of the hub's own (`inner` is ours, never what someone wrote).
+fn undo_page(status: StatusCode, title: &str, inner: &str, ru: bool) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let lang = if ru { "ru" } else { "en" };
+    let html = format!(
+        "<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" \
+         content=\"width=device-width,initial-scale=1\"><title>{title}</title><style>\
+         body{{font:16px/1.5 system-ui,sans-serif;max-width:30rem;margin:3rem auto;padding:0 1rem;color:#222}}\
+         button{{font:inherit;padding:.5rem 1rem}}\
+         @media(prefers-color-scheme:dark){{body{{background:#111;color:#eee}}}}\
+         </style></head><body><h1>{title}</h1>{inner}</body></html>"
+    );
+    let headers = [
+        (
+            "content-security-policy",
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+        ),
+        ("x-frame-options", "DENY"),
+        ("cache-control", "no-store"),
+        ("referrer-policy", "no-referrer"),
+        ("x-robots-tag", "noindex"),
+    ];
+    (status, headers, axum::response::Html(html)).into_response()
+}
+
+/// A cloud account's own deletion, step one (a device of it asks): a code to the account's address
+/// (`hub::deletion_address`), purpose `delete`.
 async fn account_delete_code(State(hub): State<AppState>, headers: HeaderMap) -> Answer {
     let device = authorized(&hub, &headers).await?;
     if !hub.is_cloud() {
         return Err(Failure::status(StatusCode::NOT_FOUND));
     }
     let mut db = hub.db().await?;
-    let me = tasks::me_wire(&mut db, &device.user_id)
-        .await
-        .map_err(crate::hub::db_error)?;
-    let Some(address) = me["email"].as_str().map(str::to_string) else {
+    let Some(address) = crate::hub::deletion_address(&mut db, &device.user_id).await? else {
         return Err(Failure::coded(
             StatusCode::CONFLICT,
             "no_email",

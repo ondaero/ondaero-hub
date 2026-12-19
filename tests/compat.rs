@@ -322,6 +322,8 @@ async fn devices_sign_in_with_their_tokens_and_see_their_data() {
             .map(|device| {
                 let mut device = device.clone();
                 device.as_object_mut().unwrap().remove("online");
+                // Newer than the Python hub: whose it is, for the hub's owners.
+                device.as_object_mut().unwrap().remove("person_id");
                 device
             })
             .collect::<Vec<_>>()
