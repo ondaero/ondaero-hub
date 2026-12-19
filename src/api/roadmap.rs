@@ -40,6 +40,7 @@ pub fn routes() -> Router<Arc<Api>> {
         .route("/api/v1/roadmap/events", get(events))
         .route("/api/v1/roadmap/ideas", axum::routing::post(community::submit))
         .route("/api/v1/roadmap/votes", axum::routing::post(community::vote))
+        .route("/api/v1/lists/{id}/roadmap-votes", get(community::list_votes))
         .route("/api/v1/tasks/{id}/roadmap", get(manage).put(manage).delete(manage))
 }
 
@@ -274,10 +275,9 @@ fn topic(list: &str, title: &str) -> (&'static str, &'static str, &'static str) 
 
 type Rows = Vec<(Value, Option<i64>)>;
 
-async fn automatic_rows(api: &Api, space: &str) -> Result<Rows, Problem> {
+async fn roadmap_salt(api: &Api) -> Result<&String, Problem> {
     // Keep anonymous references stable across restarts and replicas without storing any task copy.
-    let salt = api
-        .roadmap
+    api.roadmap
         .salt
         .get_or_try_init(|| async {
             let mut db = api.hub.db().await?;
@@ -293,7 +293,15 @@ async fn automatic_rows(api: &Api, space: &str) -> Result<Rows, Problem> {
                 .map(str::to_owned)
                 .ok_or_else(missing)
         })
-        .await?;
+        .await
+}
+
+fn automatic_id(salt: &str, space: &str, task: &str) -> String {
+    digest(&format!("{salt}:{space}:{task}"))[..16].to_owned()
+}
+
+async fn automatic_rows(api: &Api, space: &str) -> Result<Rows, Problem> {
+    let salt = roadmap_salt(api).await?;
     let mut rows = api
         .hub
         .db()
@@ -320,11 +328,11 @@ async fn automatic_rows(api: &Api, space: &str) -> Result<Rows, Problem> {
                     })
                     .collect();
                 let name = titles::choose(&title, (en, ru), &platforms);
-                let id = digest(&format!("{salt}:{space}:{}", r.get::<_, String>(0)?));
+                let id = automatic_id(salt, space, &r.get::<_, String>(0)?);
                 let date = r.get::<_, i64>(3)?.max(0) / 86_400_000 * 86_400_000;
                 let stage = status(r.get::<_, i64>(4)? != 0, r.get(5)?, r.get(6)?);
                 Ok((
-                    json!({"id": &id[..16], "status":stage,
+                    json!({"id": id, "status":stage,
                 "area":area, "platforms":platforms, "updated_ms":date}),
                     r.get::<_, Option<i64>>(7)?,
                     name,

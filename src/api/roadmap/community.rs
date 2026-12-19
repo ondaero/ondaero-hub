@@ -133,6 +133,78 @@ fn totals(row: &crate::db::Row) -> crate::db::Result<Value> {
 const COUNTS: &str = "SELECT COUNT(CASE WHEN choice=1 THEN 1 END), COUNT(CASE WHEN choice=-1 THEN 1 END),
     MAX(CASE WHEN voter=? THEN choice END)";
 
+/// Device-only. Resolve the task association here, never in the anonymous feed.
+/// An unpublished submission is null, distinct from an approved card with no votes.
+pub(super) async fn list_votes(
+    State(api): Shared,
+    headers: HeaderMap,
+    super::Path(list): super::Path<String>,
+) -> Answer {
+    let who = super::actor(&api, &headers, super::Door::Rest).await?;
+    super::agents::own_app(&who).map_err(fail(&api))?;
+    let (ideas, board) = inbox(&api)?;
+    let community = list == board;
+    let (space, name) = if community {
+        (ideas, SPACE)
+    } else {
+        (super::source(&api)?, super::SPACE)
+    };
+    let salt = super::roadmap_salt(&api).await?;
+    let mut db = api.hub.db().await?;
+    let rows = db
+        .query_map(
+            "SELECT t.id,i.task_id,c.public_id FROM lists l JOIN spaces s ON s.id=l.space_id
+         JOIN list_access a ON a.list_id=l.id
+         LEFT JOIN tasks t ON t.list_id=l.id AND t.space_id=s.id AND t.deleted=0
+         LEFT JOIN roadmap_ideas i ON i.task_id=t.id
+         LEFT JOIN roadmap_cards c ON c.task_id=t.id AND c.list_id=l.id AND c.space_id=s.id
+         WHERE l.id=? AND l.deleted=0 AND s.id=? AND s.name=? AND a.user_id=?",
+            [&list, space, name, &who.eyes],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?.is_some(),
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .await?;
+    if rows.is_empty() {
+        return Err(missing());
+    }
+    let counts: HashMap<String, Value> = db
+        .query_map(
+            "SELECT card_id, COUNT(CASE WHEN choice=1 THEN 1 END), COUNT(CASE WHEN choice=-1 THEN 1 END)
+         FROM roadmap_votes GROUP BY card_id",
+            (),
+            |r| Ok((r.get(0)?, json!({"up":r.get::<_,i64>(1)?,"down":r.get::<_,i64>(2)?}))),
+        )
+        .await?
+        .into_iter()
+        .collect();
+    let mut votes = serde_json::Map::new();
+    for (task, submitted, approved) in rows {
+        let Some(task) = task else { continue };
+        if submitted != community {
+            continue;
+        }
+        let id = if community {
+            approved
+        } else {
+            Some(super::automatic_id(salt, space, &task))
+        };
+        let value = id.map_or(Value::Null, |id| {
+            counts.get(&id).cloned().unwrap_or_else(|| json!({"up":0,"down":0}))
+        });
+        votes.insert(task, value);
+    }
+    let mut response = reply(StatusCode::OK, &json!({"community":community,"votes":votes}));
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    Ok(response)
+}
+
 pub(super) async fn decorate(api: &Api, page: &mut Value, first: bool, voter: Option<String>) -> Result<(), Problem> {
     let Ok((space, list)) = inbox(api) else { return Ok(()) };
     if first {

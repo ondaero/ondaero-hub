@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Ondaero devices can read website vote totals for accessible roadmap lists and rank suggestions in Web.
+
 - Schema 22 adds an optional private suggestions inbox, owner-approved community ideas and anonymous roadmap votes.
 - Personal routines can share the next action and exchange acknowledged PC events with selected owner devices.
   This optional device channel is independent of board access, REST personal access tokens and MCP.

@@ -417,6 +417,8 @@ const TITLES: &[(&str, Pair, Pair)] = &[
     ("публичн описан задач", ("Roadmap task summaries", "Пояснения к задачам дорожной карты"),
         ("Each card explains what the work aims to change and why it matters.", "Короткое пояснение в карточке помогает понять цель работы и её пользу.")),
 
+    ("голос карточк сортировк предложен", ("Website votes in Ondaero", "Голоса с сайта в Ondaero"),
+        ("Show likes and dislikes in tasks and sort suggestions by likes.", "Показать в задачах лайки и дизлайки с сайта и сортировать предложения по числу лайков.")),
     ("модерац предложен голосован", ("Community ideas and voting", "Идеи сообщества и голосование"),
         ("Let visitors submit suggestions for review and vote on public cards.", "Принимать предложения на проверку и дать посетителям возможность голосовать за и против.")),
     // Common combinations and broader subjects

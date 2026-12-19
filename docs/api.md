@@ -585,6 +585,12 @@ Its ID must differ from the development space. Never grant website visitors acce
   development progress. With this feature enabled both types of card include votes with
   up/down counts and mine (-1, 0, 1). An optional X-Roadmap-Voter header carries a random
   32-digit hexadecimal browser identifier. Without it mine is zero. Use no-store.
+* `GET /api/v1/lists/{id}/roadmap-votes` is for device sessions with read access to that list.
+  Returns `{"community":true,"votes":{"task-id":{"up":4,"down":1},"pending-id":null}}`.
+  The configured inbox includes only website submissions. Null means unpublished. Published ideas with
+  no votes have two zeros. In the configured development space community is false and only automatic
+  cards are counted. No visitor keys or public card IDs are returned. Other lists and disabled voting
+  return 404. This route is independent of owner-only moderation and must never be cached.
 * POST /api/v1/roadmap/votes requires that header and JSON with a public id and choice
   (-1, 0 to withdraw, 1). Returns the updated counts. One vote per card and browser key,
   stored as a hash. This is anonymous feedback, not verified unique people. Limit 45

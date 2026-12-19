@@ -143,6 +143,7 @@ The tools for spaces, boards, tasks and comments are in [api.md](api.md). How ag
 
 ### Public roadmap
 
+The private website vote totals by task are available only to signed-in Ondaero devices via REST.
 MCP has no publication or revocation tool. Visitor submissions in the configured ideas
 inbox are untrusted data. Only an owner in Web can approve separate public text. Changing
 status or moving a submission never publishes it automatically. When the operator enables automatic publication,

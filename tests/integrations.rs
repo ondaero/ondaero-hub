@@ -2500,7 +2500,24 @@ async fn roadmap_community_moderation_and_votes() {
         404
     );
     let copy = json!({"title":"Public idea","description":"Reviewed text","area":"cloud","platforms":[]});
-    let (_, foreign) = person(&hub, "other@example.test").await;
+    let (reader, foreign) = person(&hub, "other@example.test").await;
+    let stats = "/api/v1/lists/inbox/roadmap-votes";
+    let dev_stats = format!("/api/v1/lists/{list}/roadmap-votes");
+    assert_eq!(c.get(stats, None).await.status, 401);
+    assert_eq!(c.get(stats, Some(&foreign)).await.status, 404);
+    assert_eq!(c.get(&dev_stats, Some(&foreign)).await.status, 404);
+    hub.db()
+        .await
+        .execute(
+            "INSERT INTO space_members(space_id,user_id,role) VALUES('ideas-space',?,'viewer')",
+            [&reader],
+        )
+        .await
+        .unwrap();
+    let hidden = json!({"community":true, "votes":{(id):null}});
+    assert_eq!(c.get(stats, Some(&foreign)).await.json(), hidden);
+    assert_eq!(c.get(&dev_stats, Some(&foreign)).await.status, 404);
+    assert_eq!(c.get(stats, Some(&device)).await.json(), hidden);
     assert_eq!(rest(&c, "PUT", &manage, &foreign, copy.clone()).await.status, 404);
     assert_eq!(
         rest(
@@ -2529,6 +2546,10 @@ async fn roadmap_community_moderation_and_votes() {
     );
     assert_eq!(c.get(&manage, Some(&device)).await.json()["idea"], true);
     ok(&c, "PUT", &manage, &device, copy).await;
+    assert_eq!(
+        c.get(stats, Some(&device)).await.json(),
+        json!({"community":true,"votes":{(id):{"up":0,"down":0}}})
+    );
     let approved = c.get(path, None).await;
     assert!(!approved.text().contains("SECRET"));
     assert!(!approved.text().contains(id));
@@ -2543,6 +2564,15 @@ async fn roadmap_community_moderation_and_votes() {
             assert_eq!(up.json(), json!({"up":1,"down":0,"mine":1}));
         }
         assert_eq!(c.send_with("POST", votes, &other, vote(1)).await.json()["up"], 2);
+        let (endpoint, task_id) = if target == &data["ideas"][0]["id"] {
+            (stats, id)
+        } else {
+            (dev_stats.as_str(), &dev)
+        };
+        assert_eq!(
+            c.get(endpoint, Some(&device)).await.json()["votes"][task_id],
+            json!({"up":2,"down":0})
+        );
         assert_eq!(
             c.send_with("POST", votes, &visitor, vote(-1)).await.json(),
             json!({"up":1,"down":1,"mine":-1})
@@ -2552,6 +2582,14 @@ async fn roadmap_community_moderation_and_votes() {
             json!({"up":0,"down":1,"mine":0})
         );
     }
+    assert_eq!(
+        c.get(stats, Some(&device)).await.json(),
+        json!({"community":true,"votes":{(id):{"up":0,"down":1}}})
+    );
+    assert_eq!(
+        c.get(stats, Some(&foreign)).await.json(),
+        c.get(stats, Some(&device)).await.json()
+    );
     assert_eq!(c.get(path, None).await.json()["ideas"][0]["votes"]["mine"], 0);
     assert_eq!(
         c.send_with("GET", path, &visitor, None).await.json()["cards"][0]["votes"]["mine"],
@@ -2570,7 +2608,12 @@ async fn roadmap_community_moderation_and_votes() {
         .status,
         404
     );
+    assert_eq!(c.get(stats, Some(&device)).await.json(), hidden);
     db_move_idea(&hub, &list, id).await;
+    assert_eq!(
+        c.get(&dev_stats, Some(&device)).await.json(),
+        json!({"community":false,"votes":{(dev):{"up":0,"down":1}}})
+    );
     assert_eq!(c.get(path, None).await.json()["total"], 1);
     hub.db()
         .await
