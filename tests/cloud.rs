@@ -437,8 +437,16 @@ async fn a_self_hosted_hub_still_shares_its_mesh() {
     assert!(welcome["devices"].to_string().contains(&world.a.devices[0]));
     let (mut a1, _) = client.connect_ws(&world.a.tokens[0]).await;
     act(&mut a1, &world.b.devices).await;
-    let got = b1.drain(800).await;
-    for kind in ["event", "command", "media", "settings", "timer", "device"] {
+    let kinds = ["event", "command", "media", "settings", "timer", "device"];
+    let mut got = b1.drain(800).await;
+    // On a busy computer they take longer.
+    for _ in 0..20 {
+        if kinds.iter().all(|kind| got.iter().any(|message| message["t"] == *kind)) {
+            break;
+        }
+        got.extend(b1.drain(500).await);
+    }
+    for kind in kinds {
         assert!(got.iter().any(|message| message["t"] == kind), "B lacks {kind}");
     }
     assert!(got.iter().any(|message| message.to_string().contains(SECRET)));

@@ -1,7 +1,7 @@
 # Deployment
 
-The Compose files were written without Docker at hand: their YAML and references were checked, and CI (`deploy` in
-`.github/workflows/ci.yml`) starts them, restores a backup and stops the database. **Let CI pass before using them.**
+CI (`deploy` in `.github/workflows/ci.yml`) starts the cloud's Compose file, checks the database roles, restores a
+backup and stops the database. Not tried there: a real name with its certificate, mail, and a server under load.
 
 ## Self-hosted
 
@@ -76,7 +76,7 @@ only shown**: add a contact point in Grafana, or nobody hears of them.
 
 ```sh
 cargo test                                                    # SQLite
-docker compose -f deploy/test/compose.yaml up -d --wait       # PostgreSQL 17 and MinIO
+docker compose -f deploy/test/compose.yaml up -d --wait       # PostgreSQL 17 and an S3 service
 ONDAERO_TEST_POSTGRES=postgres://postgres:test@127.0.0.1:54317/postgres ONDAERO_TEST_S3=http://127.0.0.1:54900 cargo test
 ```
 

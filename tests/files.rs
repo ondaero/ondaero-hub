@@ -2,7 +2,7 @@
 //! The hub's files in an S3 bucket: kept, given back (in ranges too) only to who may have them, removed, moved there
 //! from the data folder, and what happens while the service is away. The service is a small one here that checks each
 //! request's signature and SHA-256 itself; with `ONDAERO_TEST_S3` (an address of one with the bucket `ondaero-test`
-//! and the keys below, as MinIO in CI) the first test runs against that too.
+//! and the keys below, as SeaweedFS in CI) the first test runs against that too.
 
 mod common;
 

@@ -13,9 +13,22 @@ services:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
       interval: 2s
       retries: 30
-  minio:
-    image: minio/minio:RELEASE.2025-04-22T22-12-26Z
-    entrypoint: ["/bin/sh", "-c", "mkdir -p /data/ondaero-test && exec minio server /data"]
-    environment: { MINIO_ROOT_USER: ondaero-test, MINIO_ROOT_PASSWORD: ondaero-test-secret }
-    ports: ["127.0.0.1:54900:9000"]
+  s3:
+    image: chrislusf/seaweedfs:4.58
+    command: [server, -dir=/data, -ip.bind=0.0.0.0, -s3, -s3.config=/etc/s3.json]
+    configs: [{ source: s3, target: /etc/s3.json }]
+    ports: ["127.0.0.1:54900:8333"]
     tmpfs: [/data]
+    healthcheck:
+      # Ready once the tests' bucket is there; made here the first time.
+      test:
+        - CMD-SHELL
+        - echo s3.bucket.list | weed shell | grep -q ondaero-test || { echo s3.bucket.create -name ondaero-test | weed shell; false; }
+      interval: 3s
+      timeout: 20s
+      retries: 30
+configs:
+  s3:
+    content: |
+      {"identities": [{"name": "test", "actions": ["Admin", "Read", "Write", "List", "Tagging"],
+        "credentials": [{"accessKey": "ondaero-test", "secretKey": "ondaero-test-secret"}]}]}

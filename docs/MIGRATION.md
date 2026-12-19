@@ -46,7 +46,7 @@ Nothing here has been done. Each step that changes production waits for the owne
 
 | # | Step | If it goes wrong |
 |---|---|---|
-| 1 | Merge this branch with production's; CI green | nothing has changed |
+| 1 | Bring in what production runs and this version lacks: 448cfa1 (a device that signs in again is the same one). CI green | nothing has changed |
 | 2 | Staging from a copy of production's database: import, then every client signs in with its existing token | delete staging |
 | 3 | Update production **still on SQLite**: set `ONDAERO_HUB_DATABASE_BACKEND=sqlite` first, or the new version does not start. The schema goes from 16 to 17 | put back the volume's copy made before |
 | 4 | Watch it for a few days: errors, memory, mail | as 3 |
@@ -56,6 +56,9 @@ Nothing here has been done. Each step that changes production waits for the owne
 | 8 | `import-sqlite`; keep its report | start the hub on SQLite, nothing was written elsewhere |
 | 9 | Start with `postgres`; check `/healthz`, a sign-in, one task from a phone to a computer, a file, a reminder, MCP | `export-sqlite`, start on SQLite |
 | 10 | Watch for a week with the dashboard; keep `sync.db` and its copy at least 30 days | `export-sqlite`, start on SQLite |
+
+Without step 1 an update would take that feature away from production, and `import-sqlite` would refuse its file: it has
+a column, `devices.install`, that this version's PostgreSQL schema does not.
 
 In step 7 no second copy of the hub may run on the SQLite file. On the hosting platform production uses, `restart`,
 `healthcheck`, `ports` and `${…}` are not allowed in a Compose file: there PostgreSQL is one more service without
