@@ -1,6 +1,7 @@
-.git
-.venv
-target
-tests
-compat
-data
+**
+!Cargo.toml
+!Cargo.lock
+!src/*.rs
+!src/**/*.rs
+!src/api/openapi.json
+!src/mail-logo.png
