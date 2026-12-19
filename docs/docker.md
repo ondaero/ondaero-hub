@@ -6,11 +6,15 @@ Compose file with the same binary.
 
 ## New self-hosted installation
 
-After the first stable publication, save [compose.yaml](../compose.yaml) in a dedicated directory.
+Save [compose.yaml](../compose.yaml) in a new, empty directory. This example uses the development
+build from [Docker Hub](https://hub.docker.com/r/jokertrup/ondaero-hub). To use
+[GHCR](https://github.com/ondaero/ondaero-hub/pkgs/container/ondaero-hub), substitute
+`ghcr.io/ondaero/ondaero-hub:develop` in the second command.
 Use the same directory and Compose project name for subsequent commands so the volume stays the same.
 
 ```sh
 curl -fSsL https://raw.githubusercontent.com/ondaero/ondaero-hub/main/compose.yaml -o compose.yaml
+echo 'HUB_IMAGE=docker.io/jokertrup/ondaero-hub:develop' > .env
 docker compose up -d --wait
 docker compose logs hub
 ```
@@ -30,7 +34,8 @@ the existing certificate before reconnecting devices. Never start two hubs again
 
 ## Select an image
 
-The default is `docker.io/jokertrup/ondaero-hub:latest`. For GHCR, put
+After the first stable release, remove the development override to use the Compose default
+`docker.io/jokertrup/ondaero-hub:latest`. For a stable image from GHCR, put
 `HUB_IMAGE=ghcr.io/ondaero/ondaero-hub:latest` in `.env`. Use the full version tag or
 `HUB_IMAGE=docker.io/jokertrup/ondaero-hub@sha256:…` with the verified **index** digest to pin
 a deployment. Check registry visibility and [verify the signature](container-releases.md) first.
