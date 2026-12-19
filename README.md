@@ -8,11 +8,16 @@ one static program with nothing to install beside it.
 
 ## Install with Docker
 
-For a **new** Linux installation (Intel/AMD or 64-bit ARM), once the first stable image is available,
-run this in an empty directory with Docker Engine and Compose v2:
+Images for Linux (Intel/AMD and 64-bit ARM) are public on
+[Docker Hub](https://hub.docker.com/r/jokertrup/ondaero-hub) and
+[GitHub Container Registry](https://github.com/ondaero/ondaero-hub/pkgs/container/ondaero-hub).
+The `develop` tag follows main. Compose defaults to `latest`, which requires a stable release.
+To try the **development build** in a new, empty directory with Docker Engine and Compose v2:
 
 ```sh
-curl -fSsL https://raw.githubusercontent.com/ondaero/ondaero-hub/main/compose.yaml -o compose.yaml && docker compose up -d --wait
+curl -fSsL https://raw.githubusercontent.com/ondaero/ondaero-hub/main/compose.yaml -o compose.yaml &&
+  echo 'HUB_IMAGE=docker.io/jokertrup/ondaero-hub:develop' > .env &&
+  docker compose up -d --wait
 ```
 
 Then open Ondaero on your computer → **Set up a new hub** → enter the setup code from `docker compose logs hub`:
@@ -32,7 +37,7 @@ old Compose file?** Back up the entire `./data` folder and set `HUB_DATA=./data`
 the new configuration. Otherwise Compose creates an empty volume and the hub gets a new identity.
 
 See [Docker installation, local build, backups and updates](docs/docker.md) and
-[release and registry setup](docs/container-releases.md). Before the first published image, build from a checkout:
+[release and registry setup](docs/container-releases.md). To build from a checkout:
 
 ```sh
 docker build -t ondaero-hub:local .

@@ -14,8 +14,8 @@
    supports them. Leave rolling aliases mutable. Registry tag updates across services are not atomic.
 4. Only after owner approval, enable public visibility in both registries and set the Actions
    variable `PUBLIC_IMAGES=true`. GHCR visibility may require a manual change after the first
-   package creation. Run Docker Publish on main again to exercise anonymous pulls. Add registry
-   page links to the README only once the pages and pulls have been verified.
+   package creation. If the organization restricts public packages, coordinate the visibility
+   change with its owner. Retry failed anonymous pull jobs on the original run.
 
 ## Triggers and checks
 
