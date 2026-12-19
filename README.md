@@ -8,10 +8,11 @@ one static program with nothing to install beside it.
 
 ## Install with Docker
 
-One command starts it:
+For a **new** Linux installation (Intel/AMD or 64-bit ARM), once the first stable image is available,
+run this in an empty directory with Docker Engine and Compose v2:
 
 ```sh
-git clone https://github.com/ondaero/ondaero-hub && cd ondaero-hub && docker compose up -d
+curl -fSsL https://raw.githubusercontent.com/ondaero/ondaero-hub/main/compose.yaml -o compose.yaml && docker compose up -d --wait
 ```
 
 Then open Ondaero on your computer → **Set up a new hub** → enter the setup code from `docker compose logs hub`:
@@ -22,11 +23,21 @@ Setup code for Ondaero: ABCD-EFGH-JKLM (valid 24 h). In the Ondaero app choose S
 
 Ondaero finds the hub on your network, or you enter its address. Give your name, an e-mail if you like, and a name for
 the hub. The code works once, for 24 hours; if it runs out before you use it, the hub makes a new one and logs it
-again (it is also in `./data/first-code.txt`). Every next device signs in with a code from a device you already
+again (it is also in `/data/first-code.txt` inside the container). Every next device signs in with a code from a device you already
 have (you confirm it there), with a code by e-mail if the hub has mail set up, or with an invitation for a new
 person.
 
-The data (devices, tasks, the hub's certificate) is kept in `./data`. Back that folder up.
+The named volume mounted at `/data` holds SQLite, files and the hub's certificate. **Upgrading from the
+old Compose file?** Back up the entire `./data` folder and set `HUB_DATA=./data` in `.env` before starting
+the new configuration. Otherwise Compose creates an empty volume and the hub gets a new identity.
+
+See [Docker installation, local build, backups and updates](docs/docker.md) and
+[release and registry setup](docs/container-releases.md). Before the first published image, build from a checkout:
+
+```sh
+docker build -t ondaero-hub:local .
+HUB_IMAGE=ondaero-hub:local docker compose up -d --wait
+```
 
 ## Install without Docker
 
@@ -122,6 +133,9 @@ All optional, as environment variables:
 `ISLE_HUB_*`, the names from before Ondaero, still work. The SMTP and assistant settings are read only under `ONDAERO_HUB_*`.
 
 ### A cloud hub
+
+See [Cloud Compose and HTTPS](docs/cloud.md). Cloud and self-hosted use the same image and SQLite.
+PostgreSQL 17 and external object storage are not implemented.
 
 `ONDAERO_HUB_MODE=cloud` runs the hub as a public service: accounts by e-mail, each seeing only its own devices
 and spaces ([docs/protocol.md](docs/protocol.md#a-cloud-hub)). It is meant for a hosting platform: plain HTTP on

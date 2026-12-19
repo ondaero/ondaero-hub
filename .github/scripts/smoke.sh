@@ -8,6 +8,7 @@ cloud=(docker compose -p test-cloud -f compose.cloud.yaml)
 cleanup() {
   "${home[@]}" down -v
   "${cloud[@]}" down -v
+  sudo chown -R "$(id -u):$(id -g)" "$tmp"
   rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -41,7 +42,6 @@ PY
 cp tests/fixtures/sync-old.db "$tmp/sync.db"
 sudo chown -R 10001:10001 "$tmp"
 docker run --rm -v "$tmp:/data" "$HUB_IMAGE" devices | jq -e '.devices | length > 0' >/dev/null
-sudo chown -R "$(id -u):$(id -g)" "$tmp"
 "${cloud[@]}" up --wait --wait-timeout 60 --pull never
 test "$(curl -fsS http://127.0.0.1:8080/healthz)" = ok
 curl -fsS http://127.0.0.1:8080/v1/info | jq -e '.cloud and (.setup == false)'

@@ -57,6 +57,8 @@ jobs:
         with:
           context: .
           platforms: linux/${{ matrix.arch }}
+          # BuildKit derives in-toto subjects from the image name, even for local OCI output.
+          tags: docker.io/ondaero/ondaero-hub:${{ steps.meta.outputs.version }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=oci,dest=${{ matrix.arch }},tar=false
           cache-from: type=gha,scope=hub-${{ matrix.arch }}
@@ -73,7 +75,9 @@ jobs:
         with:
           version: v0.77.0
       - name: Scan the runtime and image layers
-        run: trivy image --image-src docker --scanners vuln,secret --severity HIGH,CRITICAL --exit-code 1 ondaero-hub:test
+        run: |
+          trivy image --image-src docker --scanners vuln --severity HIGH,CRITICAL --exit-code 1 ondaero-hub:test
+          trivy image --image-src docker --scanners secret --exit-code 1 ondaero-hub:test
       - run: bash .github/scripts/smoke.sh ondaero-hub:test
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

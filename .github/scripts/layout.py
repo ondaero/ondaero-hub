@@ -48,7 +48,8 @@ def validate(root, arch):
             if desc == evidence:
                 statement = json.loads(data)
                 check(any(s["digest"].get("sha256") == image["digest"][7:]
-                          for s in statement["subject"]), "wrong attestation subject")
+                          for s in statement["subject"]),
+                      f"wrong subject for {statement['predicateType']}: {statement['subject']}")
                 check(statement["predicate"], "empty predicate")
                 kinds.add(statement["predicateType"])
     check("https://spdx.dev/Document" in kinds, f"missing SPDX SBOM: {kinds}")
