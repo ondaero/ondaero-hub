@@ -6,7 +6,8 @@ services:
   postgres:
     image: postgres:17
     environment: { POSTGRES_PASSWORD: test }
-    command: [postgres, -c, max_connections=400, -c, fsync=off]
+    # A test ends by dropping its database, which waits for a connection of its own that had not said its password yet.
+    command: [postgres, -c, max_connections=400, -c, fsync=off, -c, authentication_timeout=2s]
     ports: ["127.0.0.1:54317:5432"]
     tmpfs: [/var/lib/postgresql/data]
     healthcheck:
