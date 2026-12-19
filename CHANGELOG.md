@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Approved suggestions now follow their board stage and retain their votes throughout development.
+
 - Ondaero devices can read website vote totals for accessible roadmap lists and rank suggestions in Web.
 
 - Schema 22 adds an optional private suggestions inbox, owner-approved community ideas and anonymous roadmap votes.

@@ -2453,6 +2453,99 @@ async fn roadmap_fixture(automatic: bool, ideas: bool) -> (TestHub, String, Stri
 }
 
 #[tokio::test]
+async fn roadmap_idea_follows_its_column_without_losing_votes() {
+    let (hub, device, _) = roadmap_fixture(true, true).await;
+    let c = hub.client();
+    let path = "/api/v1/roadmap";
+    let visitor = [
+        ("Content-Type".into(), "application/json".into()),
+        ("X-Roadmap-Voter".into(), "a".repeat(32)),
+    ];
+    let other = [visitor[0].clone(), ("X-Roadmap-Voter".into(), "b".repeat(32))];
+    let send = |v: Value| Some(v.to_string().into_bytes());
+    let cols = json!([{"id":"in","name":"Входящие"},{"id":"dev","name":"В разработке"},
+        {"id":"qa","name":"Тестирование"},{"id":"end","name":"Завершено"},{"id":"secret","name":"SECRET"}]);
+    hub.db()
+        .await
+        .execute("UPDATE lists SET columns=? WHERE id='inbox'", [cols.to_string()])
+        .await
+        .unwrap();
+    let idea = json!({"title":"Private request","description":"SECRET private note"});
+    assert_eq!(
+        c.send_with("POST", "/api/v1/roadmap/ideas", &visitor, send(idea))
+            .await
+            .status,
+        202
+    );
+    let id: String = hub
+        .db()
+        .await
+        .query_row("SELECT task_id FROM roadmap_ideas", (), |r| r.get(0))
+        .await
+        .unwrap();
+    let route = format!("/api/v1/tasks/{id}");
+    let manage = format!("{route}/roadmap");
+    let stats = "/api/v1/lists/inbox/roadmap-votes";
+    let stages = c.get(stats, Some(&device)).await.json()["idea_stages"].clone();
+    assert_eq!(
+        stages,
+        json!({"in":"approved","dev":"developing","qa":"testing","end":"released","secret":"approved"})
+    );
+    let change = |version: i64, column: &str| json!({"version":version,"column_id":column});
+    ok(&c, "PATCH", &route, &device, change(1, "dev")).await;
+    assert_eq!(c.get(path, None).await.json()["ideas"], json!([]));
+    ok(&c, "PATCH", &route, &device, change(2, "in")).await;
+    let copy = json!({"title":"Public idea","description":"Approved text","area":"cloud","platforms":[]});
+    ok(&c, "PUT", &manage, &device, copy).await;
+    let initial = c.get(path, None).await.json()["ideas"][0].clone();
+    assert_eq!(initial["status"], "approved");
+    for (headers, choice) in [(&visitor, 1), (&other, -1)] {
+        assert_eq!(
+            c.send_with(
+                "POST",
+                "/api/v1/roadmap/votes",
+                headers,
+                send(json!({"id":initial["id"],"choice":choice}))
+            )
+            .await
+            .status,
+            200
+        );
+    }
+    for (i, (column, status)) in [
+        ("dev", "developing"),
+        ("qa", "testing"),
+        ("end", "released"),
+        ("secret", "approved"),
+        ("dev", "developing"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ok(&c, "PATCH", &route, &device, change(i as i64 + 3, column)).await;
+        for (headers, choice) in [(&visitor, 1), (&other, -1)] {
+            let page = c.send_with("GET", path, headers, None).await.json();
+            assert_eq!(page["total"], 0);
+            assert_eq!(page["ideas"].as_array().unwrap().len(), 1);
+            let card = &page["ideas"][0];
+            assert_eq!(card["id"], initial["id"]);
+            assert_eq!(card["status"], status);
+            assert_eq!(card["votes"], json!({"up":1,"down":1,"mine":choice}));
+            assert!(!card.to_string().contains("SECRET"));
+        }
+    }
+    ok(&c, "POST", &format!("{route}/complete"), &device, Value::Null).await;
+    let completed = c.send_with("GET", path, &visitor, None).await.json();
+    assert_eq!(completed["ideas"][0]["status"], "released");
+    assert_eq!(completed["ideas"][0]["id"], initial["id"]);
+    assert_eq!(completed["ideas"][0]["votes"], json!({"up":1,"down":1,"mine":1}));
+    assert_eq!(
+        c.get(stats, Some(&device)).await.json()["votes"][&id],
+        json!({"up":1,"down":1})
+    );
+}
+
+#[tokio::test]
 async fn roadmap_community_moderation_and_votes() {
     let (hub, device, list) = roadmap_fixture(true, true).await;
     let c = hub.client();
@@ -2514,7 +2607,7 @@ async fn roadmap_community_moderation_and_votes() {
         )
         .await
         .unwrap();
-    let hidden = json!({"community":true, "votes":{(id):null}});
+    let hidden = json!({"community":true,"idea_stages":{}, "votes":{(id):null}});
     assert_eq!(c.get(stats, Some(&foreign)).await.json(), hidden);
     assert_eq!(c.get(&dev_stats, Some(&foreign)).await.status, 404);
     assert_eq!(c.get(stats, Some(&device)).await.json(), hidden);
@@ -2548,7 +2641,7 @@ async fn roadmap_community_moderation_and_votes() {
     ok(&c, "PUT", &manage, &device, copy).await;
     assert_eq!(
         c.get(stats, Some(&device)).await.json(),
-        json!({"community":true,"votes":{(id):{"up":0,"down":0}}})
+        json!({"community":true,"idea_stages":{},"votes":{(id):{"up":0,"down":0}}})
     );
     let approved = c.get(path, None).await;
     assert!(!approved.text().contains("SECRET"));
@@ -2584,7 +2677,7 @@ async fn roadmap_community_moderation_and_votes() {
     }
     assert_eq!(
         c.get(stats, Some(&device)).await.json(),
-        json!({"community":true,"votes":{(id):{"up":0,"down":1}}})
+        json!({"community":true,"idea_stages":{},"votes":{(id):{"up":0,"down":1}}})
     );
     assert_eq!(
         c.get(stats, Some(&foreign)).await.json(),

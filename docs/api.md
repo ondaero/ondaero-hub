@@ -582,11 +582,15 @@ Its ID must differ from the development space. Never grant website visitors acce
   moving to another board or deleting removes it. Submissions are excluded from automatic
   publication even if moved into the development space.
 * The first page of GET /api/v1/roadmap has a separate ideas array. Ideas never count as
-  development progress. With this feature enabled both types of card include votes with
+  development progress. An idea's status is approved, developing, testing or released. It follows
+  its column on the private board and completion overrides the column. Moving between columns
+  keeps the approved text, public id, vote totals and each visitor's choice. No internal column is exposed.
+  With this feature enabled both types of card include votes with
   up/down counts and mine (-1, 0, 1). An optional X-Roadmap-Voter header carries a random
   32-digit hexadecimal browser identifier. Without it mine is zero. Use no-store.
 * `GET /api/v1/lists/{id}/roadmap-votes` is for device sessions with read access to that list.
   Returns `{"community":true,"votes":{"task-id":{"up":4,"down":1},"pending-id":null}}`.
+  The configured inbox also includes idea_stages mapping its column ids to these public stages for Web.
   The configured inbox includes only website submissions. Null means unpublished. Published ideas with
   no votes have two zeros. In the configured development space community is false and only automatic
   cards are counted. No visitor keys or public card IDs are returned. Other lists and disabled voting

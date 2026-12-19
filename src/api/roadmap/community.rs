@@ -102,13 +102,27 @@ pub(super) fn visitor(headers: &HeaderMap) -> Option<String> {
         .map(|s| digest(&format!("roadmap-v1:{s}")))
 }
 
+// Public values are fixed. Never expose a private column label or id to website visitors.
+fn idea_stage(name: &str) -> &'static str {
+    match name.trim().to_lowercase().replace(['_', '-'], " ").as_str() {
+        "в разработке" | "в работе" | "в процессе" | "in development" | "in progress" | "doing" => {
+            "developing"
+        }
+        "тестирование" | "тесты" | "testing" | "test" | "qa" => "testing",
+        "завершено" | "готово" | "сделано" | "выполнено" | "done" | "released" => {
+            "released"
+        }
+        _ => "approved",
+    }
+}
+
 async fn published(api: &Api, space: &str, list: &str) -> Result<Vec<Value>, Problem> {
     Ok(api
         .hub
         .db()
         .await?
         .query_map(
-            "SELECT c.headline,c.description,c.platforms,c.area,c.public_id,c.updated_ms
+            "SELECT c.headline,c.description,c.platforms,c.area,c.public_id,c.updated_ms,t.done,t.column_id,l.columns
          FROM roadmap_cards c JOIN roadmap_ideas i ON i.task_id=c.task_id
          JOIN tasks t ON t.id=c.task_id AND t.list_id=c.list_id AND t.space_id=c.space_id
          JOIN lists l ON l.id=t.list_id AND l.space_id=t.space_id JOIN spaces s ON s.id=t.space_id
@@ -117,6 +131,17 @@ async fn published(api: &Api, space: &str, list: &str) -> Result<Vec<Value>, Pro
             [space, SPACE, list],
             |r| {
                 let mut card = super::fields(r)?;
+                let column = r.get::<_, Option<String>>(7)?;
+                let columns = tasks::columns_of_text(r.get(8)?);
+                let stage = if r.get::<_, i64>(6)? != 0 {
+                    "released"
+                } else {
+                    columns
+                        .iter()
+                        .find(|c| Some(&c.id) == column.as_ref())
+                        .map_or("approved", |c| idea_stage(&c.name))
+                };
+                card["status"] = json!(stage);
                 card["id"] = json!(r.get::<_, String>(4)?);
                 card["updated_ms"] = json!(r.get::<_, i64>(5)? / 86_400_000 * 86_400_000);
                 Ok(card)
@@ -153,7 +178,7 @@ pub(super) async fn list_votes(
     let mut db = api.hub.db().await?;
     let rows = db
         .query_map(
-            "SELECT t.id,i.task_id,c.public_id FROM lists l JOIN spaces s ON s.id=l.space_id
+            "SELECT t.id,i.task_id,c.public_id,l.columns FROM lists l JOIN spaces s ON s.id=l.space_id
          JOIN list_access a ON a.list_id=l.id
          LEFT JOIN tasks t ON t.list_id=l.id AND t.space_id=s.id AND t.deleted=0
          LEFT JOIN roadmap_ideas i ON i.task_id=t.id
@@ -165,12 +190,17 @@ pub(super) async fn list_votes(
                     r.get::<_, Option<String>>(0)?,
                     r.get::<_, Option<String>>(1)?.is_some(),
                     r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
                 ))
             },
         )
         .await?;
-    if rows.is_empty() {
-        return Err(missing());
+    let first = rows.first().ok_or_else(missing)?;
+    let mut result = json!({"community":community});
+    if community {
+        let columns = tasks::columns_of_text(first.3.clone());
+        let stages: HashMap<_, _> = columns.iter().map(|c| (&c.id, idea_stage(&c.name))).collect();
+        result["idea_stages"] = json!(stages);
     }
     let counts: HashMap<String, Value> = db
         .query_map(
@@ -183,7 +213,7 @@ pub(super) async fn list_votes(
         .into_iter()
         .collect();
     let mut votes = serde_json::Map::new();
-    for (task, submitted, approved) in rows {
+    for (task, submitted, approved, _) in rows {
         let Some(task) = task else { continue };
         if submitted != community {
             continue;
@@ -198,7 +228,8 @@ pub(super) async fn list_votes(
         });
         votes.insert(task, value);
     }
-    let mut response = reply(StatusCode::OK, &json!({"community":community,"votes":votes}));
+    result["votes"] = Value::Object(votes);
+    let mut response = reply(StatusCode::OK, &result);
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
