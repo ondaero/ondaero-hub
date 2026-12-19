@@ -4,25 +4,34 @@
 //! Each part is a `Router` of its own, merged in `router`; a dashboard and its API would be one more.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::body::{Body, Bytes, HttpBody};
+use axum::extract::{DefaultBodyLimit, MatchedPath, Request};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
+use http_body_util::BodyExt;
 use indexmap::IndexMap;
 use serde_json::Value;
 
 use crate::hub::Hub;
+use crate::metrics::metrics;
 use crate::py::{self, Object};
 
 mod attachments;
+pub(crate) mod contact;
 pub(crate) mod files;
 mod legacy;
+pub(crate) mod room;
+mod transfers;
 mod v1;
 mod ws;
 
-pub use files::{clean_every_hour, clean_files};
+pub use files::{FILES_TOTAL, clean_often, expire, sweep};
 
 /// A request body read as JSON is at most this big (as aiohttp's default).
 pub const BODY_MAX: usize = 1024 * 1024;
@@ -35,10 +44,92 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .merge(ws::routes())
         .merge(files::routes())
         .merge(attachments::routes())
+        .merge(transfers::routes())
         .merge(legacy::routes())
         .fallback(|| async { Failure::status(StatusCode::NOT_FOUND) })
         .layer(DefaultBodyLimit::max(BODY_MAX))
+        .layer(middleware::from_fn(watched))
         .with_state(hub)
+}
+
+/// Every request: timed, and carried through once begun. A client that goes away in the middle of a change would
+/// otherwise stop it between the database and the devices that should hear of it.
+pub async fn watched(request: Request, next: Next) -> Response {
+    let method = match *request.method() {
+        Method::GET => "GET",
+        Method::POST => "POST",
+        Method::PATCH => "PATCH",
+        Method::PUT => "PUT",
+        Method::DELETE => "DELETE",
+        _ => "other",
+    };
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("other".to_string(), |path| path.as_str().to_string());
+    let from = Instant::now();
+    let (parts, body) = request.into_parts();
+    let body = Shared(Arc::new(Mutex::new(body)));
+    let rest = Shared(Arc::clone(&body.0));
+    let response = tokio::spawn(next.run(Request::from_parts(parts, Body::new(body))))
+        .await
+        .unwrap_or_else(|_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR).into_response());
+    let status = response.status();
+    if !status.is_success() && !rest.is_end_stream() {
+        rest.read_out().await;
+    }
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        metrics().rate_limited.fetch_add(1, Ordering::Relaxed);
+    }
+    metrics().request(method, &route, status.as_u16(), from.elapsed());
+    response
+}
+
+/// A refused upload: how much of what is still coming is read before the answer, and for how long. A connection closed
+/// with bytes unread is reset, and the answer may be lost with it.
+const REST_MAX: usize = 2 * 1024 * 1024;
+const REST_FOR: Duration = Duration::from_secs(3);
+
+/// A request's body, still there after its handler dropped it.
+struct Shared(Arc<Mutex<Body>>);
+
+impl Shared {
+    async fn read_out(mut self) {
+        let mut read = 0;
+        let _ = tokio::time::timeout(REST_FOR, async {
+            while let Some(Ok(frame)) = self.frame().await {
+                read += frame.data_ref().map_or(0, Bytes::len);
+                if read > REST_MAX {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+
+    fn body(&self) -> std::sync::MutexGuard<'_, Body> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl HttpBody for Shared {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, axum::Error>>> {
+        std::pin::Pin::new(&mut *self.body()).poll_frame(context)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body().is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body().size_hint()
+    }
 }
 
 /// A cloud hub's device side, without a fallback (it is merged with the API's routes): no first-hub requests, no
@@ -49,6 +140,7 @@ pub fn cloud_routes(hub: Arc<Hub>) -> Router {
         .merge(ws::routes())
         .merge(files::routes())
         .merge(attachments::routes())
+        .merge(transfers::routes())
         .route("/healthz", axum::routing::get(healthz))
         .layer(DefaultBodyLimit::max(BODY_MAX))
         .with_state(hub)
@@ -56,10 +148,13 @@ pub fn cloud_routes(hub: Arc<Hub>) -> Router {
 
 /// `GET /healthz`: `ok` while the database answers; nothing else.
 pub(crate) async fn healthz(axum::extract::State(hub): axum::extract::State<AppState>) -> Answer {
-    let st = hub.lock();
-    st.store
-        .connection()
-        .query_row("SELECT 1", [], |row| row.get::<_, i64>(0))?;
+    hub.db()
+        .await?
+        .query_row("SELECT 1", (), |row| row.get::<_, i64>(0))
+        .await?;
+    if hub.stopping() {
+        return Err(Failure::status(StatusCode::SERVICE_UNAVAILABLE));
+    }
     Ok("ok".into_response())
 }
 
@@ -140,10 +235,14 @@ impl IntoResponse for Failure {
     }
 }
 
-impl From<rusqlite::Error> for Failure {
-    fn from(error: rusqlite::Error) -> Failure {
+impl From<crate::db::Error> for Failure {
+    fn from(error: crate::db::Error) -> Failure {
         tracing::error!("database: {error}");
-        Failure::status(StatusCode::INTERNAL_SERVER_ERROR)
+        Failure::status(if error.is_unavailable() {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
     }
 }
 
@@ -188,14 +287,15 @@ pub fn query(uri: &Uri) -> IndexMap<String, String> {
     values
 }
 
-/// The device whose token the request carries.
-pub fn device(hub: &Hub, headers: &HeaderMap) -> Option<crate::store::Device> {
+/// The device whose token the request carries. It is looked up on a database connection of its own, given back before
+/// anything else is done: an upload holds none while it comes in.
+pub async fn authorized(hub: &Hub, headers: &HeaderMap) -> Result<crate::store::Device, Failure> {
     let token = bearer(headers);
-    hub.device_of(&hub.lock(), &token)
-}
-
-pub fn authorized(hub: &Hub, headers: &HeaderMap) -> Result<crate::store::Device, Failure> {
-    device(hub, headers).ok_or(Failure::status(StatusCode::UNAUTHORIZED))
+    if token.is_empty() {
+        return Err(Failure::status(StatusCode::UNAUTHORIZED));
+    }
+    let device = hub.device_of(&mut hub.db().await?, &token).await?;
+    device.ok_or(Failure::status(StatusCode::UNAUTHORIZED))
 }
 
 /// The network address a request came from, as limits count it: the client's on a cloud hub (`ClientIp::key`),

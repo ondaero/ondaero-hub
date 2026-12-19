@@ -5,3 +5,4 @@
 !src/**/*.rs
 !src/api/openapi.json
 !src/mail-logo.png
+!src/schema_postgres.sql

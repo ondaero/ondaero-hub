@@ -11,9 +11,10 @@ use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
+use ondaero_hub::config::Mode;
+use ondaero_hub::db::{Database, Db, PgSettings};
 use ondaero_hub::hub::{Hub, HubConfig};
 use ondaero_hub::identity::{fingerprint_of, identity};
-use ondaero_hub::store::Store;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -37,6 +38,8 @@ pub struct TestHub {
     pub plain_port: u16,
     pub fingerprint: String,
     pub dir: TempDir,
+    /// Its database on the PostgreSQL server, if the tests run on one.
+    pub server: Option<Server>,
     /// The API listener (REST and MCP), plain HTTP as by default.
     pub api_port: u16,
 }
@@ -59,26 +62,43 @@ impl TestHub {
     }
 
     pub async fn start_cloud_with(cloud: ondaero_hub::config::Cloud) -> TestHub {
+        TestHub::start_cloud_on(cloud, None).await
+    }
+
+    /// Its files in a bucket, if one is given.
+    pub async fn start_cloud_on(
+        cloud: ondaero_hub::config::Cloud,
+        s3: Option<ondaero_hub::storage::S3Config>,
+    ) -> TestHub {
         let dir = tempfile::tempdir().expect("a folder");
-        let store = Store::open_in(&dir.path().join("sync.db"), ondaero_hub::config::Mode::Cloud).expect("a database");
-        store.claim_mode(ondaero_hub::config::Mode::Cloud, false).unwrap();
+        let (database, server) = database(&dir.path().join("sync.db"), Mode::Cloud).await;
+        database
+            .acquire()
+            .await
+            .unwrap()
+            .claim_mode(Mode::Cloud, false)
+            .await
+            .unwrap();
         let public_url = cloud.public_url.clone();
         let proxies = Arc::new(cloud.trusted_proxies.clone());
         let hub = Hub::new(
-            store,
+            database,
             HubConfig {
                 name: "Ondaero".into(),
                 tls_port: ondaero_hub::public_port(&public_url),
                 fingerprint: String::new(),
                 data_dir: Some(dir.path().to_path_buf()),
+                s3,
+                files_total: ondaero_hub::http::FILES_TOTAL,
                 setup_token: None,
                 phone_url: None,
                 clock: ondaero_hub::tasks::Clock::utc(),
                 cloud: Some(cloud),
             },
         )
+        .await
         .expect("a hub");
-        hub.start();
+        hub.start().await.expect("a hub that works");
         let listener = ondaero_hub::net::listen(Some("127.0.0.1".parse().unwrap()), 0).unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(ondaero_hub::net::serve_with(
@@ -93,28 +113,32 @@ impl TestHub {
             plain_port: port,
             fingerprint: String::new(),
             dir,
+            server,
             api_port: port,
         }
     }
 
     pub async fn start_with(dir: TempDir, setup: Option<&str>, cloud: Option<ondaero_hub::config::Cloud>) -> TestHub {
         let made = identity(&dir.path().join("tls")).expect("a certificate");
-        let store = Store::open(&dir.path().join("sync.db")).expect("a database");
+        let (database, server) = database(&dir.path().join("sync.db"), Mode::SelfHost).await;
         let hub = Hub::new(
-            store,
+            database,
             HubConfig {
                 name: "Ondaero Hub".into(),
                 tls_port: 47801,
                 fingerprint: made.fingerprint.clone(),
                 data_dir: Some(dir.path().to_path_buf()),
+                s3: None,
+                files_total: ondaero_hub::http::FILES_TOTAL,
                 setup_token: setup.map(str::to_string),
                 phone_url: None,
                 clock: ondaero_hub::tasks::Clock::utc(),
                 cloud,
             },
         )
+        .await
         .expect("a hub");
-        hub.start();
+        hub.start().await.expect("a hub that works");
         let router = ondaero_hub::http::router(Arc::clone(&hub));
         let localhost = Some("127.0.0.1".parse().unwrap());
         let tls = ondaero_hub::net::listen(localhost, 0).unwrap();
@@ -140,6 +164,7 @@ impl TestHub {
             plain_port,
             fingerprint: made.fingerprint,
             dir,
+            server,
             api_port,
         }
     }
@@ -170,19 +195,185 @@ impl TestHub {
         }
     }
 
-    pub fn first_code(&self) -> Option<String> {
-        self.hub
-            .lock()
-            .store
-            .get("first_code")
-            .unwrap()
-            .as_str()
-            .map(str::to_string)
+    pub async fn first_code(&self) -> Option<String> {
+        let mut db = self.hub.db().await.unwrap();
+        db.get("first_code").await.unwrap().as_str().map(str::to_string)
+    }
+
+    /// A connection to its database: give it back (drop it) before asking the hub for anything.
+    pub async fn db(&self) -> Db {
+        self.hub.db().await.unwrap()
     }
 
     pub fn path(&self) -> &Path {
         self.dir.path()
     }
+}
+
+/// A PostgreSQL server for the tests: with `ONDAERO_TEST_POSTGRES` (an address of a role that may make databases) every
+/// hub of the tests is on a database of its own there, else on a SQLite file. The tests are the same.
+pub fn server_url() -> Option<String> {
+    std::env::var("ONDAERO_TEST_POSTGRES")
+        .ok()
+        .filter(|url| !url.is_empty())
+}
+
+/// A database of its own on the server, gone when this is dropped.
+pub struct Server {
+    admin: String,
+    pub name: String,
+    pub settings: PgSettings,
+    /// Beside the SQLite file there would be: the name of its database, for a hub that starts again on it.
+    note: Option<std::path::PathBuf>,
+    again: bool,
+}
+
+impl Server {
+    pub async fn new() -> Option<Server> {
+        Server::named(None).await
+    }
+
+    /// The database of the hub whose file would be `path`: the one it had, if it starts again.
+    async fn of(path: &Path) -> Option<Server> {
+        Server::named(Some(path.with_extension("postgres"))).await
+    }
+
+    async fn named(note: Option<std::path::PathBuf>) -> Option<Server> {
+        let admin = server_url()?;
+        let before = note.as_ref().and_then(|note| std::fs::read_to_string(note).ok());
+        let again = before.is_some();
+        let name = before.unwrap_or_else(|| format!("hub_test_{}", hex::encode(ondaero_hub::random::bytes(8))));
+        if !again {
+            let mut db = Database::postgres(&one_connection(&admin), false)
+                .await
+                .expect("the PostgreSQL server");
+            run(&mut db, &format!("CREATE DATABASE {name} TEMPLATE template0")).await;
+            if let Some(note) = &note {
+                std::fs::write(note, &name).unwrap();
+            }
+        }
+        let mut url = url::Url::parse(&admin).expect("ONDAERO_TEST_POSTGRES is an address");
+        url.set_path(&name);
+        let mut settings = PgSettings::new(url.as_str());
+        settings.pool_min = 0;
+        settings.pool_max = 6;
+        // Many tests at once on a small machine.
+        settings.acquire = Duration::from_secs(30);
+        Some(Server {
+            admin,
+            name,
+            settings,
+            note,
+            again,
+        })
+    }
+}
+
+pub fn one_connection(url: &str) -> PgSettings {
+    let mut settings = PgSettings::new(url);
+    settings.pool_min = 0;
+    settings.pool_max = 1;
+    settings.acquire = Duration::from_secs(60);
+    settings.statement = Duration::from_secs(120);
+    settings
+}
+
+async fn run(database: &mut Database, sql: &str) {
+    database.acquire().await.unwrap().execute_batch(sql).await.unwrap();
+    database.close().await;
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // Its folder lives on: another hub starts there.
+        if self.note.as_ref().is_some_and(|note| note.exists()) {
+            return;
+        }
+        let (admin, name) = (self.admin.clone(), self.name.clone());
+        // On a thread of its own: the test's runtime is ending.
+        let _ = std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Runtime::new() else {
+                return;
+            };
+            runtime.block_on(async {
+                if let Ok(mut db) = Database::postgres(&one_connection(&admin), false).await {
+                    run(&mut db, &format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")).await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
+/// An empty (or, at `path`, an earlier) database for a hub. A file that is there already is brought to the server as
+/// `ondaero-hub import-sqlite` does it.
+pub async fn database(path: &Path, mode: Mode) -> (Database, Option<Server>) {
+    let Some(server) = Server::of(path).await else {
+        let database = ondaero_hub::store::open_in(path, mode).await.expect("a database");
+        return (database, None);
+    };
+    if path.is_file() && !server.again {
+        let postgres = ondaero_hub::config::Postgres {
+            settings: server.settings.clone(),
+            migrate: None,
+            migrate_at_start: true,
+        };
+        ondaero_hub::import::run(path, &postgres, mode, false)
+            .await
+            .expect("imported");
+    }
+    let database = ondaero_hub::store::open_postgres(&server.settings, Some(&server.settings), mode)
+        .await
+        .expect("a database");
+    (database, Some(server))
+}
+
+/// A SQLite file as a hub opens it, for what is about such files.
+pub struct Store(Db, Database);
+
+impl Store {
+    pub async fn open(path: &Path) -> ondaero_hub::db::Result<Store> {
+        Store::open_in(path, Mode::SelfHost).await
+    }
+
+    pub async fn open_in(path: &Path, mode: Mode) -> ondaero_hub::db::Result<Store> {
+        let database = ondaero_hub::store::open_in(path, mode).await?;
+        Ok(Store(database.acquire().await?, database))
+    }
+
+    pub fn connection(&mut self) -> &mut Db {
+        &mut self.0
+    }
+
+    /// Lets go of the file, so that it may be opened again.
+    pub async fn close(self) {
+        drop(self.0);
+        self.1.close().await;
+    }
+}
+
+impl std::ops::Deref for Store {
+    type Target = Db;
+    fn deref(&self) -> &Db {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Store {
+    fn deref_mut(&mut self) -> &mut Db {
+        &mut self.0
+    }
+}
+
+/// A SQLite file as it is, with nothing brought up to date.
+pub async fn raw(path: impl AsRef<Path>) -> Db {
+    let database = Database::sqlite(path.as_ref(), false).await.unwrap();
+    database.acquire().await.unwrap()
+}
+
+/// Every open task with a time to be reminded at, the soonest first.
+pub async fn reminders(db: &mut Db) -> ondaero_hub::db::Result<Vec<(i64, ondaero_hub::tasks::Task)>> {
+    Ok(ondaero_hub::tasks::reminders_between(db, 0, i64::MAX).await?.1)
 }
 
 /// Accepts only the certificate whose SHA-256 is pinned, as the devices do.
@@ -414,6 +605,11 @@ impl Ws {
         self.socket.send(Message::Text(value.to_string().into())).await.unwrap();
     }
 
+    /// Whether the line still took it.
+    pub async fn try_send(&mut self, value: Value) -> bool {
+        self.socket.send(Message::Text(value.to_string().into())).await.is_ok()
+    }
+
     pub async fn receive(&mut self) -> Received {
         loop {
             let message = tokio::time::timeout(Duration::from_secs(3), self.socket.next())
@@ -464,41 +660,46 @@ pub fn legacy_task(task: &Value) -> Value {
 
 /// Puts `a` and `b` in a space of their own, "Household" (straight into the database, as an earlier hub would
 /// have), so either may put the other in a space or invite them by id.
-pub fn share_a_space(db: &rusqlite::Connection, a: &str, b: &str) {
+pub async fn share_a_space(db: &mut Db, a: &str, b: &str) {
     let space = format!("household-{a}-{b}");
     db.execute(
         "INSERT INTO spaces (id, name, created_ms) VALUES (?, 'Household', 0)",
         [&space],
     )
+    .await
     .unwrap();
     for person in [a, b] {
         db.execute(
             "INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, 'editor')",
             [&space, person],
         )
+        .await
         .unwrap();
     }
 }
 
 /// A person with this e-mail, made straight in the database (as an account of a cloud hub).
-pub fn account(hub: &TestHub, email: &str) -> String {
-    let st = hub.hub.lock();
-    let db = st.store.connection();
+pub async fn account(hub: &TestHub, email: &str) -> String {
+    let mut db = hub.hub.db().await.unwrap();
+    let db = &mut db;
     let person = ondaero_hub::tasks::add_user(db, email.split('@').next().unwrap())
+        .await
         .unwrap()
         .0;
-    ondaero_hub::tasks::set_profile(db, &person, None, Some(email)).unwrap();
+    ondaero_hub::tasks::set_profile(db, &person, None, Some(email))
+        .await
+        .unwrap();
     person
 }
 
 /// A device of `person`, made straight in the database and known to the running hub: `(token, device id)`.
-pub fn device_for(hub: &TestHub, person: &str, name: &str, kind: &str, role: &str) -> (String, String) {
-    let mut st = hub.hub.lock();
-    let (device, token) = st
-        .store
+pub async fn device_for(hub: &TestHub, person: &str, name: &str, kind: &str, role: &str) -> (String, String) {
+    let mut db = hub.hub.db().await.unwrap();
+    let (device, token) = db
         .add_device(name, kind, role, "Test", "1", Some(person))
+        .await
         .unwrap();
-    st.devices.insert(device.id.clone(), device.clone());
+    hub.hub.lock().devices.insert(device.clone());
     (token, device.id)
 }
 

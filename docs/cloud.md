@@ -1,9 +1,13 @@
 # Cloud deployment
 
-Use [compose.cloud.yaml](../compose.cloud.yaml) in its own directory and Compose project. Run
-one instance with persistent local SQLite and file storage. No PostgreSQL driver, DATABASE_URL
-configuration, PostgreSQL 17 migration or external object store is provided. The SQLite schema is
-upgraded by the hub on open. Never reuse a self-hosted volume for Cloud.
+For the public, use PostgreSQL 17: [DEPLOYMENT.md](DEPLOYMENT.md), and [MIGRATION.md](MIGRATION.md) to move there.
+
+This page is the small way. Use [compose.cloud.yaml](../compose.cloud.yaml) in its own directory and Compose
+project: one instance with persistent local SQLite and file storage. The SQLite schema is upgraded by the hub on
+open. Never reuse a self-hosted volume for Cloud.
+
+A copy of this file from before PostgreSQL needs `ONDAERO_HUB_DATABASE_BACKEND: sqlite` in its `environment`:
+without it a newer hub says so and does not start.
 
 Set these variables in a private `.env` file, substituting your HTTPS domain and trusted SMTP relay:
 

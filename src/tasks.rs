@@ -12,12 +12,12 @@
 //!
 //! The functions here change only the database; `hub` tells the devices and moves the reminders after them.
 
+use crate::db::{Cell, Db, OptionalExtension, Row};
+use crate::params;
 use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use ring::digest::{SHA256, digest as sha256};
-use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Map, Value, json};
 
 use crate::py::{self, Object};
@@ -196,7 +196,7 @@ pub fn valid_repeat(text: &str) -> Option<String> {
     REPEATS.contains(&text).then(|| text.to_string())
 }
 
-fn utc(ms: i64) -> Value {
+pub fn utc(ms: i64) -> Value {
     match Timestamp::from_millisecond(ms) {
         Ok(at) => json!(at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()),
         Err(_) => Value::Null,
@@ -235,11 +235,11 @@ pub enum Error {
     DefaultList,
     /// The e-mail is another person's.
     EmailTaken,
-    Db(rusqlite::Error),
+    Db(crate::db::Error),
 }
 
-impl From<rusqlite::Error> for Error {
-    fn from(error: rusqlite::Error) -> Error {
+impl From<crate::db::Error> for Error {
+    fn from(error: crate::db::Error) -> Error {
         Error::Db(error)
     }
 }
@@ -283,19 +283,51 @@ impl Role {
 }
 
 /// Board guests have a virtual navigation group, never a row in space_members.
-fn list_role(db: &Connection, user: &str, list: &str) -> Result<Option<Role>> {
+async fn list_role(db: &mut Db, user: &str, list: &str) -> Result<Option<Role>> {
     Ok(db
         .query_row(
             "SELECT role FROM list_access WHERE user_id=? AND list_id=?",
             [user, list],
             |r| r.get::<_, String>(0),
         )
+        .await
         .optional()?
         .map(|s| Role::of(&s)))
 }
 
-fn write_board(db: &Connection, actor: &Actor, list: &str) -> Result<()> {
-    let r = list_role(db, &actor.user_id, list)?.ok_or(Error::NotFound("list"))?;
+pub async fn list_layouts(db: &mut Db, user: &str) -> Result<std::collections::BTreeMap<String, String>> {
+    let statement = "SELECT p.list_id,p.layout FROM member_list_layout p
+         JOIN list_access a ON a.list_id=p.list_id AND a.user_id=p.person_id WHERE p.person_id=?";
+    Ok(db
+        .query_map(statement, [user], |r| Ok((r.get(0)?, r.get(1)?)))
+        .await?
+        .into_iter()
+        .collect())
+}
+
+pub async fn set_layout(db: &mut Db, actor: &Actor, list: &str, layout: &str) -> Result<Value> {
+    if !actor.write {
+        return Err(Error::Scope);
+    }
+    list_role(db, &actor.user_id, list)
+        .await?
+        .ok_or(Error::NotFound("list"))?;
+    if !matches!(layout, "list" | "board") {
+        return Err(invalid("layout", "expected list or board"));
+    }
+    db.execute(
+        "INSERT INTO member_list_layout(person_id,list_id,layout) VALUES (?,?,?)
+         ON CONFLICT(person_id,list_id) DO UPDATE SET layout=excluded.layout",
+        params![actor.user_id, list, layout],
+    )
+    .await?;
+    Ok(json!({"t":"team_layout_changed","list_id":list,"layout":layout}))
+}
+
+async fn write_board(db: &mut Db, actor: &Actor, list: &str) -> Result<()> {
+    let r = list_role(db, &actor.user_id, list)
+        .await?
+        .ok_or(Error::NotFound("list"))?;
     if !actor.write {
         return Err(Error::Scope);
     }
@@ -305,88 +337,91 @@ fn write_board(db: &Connection, actor: &Actor, list: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn guests(db: &Connection, list: &str) -> Result<Vec<String>> {
-    let mut q = db.prepare("SELECT user_id FROM board_access WHERE list_id=? AND accepted=1")?;
-    Ok(q.query_map([list], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+pub async fn guests(db: &mut Db, list: &str) -> Result<Vec<String>> {
+    let q = "SELECT user_id FROM board_access WHERE list_id=? AND accepted=1";
+    Ok(db.query_map(q, [list], |r| r.get(0)).await?)
 }
 
-pub fn board_invite(
-    db: &Connection,
+pub async fn board_invite(
+    db: &mut Db,
     actor: &Actor,
     list: &str,
     person: Option<&str>,
     email: Option<&str>,
     access: &str,
 ) -> Result<Option<String>> {
-    let board = list_row(db, list)?.ok_or(Error::NotFound("list"))?;
-    owns(db, actor, &board.space_id)?;
-    if board.is_default || is_personal(db, &board.space_id, &actor.user_id)? {
+    let board = list_row(db, list).await?.ok_or(Error::NotFound("list"))?;
+    owns(db, actor, &board.space_id).await?;
+    if board.is_default || is_personal(db, &board.space_id, &actor.user_id).await? {
         return Err(invalid("list_id", "choose a shared board"));
     }
     if !matches!(access, "viewer" | "editor") {
         return Err(invalid("role", "editor or viewer"));
     }
     let user = match (person, email) {
-        (Some(id), None) if shares_a_space(db, &actor.user_id, id)? => id.to_owned(),
+        (Some(id), None) if shares_a_space(db, &actor.user_id, id).await? => id.to_owned(),
         (None, Some(mail)) => {
             let addr = invite_mail_address(mail).ok_or_else(|| invalid("email", "invalid email"))?;
-            let found = db
-                .query_row("SELECT id FROM users WHERE email=? COLLATE NOCASE", [addr], |r| {
-                    r.get::<_, String>(0)
-                })
-                .optional()?;
-            let Some(id) = found else { return Ok(None) };
+            let Some(id) = person_by_email(db, &addr).await? else {
+                return Ok(None);
+            };
             id
         }
         _ => return Err(Error::NotFound("person")),
     };
-    if list_role(db, &user, list)?.is_some() {
+    if list_role(db, &user, list).await?.is_some() {
         return Ok(None);
     }
     let id = format!("board:{}", crate::random::id());
     db.execute(
         "INSERT INTO board_access(id,list_id,user_id,invited_by,role,expires_ms) VALUES(?,?,?,?,?,?)
         ON CONFLICT(list_id,user_id) DO UPDATE SET id=excluded.id,invited_by=excluded.invited_by,
-        role=excluded.role,expires_ms=excluded.expires_ms WHERE accepted=0",
+        role=excluded.role,expires_ms=excluded.expires_ms WHERE board_access.accepted=0",
         params![id, list, user, actor.user_id, access, now_ms() + SPACE_INVITE_MS],
-    )?;
+    )
+    .await?;
     Ok(Some(user))
 }
 
-fn board_invites(db: &Connection, user: &str) -> Result<Vec<Value>> {
-    let mut q = db.prepare(
-        "SELECT a.id,a.list_id,l.name,a.role,a.expires_ms FROM board_access a
+async fn board_invites(db: &mut Db, user: &str) -> Result<Vec<Value>> {
+    let q = "SELECT a.id,a.list_id,l.name,a.role,a.expires_ms FROM board_access a
         JOIN lists l ON l.id=a.list_id JOIN space_members m ON m.space_id=l.space_id AND m.user_id=a.invited_by
-        WHERE m.role='owner' AND l.deleted=0 AND a.user_id=? AND a.accepted=0 AND a.expires_ms>?",
-    )?;
-    Ok(q.query_map(params![user, now_ms()], |r| {
-        Ok(json!({
-            "id":r.get::<_,String>(0)?,"list_id":r.get::<_,String>(1)?,"space_name":r.get::<_,String>(2)?,
-            "role":r.get::<_,String>(3)?,"expires_ms":r.get::<_,i64>(4)?
-        }))
-    })?
-    .collect::<rusqlite::Result<_>>()?)
+        WHERE m.role='owner' AND l.deleted=0 AND a.user_id=? AND a.accepted=0 AND a.expires_ms>?";
+    Ok(db
+        .query_map(q, params![user, now_ms()], |r| {
+            Ok(json!({
+                "id":r.get::<_,String>(0)?,"list_id":r.get::<_,String>(1)?,"space_name":r.get::<_,String>(2)?,
+                "role":r.get::<_,String>(3)?,"expires_ms":r.get::<_,i64>(4)?
+            }))
+        })
+        .await?)
 }
 
-fn accept_board(db: &Connection, actor: &Actor, id: &str) -> Result<(String, bool)> {
-    let tx = db.unchecked_transaction()?;
-    let list = board_invites(&tx, &actor.user_id)?
+async fn accept_board(db: &mut Db, actor: &Actor, id: &str) -> Result<(String, bool)> {
+    let mut tx = db.begin().await?;
+    let list = board_invites(&mut tx, &actor.user_id)
+        .await?
         .into_iter()
         .find(|v| v["id"] == id)
         .and_then(|v| v["list_id"].as_str().map(str::to_owned))
         .ok_or(Error::NotFound("invite"))?;
-    if list_role(&tx, &actor.user_id, &list)?.is_some() {
+    if list_role(&mut tx, &actor.user_id, &list).await?.is_some() {
         return Err(Error::NotFound("invite"));
     }
-    tx.execute(
-        "UPDATE board_access SET accepted=1 WHERE id=? AND user_id=?",
-        params![id, actor.user_id],
-    )?;
-    tx.commit()?;
+    let taken = tx
+        .execute(
+            "UPDATE board_access SET accepted=1 WHERE id=? AND user_id=? AND accepted=0",
+            params![id, actor.user_id],
+        )
+        .await?;
+    if taken == 0 {
+        return Err(Error::NotFound("invite"));
+    }
+    tx.commit().await?;
     Ok((format!("board:{list}"), true))
 }
 
-pub fn board_for_event(db: &Connection, event: &Value) -> Result<Option<String>> {
+pub async fn board_for_event(db: &mut Db, event: &Value) -> Result<Option<String>> {
     match event["t"].as_str() {
         Some("list") => Ok(event["list"]["id"]
             .as_str()
@@ -401,31 +436,33 @@ pub fn board_for_event(db: &Connection, event: &Value) -> Result<Option<String>>
             let Some(id) = id else { return Ok(None) };
             Ok(db
                 .query_row("SELECT list_id FROM tasks WHERE id=?", [id], |r| r.get(0))
+                .await
                 .optional()?)
         }
         _ => Ok(None),
     }
 }
 
-fn role(db: &Connection, user: &str, space: &str) -> Result<Option<Role>> {
+async fn role(db: &mut Db, user: &str, space: &str) -> Result<Option<Role>> {
     Ok(db
         .query_row(
             "SELECT role FROM space_members WHERE user_id = ? AND space_id = ?",
             [user, space],
             |row| row.get::<_, String>(0),
         )
+        .await
         .optional()?
         .map(|text| Role::of(&text)))
 }
 
 /// The caller may read what is in `space` (else: not found).
-fn readable(db: &Connection, actor: &Actor, space: &str, what: &'static str) -> Result<Role> {
-    role(db, &actor.user_id, space)?.ok_or(Error::NotFound(what))
+async fn readable(db: &mut Db, actor: &Actor, space: &str, what: &'static str) -> Result<Role> {
+    role(db, &actor.user_id, space).await?.ok_or(Error::NotFound(what))
 }
 
 /// The caller may change what is in `space`.
-fn writable(db: &Connection, actor: &Actor, space: &str, what: &'static str) -> Result<()> {
-    let role = readable(db, actor, space, what)?;
+async fn writable(db: &mut Db, actor: &Actor, space: &str, what: &'static str) -> Result<()> {
+    let role = readable(db, actor, space, what).await?;
     if !actor.write {
         return Err(Error::Scope);
     }
@@ -436,87 +473,93 @@ fn writable(db: &Connection, actor: &Actor, space: &str, what: &'static str) -> 
 }
 
 /// The spaces a person is in, with their role there.
-pub fn spaces(db: &Connection, user: &str) -> Result<Vec<(String, String, Role)>> {
-    let mut query = db.prepare(
-        "SELECT s.id, s.name, m.role FROM spaces s JOIN space_members m ON m.space_id = s.id \
-         WHERE m.user_id = ? ORDER BY s.created_ms, s.rowid",
-    )?;
-    let rows = query.query_map([user], |row| {
-        Ok((row.get(0)?, row.get(1)?, Role::of(&row.get::<_, String>(2)?)))
-    })?;
-    let mut result: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
-    let mut guest=db.prepare("SELECT a.space_id,l.name,a.role FROM list_access a JOIN lists l ON a.list_id=l.id WHERE a.user_id=? AND a.space_id LIKE 'board:%'")?;
+pub async fn spaces(db: &mut Db, user: &str) -> Result<Vec<(String, String, Role)>> {
+    let query = "SELECT s.id, s.name, m.role FROM spaces s JOIN space_members m ON m.space_id = s.id \
+         WHERE m.user_id = ? ORDER BY s.created_ms, s.rowid";
+    let rows = db
+        .query_map(query, [user], |row| {
+            Ok((row.get(0)?, row.get(1)?, Role::of(&row.get::<_, String>(2)?)))
+        })
+        .await?;
+    let mut result: Vec<_> = rows;
+    let guest = "SELECT a.space_id,l.name,a.role FROM list_access a JOIN lists l ON a.list_id=l.id WHERE a.user_id=? AND a.space_id LIKE 'board:%'";
     result.extend(
-        guest
-            .query_map([user], |r| {
-                Ok((r.get(0)?, r.get(1)?, Role::of(&r.get::<_, String>(2)?)))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?,
+        db.query_map(guest, [user], |r| {
+            Ok((r.get(0)?, r.get(1)?, Role::of(&r.get::<_, String>(2)?)))
+        })
+        .await?,
     );
     Ok(result)
 }
 
 /// The users of a space: whom its tasks are told to.
-pub fn members(db: &Connection, space: &str) -> Result<Vec<String>> {
+pub async fn members(db: &mut Db, space: &str) -> Result<Vec<String>> {
     if let Some(list) = space.strip_prefix("board:") {
-        let mut q = db.prepare("SELECT user_id FROM list_access WHERE list_id=?")?;
-        return Ok(q.query_map([list], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?);
+        let q = "SELECT user_id FROM list_access WHERE list_id=?";
+        return Ok(db.query_map(q, [list], |r| r.get(0)).await?);
     }
-    let mut query = db.prepare("SELECT user_id FROM space_members WHERE space_id = ?")?;
-    Ok(query
-        .query_map([space], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?)
+    let query = "SELECT user_id FROM space_members WHERE space_id = ?";
+    Ok(db.query_map(query, [space], |row| row.get(0)).await?)
 }
 
 // People
 
-pub fn user_name(db: &Connection, user: &str) -> Result<Option<String>> {
+pub async fn user_name(db: &mut Db, user: &str) -> Result<Option<String>> {
     Ok(db
         .query_row("SELECT name FROM users WHERE id = ?", [user], |row| row.get(0))
+        .await
         .optional()?)
 }
 
 /// A new person with a space of their own (they own it) and a first list there.
-pub fn add_user(db: &Connection, name: &str) -> Result<(String, String, String)> {
+pub async fn add_user(db: &mut Db, name: &str) -> Result<(String, String, String)> {
     let name = py::clean(name, 60);
     if name.is_empty() {
         return Err(invalid("name", "a name is needed"));
     }
     let now = now_ms();
     let (user, space, list) = (crate::random::id(), crate::random::id(), crate::random::id());
-    db.execute(
+    let mut tx = db.begin().await?;
+    tx.execute(
         "INSERT INTO users (id, name, created_ms) VALUES (?, ?, ?)",
         params![user, name, now],
-    )?;
-    db.execute(
+    )
+    .await?;
+    tx.execute(
         "INSERT INTO spaces (id, name, created_ms) VALUES (?, 'Personal', ?)",
         params![space, now],
-    )?;
-    db.execute(
+    )
+    .await?;
+    tx.execute(
         "INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, 'owner')",
         params![space, user],
-    )?;
-    db.execute(
+    )
+    .await?;
+    tx.execute(
         "INSERT INTO lists (id, space_id, name, position, is_default, created_ms, updated_ms) \
          VALUES (?, ?, 'Tasks', 0, 1, ?, ?)",
         params![list, space, now, now],
-    )?;
+    )
+    .await?;
+    tx.commit().await?;
     Ok((user, space, list))
 }
 
-pub fn users(db: &Connection) -> Result<Vec<Value>> {
-    let mut query = db.prepare("SELECT id, name, created_ms, email FROM users ORDER BY created_ms, rowid")?;
-    let rows = query.query_map([], |row| {
-        Ok(json!({"id": row.get::<_, String>(0)?, "name": row.get::<_, String>(1)?,
+pub async fn users(db: &mut Db) -> Result<Vec<Value>> {
+    let query = "SELECT id, name, created_ms, email FROM users ORDER BY created_ms, rowid";
+    let rows = db
+        .query_map(query, (), |row| {
+            Ok(json!({"id": row.get::<_, String>(0)?, "name": row.get::<_, String>(1)?,
                   "created_ms": row.get::<_, i64>(2)?, "email": row.get::<_, Option<String>>(3)?}))
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await?;
+    Ok(rows)
 }
 
 // Teams: who is in which space
 
 /// A person of a space as devices get them: `{space_id, person_id, name, role}`.
-pub fn member_wire(db: &Connection, space: &str, person: &str) -> Result<Option<Value>> {
+pub async fn member_wire(db: &mut Db, space: &str, person: &str) -> Result<Option<Value>> {
     Ok(db
         .query_row(
             "SELECT u.name,m.role FROM list_access m JOIN users u ON u.id=m.user_id WHERE 'board:'||m.list_id=?1 AND m.user_id=?2 UNION ALL SELECT u.name, m.role FROM space_members m JOIN users u ON u.id = m.user_id \
@@ -528,28 +571,48 @@ pub fn member_wire(db: &Connection, space: &str, person: &str) -> Result<Option<
                             "role": row.get::<_, String>(1)?}),
                 )
             },
-        )
+        ).await
         .optional()?)
 }
 
 /// Who the person is, their spaces (with their role there) and the people of those spaces: the welcome's `me`,
 /// `spaces` and `members`.
-pub fn team_of(db: &Connection, user: &str) -> Result<Value> {
-    let spaces = spaces(db, user)?;
-    let mut members = Vec::new();
+pub async fn team_of(db: &mut Db, user: &str) -> Result<Value> {
+    let spaces = spaces(db, user).await?;
+    let wire = |row: &Row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            json!({"space_id": row.get::<_, String>(0)?, "person_id": row.get::<_, String>(1)?,
+                   "name": row.get::<_, String>(2)?, "role": row.get::<_, String>(3)?}),
+        ))
+    };
+    // The people of the spaces they are in, and of the boards they are a guest of.
+    let query = "SELECT m.space_id, u.id, u.name, m.role, m.rowid AS at FROM space_members m \
+             JOIN space_members mine ON mine.space_id = m.space_id AND mine.user_id = ?1 \
+             JOIN users u ON u.id = m.user_id \
+         UNION ALL SELECT 'board:' || a.list_id, u.id, u.name, a.role, 0 FROM list_access a \
+             JOIN board_access mine ON mine.list_id = a.list_id AND mine.user_id = ?1 AND mine.accepted = 1 \
+             JOIN users u ON u.id = a.user_id \
+         ORDER BY 5, 2";
+    let found: Vec<(String, Value)> = db.query_map(query, [user], wire).await?;
+    let mut members = Vec::with_capacity(found.len());
     for (space, _, _) in &spaces {
-        for person in self::members(db, space)? {
-            members.extend(member_wire(db, space, &person)?);
-        }
+        members.extend(
+            found
+                .iter()
+                .filter(|(at, _)| at == space)
+                .map(|(_, member)| member.clone()),
+        );
     }
-    let mut q = db.prepare("SELECT a.list_id,a.user_id FROM board_access a JOIN lists l ON l.id=a.list_id JOIN space_members m ON m.space_id=l.space_id WHERE a.accepted=1 AND m.user_id=? AND l.deleted=0")?;
-    for row in q.query_map([user], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-        let (list, guest) = row?;
-        members.extend(member_wire(db, &format!("board:{list}"), &guest)?);
-    }
+    // The guests of the boards in the spaces they are in.
+    let query = "SELECT 'board:' || a.list_id, u.id, u.name, a.role FROM board_access a \
+         JOIN lists l ON l.id = a.list_id JOIN space_members m ON m.space_id = l.space_id AND m.user_id = ?1 \
+         JOIN users u ON u.id = a.user_id WHERE a.accepted = 1 AND l.deleted = 0 ORDER BY a.list_id, u.id";
+    let guests: Vec<(String, Value)> = db.query_map(query, [user], wire).await?;
+    members.extend(guests.into_iter().map(|(_, member)| member));
     Ok(json!({
         "board_invites":true,
-        "me": me_wire(db, user)?,
+        "me": me_wire(db, user).await?,
         "spaces": spaces.iter().map(|(id, name, role)| json!({"id": id, "name": name, "role": role.name()}))
             .collect::<Vec<_>>(),
         "members": members,
@@ -557,7 +620,20 @@ pub fn team_of(db: &Connection, user: &str) -> Result<Value> {
 }
 
 /// A space shared by its people, made by the caller (its owner), with a first list of the same name.
-pub fn create_space(db: &Connection, actor: &Actor, name: &str) -> Result<(String, List)> {
+pub async fn create_space(db: &mut Db, actor: &Actor, name: &str) -> Result<(String, List)> {
+    create_space_once(db, actor, name, None)
+        .await
+        .map(|(space, list, _)| (space, list))
+}
+
+/// The existing request ledger stores the first list id under a separate key namespace.
+/// Replays are subject to current membership. Never recreate a deleted workspace from a retry.
+pub async fn create_space_once(
+    db: &mut Db,
+    actor: &Actor,
+    name: &str,
+    key: Option<&str>,
+) -> Result<(String, List, bool)> {
     if !actor.write {
         return Err(Error::Scope);
     }
@@ -565,23 +641,171 @@ pub fn create_space(db: &Connection, actor: &Actor, name: &str) -> Result<(Strin
     if name.is_empty() {
         return Err(invalid("name", "a name is needed"));
     }
+    if key.is_some_and(|k| k.is_empty() || k.len() > 200) {
+        return Err(invalid("idempotency_key", "from 1 to 200 characters"));
+    }
+    let mut tx = db.begin().await?;
     let now = now_ms();
+    let key = key.map(|k| format!("space:{k}"));
+    if let Some(key) = &key {
+        // The same request twice at once: the second waits, and then finds what the first made.
+        tx.exclusive(&format!("request:{}:{key}", actor.principal)).await?;
+        let previous: Option<(String, String)> = tx
+            .query_row(
+                "SELECT fingerprint,task_id FROM idempotency WHERE principal=? AND key=? AND created_ms>=?",
+                params![actor.principal, key, now - KEY_KEPT_MS],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .await
+            .optional()?;
+        if let Some((fingerprint, id)) = previous {
+            if fingerprint != crate::store::digest(&name) {
+                return Err(Error::KeyReused);
+            }
+            let list = list_row(&mut tx, &id).await?.ok_or(Error::NotFound("space"))?;
+            owns(&mut tx, actor, &list.space_id).await?;
+            tx.commit().await?;
+            return Ok((list.space_id.clone(), list, true));
+        }
+    }
     let space = crate::random::id();
-    db.execute(
+    tx.execute(
         "INSERT INTO spaces (id, name, created_ms) VALUES (?, ?, ?)",
         params![space, name, now],
-    )?;
-    db.execute(
+    )
+    .await?;
+    tx.execute(
         "INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, 'owner')",
         params![space, actor.user_id],
-    )?;
-    let list = create_list(db, actor, &name, Some(&space))?;
-    Ok((space, list))
+    )
+    .await?;
+    let list = create_list(&mut tx, actor, &name, Some(&space)).await?;
+    if let Some(key) = key {
+        remember(&mut tx, actor, &key, &crate::store::digest(&name), &list.id, now).await?;
+    }
+    tx.commit().await?;
+    Ok((space, list, false))
+}
+
+/// What a request with an idempotency key made.
+async fn remember(db: &mut Db, actor: &Actor, key: &str, fingerprint: &str, id: &str, now: i64) -> Result<()> {
+    db.execute(
+        "INSERT INTO idempotency (principal, key, fingerprint, task_id, created_ms) VALUES (?, ?, ?, ?, ?) \
+         ON CONFLICT(principal, key) DO UPDATE SET fingerprint = excluded.fingerprint, task_id = excluded.task_id, \
+         created_ms = excluded.created_ms",
+        params![actor.principal, key, fingerprint, id, now],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Nobody else changes who is in `space`, or deletes it, before this transaction ends.
+async fn lock_space(tx: &mut Db, space: &str) -> Result<()> {
+    if tx.postgres() {
+        tx.query_row("SELECT 1 FROM spaces WHERE id = ? FOR UPDATE", [space], |_| Ok(()))
+            .await
+            .optional()?;
+    }
+    Ok(())
+}
+
+/// Nobody else changes this person (or counts what is theirs to add to it) before this transaction ends. Whether there
+/// is such a person.
+pub async fn lock_person(tx: &mut Db, person: &str) -> crate::db::Result<bool> {
+    let query = format!("SELECT 1 FROM users WHERE id = ?{}", tx.for_update());
+    Ok(tx.query_row(&query, [person], |_| Ok(())).await.optional()?.is_some())
+}
+
+/// A preview is bound to the owner's exact workspace and its current contents.
+pub async fn space_preview(db: &mut Db, actor: &Actor, space: &str) -> Result<Value> {
+    owns(db, actor, space).await?;
+    if space.starts_with("board:")
+        || db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM lists WHERE space_id=? AND is_default=1)",
+                [space],
+                |r| r.get::<_, bool>(0),
+            )
+            .await?
+    {
+        return Err(Error::DefaultList);
+    }
+    let name: String = db
+        .query_row("SELECT name FROM spaces WHERE id=?", [space], |r| r.get(0))
+        .await?;
+    let q = "SELECT 'l' AS kind,id,CAST(updated_ms AS TEXT) AS stamp FROM lists WHERE space_id=?1 AND deleted=0
+        UNION ALL SELECT 't',t.id,CAST(t.version AS TEXT) FROM tasks t JOIN lists l ON t.list_id=l.id WHERE l.space_id=?1 AND t.deleted=0
+        UNION ALL SELECT 'm',user_id,role FROM space_members WHERE space_id=?1
+        UNION ALL SELECT 'c',c.id,CAST(c.updated_ms AS TEXT) FROM comments c JOIN tasks t ON c.task_id=t.id JOIN lists l ON t.list_id=l.id WHERE l.space_id=?1 AND c.deleted=0
+        UNION ALL SELECT 'a',a.id,'0' FROM attachments a JOIN tasks t ON a.task_id=t.id JOIN lists l ON t.list_id=l.id WHERE l.space_id=?1
+        ORDER BY 1,2";
+    let rows: Vec<(String, String, String)> = db
+        .query_map(q, [space], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .await?;
+    let mut hash = ring::digest::Context::new(&SHA256);
+    hash.update(json!([space, name, actor.user_id]).to_string().as_bytes());
+    let (mut lists, mut tasks) = (0, 0);
+    for (kind, id, stamp) in rows {
+        lists += i64::from(kind == "l");
+        tasks += i64::from(kind == "t");
+        hash.update(json!([kind, id, stamp]).to_string().as_bytes());
+    }
+    Ok(json!({"space_id":space,"name":name,"lists":lists,"tasks":tasks,"revision":hex::encode(hash.finish().as_ref())}))
+}
+
+pub async fn rename_space(db: &mut Db, actor: &Actor, space: &str, name: &str) -> Result<String> {
+    space_preview(db, actor, space).await?;
+    let name = py::clean(name, LIST_NAME_MAX);
+    if name.is_empty() {
+        return Err(invalid("name", "a name is needed"));
+    }
+    db.execute("UPDATE spaces SET name=? WHERE id=?", params![name, space])
+        .await?;
+    Ok(name)
+}
+
+pub struct RemovedSpace {
+    pub recipients: Vec<(String, String)>,
+    pub lists: Vec<DeletedList>,
+}
+
+pub async fn delete_space(db: &mut Db, actor: &Actor, space: &str, name: &str, revision: &str) -> Result<RemovedSpace> {
+    let mut tx = db.begin().await?;
+    lock_space(&mut tx, space).await?;
+    let current = space_preview(&mut tx, actor, space).await?;
+    if current["name"] != name || current["revision"] != revision {
+        return Err(invalid("revision", "workspace changed"));
+    }
+    let mut recipients: Vec<_> = members(&mut tx, space)
+        .await?
+        .into_iter()
+        .map(|p| (p, space.to_owned()))
+        .collect();
+    let query = format!(
+        "SELECT id,updated_ms FROM lists WHERE space_id=? ORDER BY id{}",
+        tx.for_update()
+    );
+    let lists: Vec<(String, i64)> = tx.query_map(&query, [space], |r| Ok((r.get(0)?, r.get(1)?))).await?;
+    let mut removed = Vec::new();
+    for (id, stamp) in lists {
+        let there = guests(&mut tx, &id).await?;
+        recipients.extend(there.into_iter().map(|p| (p, format!("board:{id}"))));
+        let at = now_ms().max(stamp.saturating_add(1));
+        removed.push(erase_list(&mut tx, &id, space.to_string(), at).await?);
+    }
+    tx.execute("DELETE FROM person_invites WHERE space_id=?", [space])
+        .await?;
+    tx.execute("DELETE FROM spaces WHERE id=?", [space]).await?;
+    tx.commit().await?;
+    Ok(RemovedSpace {
+        recipients,
+        lists: removed,
+    })
 }
 
 /// The caller owns `space` (to change who is in it).
-fn owns(db: &Connection, actor: &Actor, space: &str) -> Result<()> {
-    let role = readable(db, actor, space, "space")?;
+async fn owns(db: &mut Db, actor: &Actor, space: &str) -> Result<()> {
+    let role = readable(db, actor, space, "space").await?;
     if !actor.write {
         return Err(Error::Scope);
     }
@@ -591,17 +815,19 @@ fn owns(db: &Connection, actor: &Actor, space: &str) -> Result<()> {
     Ok(())
 }
 
-fn owners(db: &Connection, space: &str) -> Result<i64> {
-    Ok(db.query_row(
-        "SELECT COUNT(*) FROM space_members WHERE space_id = ? AND role = 'owner'",
-        [space],
-        |row| row.get(0),
-    )?)
+async fn owners(db: &mut Db, space: &str) -> Result<i64> {
+    Ok(db
+        .query_row(
+            "SELECT COUNT(*) FROM space_members WHERE space_id = ? AND role = 'owner'",
+            [space],
+            |row| row.get(0),
+        )
+        .await?)
 }
 
 /// Whether `person` is in some space with `user`: the people `user` may put in a space or invite by id. Anyone
 /// else, and an id of no one, are refused alike (`NotFound("person")`), so ids cannot be probed.
-fn shares_a_space(db: &Connection, user: &str, person: &str) -> Result<bool> {
+async fn shares_a_space(db: &mut Db, user: &str, person: &str) -> Result<bool> {
     Ok(db
         .query_row(
             "SELECT 1 FROM space_members a JOIN space_members b ON b.space_id = a.space_id
@@ -609,36 +835,126 @@ fn shares_a_space(db: &Connection, user: &str, person: &str) -> Result<bool> {
             params![user, person],
             |_| Ok(()),
         )
+        .await
         .optional()?
         .is_some())
 }
 
 /// Puts a person in a space with a role, or changes their role there: whether they are new to it. Only someone
 /// who already shares a space with `actor` (a member of this one included); anyone else is not found.
-pub fn set_member(db: &Connection, actor: &Actor, space: &str, person: &str, role_name: &str) -> Result<bool> {
-    owns(db, actor, space)?;
+pub async fn set_member(db: &mut Db, actor: &Actor, space: &str, person: &str, role_name: &str) -> Result<bool> {
+    let mut tx = db.begin().await?;
+    lock_space(&mut tx, space).await?;
+    owns(&mut tx, actor, space).await?;
     let role = match role_name {
         "owner" | "editor" | "viewer" => role_name,
         _ => return Err(invalid("role", "owner, editor or viewer")),
     };
-    if !shares_a_space(db, &actor.user_id, person)? {
+    if !shares_a_space(&mut tx, &actor.user_id, person).await? {
         return Err(Error::NotFound("person"));
     }
-    let before = self::role(db, person, space)?;
-    if before == Some(Role::Owner) && role != "owner" && owners(db, space)? == 1 {
+    let before = self::role(&mut tx, person, space).await?;
+    if before == Some(Role::Owner) && role != "owner" && owners(&mut tx, space).await? == 1 {
         return Err(invalid("role", "a space keeps at least one owner"));
     }
-    db.execute(
+    tx.execute(
         "INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, ?) \
          ON CONFLICT(space_id, user_id) DO UPDATE SET role = excluded.role",
         params![space, person, role],
-    )?;
+    )
+    .await?;
+    tx.commit().await?;
     Ok(before.is_none())
+}
+
+/// Changes the role of someone already in a space (or a guest of `board:<list>`); no one is put in by it. On a cloud
+/// hub people come in only by accepting an invitation.
+pub async fn change_role(db: &mut Db, actor: &Actor, space: &str, person: &str, role_name: &str) -> Result<()> {
+    if let Some(list) = space.strip_prefix("board:") {
+        return change_guest(db, actor, list, person, role_name).await;
+    }
+    owns(db, actor, space).await?;
+    if role(db, person, space).await?.is_none() {
+        return Err(if shares_a_space(db, &actor.user_id, person).await? {
+            invalid(
+                "person_id",
+                "not in the space yet: invite them, they join once they accept",
+            )
+        } else {
+            Error::NotFound("person")
+        });
+    }
+    set_member(db, actor, space, person, role_name).await.map(|_| ())
+}
+
+/// The space's owner gives a board's guest another role.
+async fn change_guest(db: &mut Db, actor: &Actor, list: &str, person: &str, role_name: &str) -> Result<()> {
+    let board = list_row(db, list).await?.ok_or(Error::NotFound("space"))?;
+    owns(db, actor, &board.space_id).await?;
+    if !matches!(role_name, "editor" | "viewer") {
+        return Err(invalid("role", "editor or viewer"));
+    }
+    let changed = db
+        .execute(
+            "UPDATE board_access SET role = ? WHERE list_id = ? AND user_id = ? AND accepted = 1",
+            params![role_name, list, person],
+        )
+        .await?;
+    if changed == 0 {
+        return Err(Error::NotFound("member"));
+    }
+    Ok(())
+}
+
+/// Takes a guest off a board (an owner of its space does it, or the guest leaves): the board's tasks that had them
+/// assigned, as they are now.
+async fn remove_guest(db: &mut Db, actor: &Actor, list: &str, person: &str) -> Result<Vec<Task>> {
+    let mut tx = db.begin().await?;
+    let board = list_row(&mut tx, list).await?.ok_or(Error::NotFound("space"))?;
+    if person != actor.user_id {
+        owns(&mut tx, actor, &board.space_id).await?;
+    } else if !actor.write {
+        return Err(Error::Scope);
+    }
+    let gone = tx
+        .execute(
+            "DELETE FROM board_access WHERE list_id = ? AND user_id = ? AND accepted = 1",
+            [list, person],
+        )
+        .await?;
+    if gone == 0 {
+        return Err(Error::NotFound("member"));
+    }
+    void_mailed_invites(&mut tx, &board.space_id, Some(list), person).await?;
+    let tasks = tasks_to_change(&mut tx, "list_id = ? AND deleted = 0", params![list]).await?;
+    let changed = unassign(&mut tx, tasks, person).await?;
+    tx.commit().await?;
+    Ok(changed)
+}
+
+/// `person` taken off these tasks: those that had them, as they are now.
+async fn unassign(db: &mut Db, tasks: Vec<Task>, person: &str) -> Result<Vec<Task>> {
+    let mut changed = Vec::new();
+    for mut task in tasks {
+        if task.assignees.iter().any(|assigned| assigned == person) {
+            task.assignees.retain(|assigned| assigned != person);
+            task.touched();
+            save(db, &task).await?;
+            changed.push(task);
+        }
+    }
+    Ok(changed)
+}
+
+/// Tasks about to be changed together, in one order for everyone who does that (two never wait for each other).
+async fn tasks_to_change(tx: &mut Db, filter: &str, args: Vec<crate::db::Val>) -> Result<Vec<Task>> {
+    let query = format!("SELECT * FROM tasks WHERE {filter} ORDER BY id{}", tx.for_update());
+    Ok(tx.query_map(&query, args, task_of).await?)
 }
 
 const SPACE_INVITE_MS: i64 = 7 * 24 * 3600 * 1000;
 
-fn space_invite_wire(row: &Row<'_>) -> rusqlite::Result<Value> {
+fn space_invite_wire(row: &Row) -> crate::db::Result<Value> {
     Ok(json!({
         "id": row.get::<_, String>(0)?, "space_id": row.get::<_, String>(1)?,
         "person_id": row.get::<_, String>(2)?, "invited_by": row.get::<_, String>(3)?,
@@ -648,22 +964,22 @@ fn space_invite_wire(row: &Row<'_>) -> rusqlite::Result<Value> {
 }
 
 /// Invite a person who already shares a space with `actor`, without changing membership until they accept.
-pub fn create_space_invite(
-    db: &Connection,
+pub async fn create_space_invite(
+    db: &mut Db,
     actor: &Actor,
     space: &str,
     person: &str,
     role_name: &str,
 ) -> Result<Value> {
-    owns(db, actor, space)?;
+    owns(db, actor, space).await?;
     if !matches!(role_name, "editor" | "viewer") {
         return Err(invalid("role", "editor or viewer"));
     }
     // No one unknown to the inviter is sent invites (others come by email), and ids cannot be probed.
-    if !shares_a_space(db, &actor.user_id, person)? {
+    if !shares_a_space(db, &actor.user_id, person).await? {
         return Err(Error::NotFound("person"));
     }
-    if role(db, person, space)?.is_some() {
+    if role(db, person, space).await?.is_some() {
         return Err(invalid("person_id", "already a space member"));
     }
     let id = crate::random::id();
@@ -673,39 +989,40 @@ pub fn create_space_invite(
          VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(space_id, person_id) DO UPDATE SET
          id=excluded.id, invited_by=excluded.invited_by, role=excluded.role, expires_ms=excluded.expires_ms",
         params![id, space, person, actor.user_id, role_name, expires_ms],
-    )?;
-    Ok(db.query_row(
-        "SELECT i.id, i.space_id, i.person_id, i.invited_by, i.role, i.expires_ms, s.name
+    )
+    .await?;
+    Ok(db
+        .query_row(
+            "SELECT i.id, i.space_id, i.person_id, i.invited_by, i.role, i.expires_ms, s.name
            FROM space_invites i JOIN spaces s ON s.id=i.space_id WHERE i.id=?",
-        [id],
-        space_invite_wire,
-    )?)
+            [id],
+            space_invite_wire,
+        )
+        .await?)
 }
 
 /// Only invitations addressed to this person, issued by a current owner.
-pub fn space_invites(db: &Connection, actor: &Actor) -> Result<Vec<Value>> {
-    let mut query = db.prepare(
-        "SELECT i.id, i.space_id, i.person_id, i.invited_by, i.role, i.expires_ms, s.name
+pub async fn space_invites(db: &mut Db, actor: &Actor) -> Result<Vec<Value>> {
+    let query = "SELECT i.id, i.space_id, i.person_id, i.invited_by, i.role, i.expires_ms, s.name
          FROM space_invites i JOIN spaces s ON s.id=i.space_id
          JOIN space_members m ON m.space_id=i.space_id AND m.user_id=i.invited_by AND m.role='owner'
-         WHERE i.person_id=? AND i.expires_ms>? ORDER BY i.expires_ms, i.id",
-    )?;
-    let mut pending: Vec<_> = query
-        .query_map(params![actor.user_id, now_ms()], space_invite_wire)?
-        .collect::<rusqlite::Result<_>>()?;
-    pending.extend(board_invites(db, &actor.user_id)?);
+         WHERE i.person_id=? AND i.expires_ms>? ORDER BY i.expires_ms, i.id";
+    let mut pending: Vec<_> = db
+        .query_map(query, params![actor.user_id, now_ms()], space_invite_wire)
+        .await?;
+    pending.extend(board_invites(db, &actor.user_id).await?);
     Ok(pending)
 }
 
 /// Consume a live invitation atomically; never overwrite a role assigned since issuance.
-pub fn accept_space_invite(db: &Connection, actor: &Actor, id: &str) -> Result<(String, bool)> {
+pub async fn accept_space_invite(db: &mut Db, actor: &Actor, id: &str) -> Result<(String, bool)> {
     if !actor.write {
         return Err(Error::Scope);
     }
     if id.starts_with("board:") {
-        return accept_board(db, actor, id);
+        return accept_board(db, actor, id).await;
     }
-    let tx = db.unchecked_transaction()?;
+    let mut tx = db.begin().await?;
     let (space, new_role): (String, String) = tx
         .query_row(
             "SELECT i.space_id, i.role FROM space_invites i JOIN space_members m
@@ -714,45 +1031,76 @@ pub fn accept_space_invite(db: &Connection, actor: &Actor, id: &str) -> Result<(
             params![id, actor.user_id, now_ms()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
+        .await
         .optional()?
         .ok_or(Error::NotFound("invite"))?;
-    let new = tx.execute(
-        "INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, ?)
+    // Used or revoked by another request meanwhile: it is not there any more.
+    if tx.execute("DELETE FROM space_invites WHERE id=?", [id]).await? == 0 {
+        return Err(Error::NotFound("invite"));
+    }
+    let new = tx
+        .execute(
+            "INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, ?)
          ON CONFLICT(space_id, user_id) DO NOTHING",
-        params![space, actor.user_id, new_role],
-    )? > 0;
-    tx.execute("DELETE FROM space_invites WHERE id=?", [id])?;
-    tx.commit()?;
+            params![space, actor.user_id, new_role],
+        )
+        .await?
+        > 0;
+    tx.commit().await?;
     Ok((space, new))
 }
 
 /// Revoke a pending invitation as a current owner.
-pub fn revoke_space_invite(db: &Connection, actor: &Actor, id: &str) -> Result<()> {
+pub async fn revoke_space_invite(db: &mut Db, actor: &Actor, id: &str) -> Result<()> {
     if id.starts_with("board:") {
-        let space: String = db
+        let (space, list, person): (String, String, String) = db
             .query_row(
-                "SELECT l.space_id FROM board_access a JOIN lists l ON a.list_id=l.id WHERE a.id=? AND a.accepted=0",
+                "SELECT l.space_id,l.id,a.user_id FROM board_access a JOIN lists l ON a.list_id=l.id
+                 WHERE a.id=? AND a.accepted=0",
                 [id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
+            .await
             .optional()?
             .ok_or(Error::NotFound("invite"))?;
-        owns(db, actor, &space)?;
-        db.execute("DELETE FROM board_access WHERE id=?", [id])?;
+        owns(db, actor, &space).await?;
+        void_mailed_invites(db, &space, Some(&list), &person).await?;
+        db.execute("DELETE FROM board_access WHERE id=?", [id]).await?;
         return Ok(());
     }
     let space: String = db
         .query_row("SELECT space_id FROM space_invites WHERE id=?", [id], |row| row.get(0))
+        .await
         .optional()?
         .ok_or(Error::NotFound("invite"))?;
-    owns(db, actor, &space)?;
-    db.execute("DELETE FROM space_invites WHERE id=?", [id])?;
+    owns(db, actor, &space).await?;
+    db.execute("DELETE FROM space_invites WHERE id=?", [id]).await?;
     Ok(())
 }
 
-/// Trusted, non-blocking acceptance into a private delivery queue. Do not log or expose the code.
+/// An invitation as it is mailed. `code` is a secret: never log or expose it, nor the link that holds it.
+pub struct InviteMail<'a> {
+    /// As it is typed: `ABCD-EFGH-JKLM-NPQR`.
+    pub code: &'a str,
+    /// The website's page that takes the code (a cloud hub only).
+    pub link: Option<&'a str>,
+    pub inviter: &'a str,
+    pub place: &'a str,
+    /// One list is shared, not a whole space.
+    pub list: bool,
+    pub lang: crate::letter::Lang,
+}
+
+/// Trusted, non-blocking acceptance into a private delivery queue (the address, the invitation).
 /// A positive acknowledgement means queued, never delivered.
-pub type InviteMailSink = dyn Fn(&str, &str, crate::letter::Lang) -> bool + Send + Sync;
+pub type InviteMailSink = dyn Fn(&str, &InviteMail) -> bool + Send + Sync;
+
+/// What a mailed invitation shares.
+#[derive(Clone, Copy)]
+pub enum Shared<'a> {
+    Space(&'a str),
+    List(&'a str),
+}
 
 fn invite_mail_address(email: &str) -> Option<String> {
     let email = email.trim();
@@ -780,156 +1128,331 @@ fn invite_mail_address(email: &str) -> Option<String> {
     Some(format!("{local}@{}", domain.to_ascii_lowercase()))
 }
 
-/// Never resolves input against people; possession of the emailed code proves access to the mailbox.
-/// The database stores only the high-entropy code hash, no email address.
-pub fn queue_email_invite(
-    db: &Connection,
+/// Letters of a mailed invitation's code (80 bits).
+const MAIL_CODE_LENGTH: usize = 16;
+/// Invitations one person mails in a day, and those one address gets in a day from everyone.
+const MAILS_PER_INVITER: i64 = 20;
+const MAILS_PER_ADDRESS: i64 = 5;
+
+/// A name someone gave themselves or a space, in a letter to a stranger: one line and nothing a mail program would
+/// make a link of. Empty if it is not fit.
+fn mailed_name(name: &str) -> String {
+    let name = crate::hub::one_line(name);
+    let chars: Vec<char> = name.chars().collect();
+    let domain = chars
+        .windows(4)
+        .any(|part| part[0].is_alphanumeric() && part[1] == '.' && part[2].is_alphabetic() && part[3].is_alphabetic());
+    if domain || name.contains(['/', '\\', '@']) {
+        return String::new();
+    }
+    chars.into_iter().take(60).collect()
+}
+
+/// Mails a one-time invitation to `email`: to a space, or to one list of it. The answer is the same whether the
+/// address has an account or not. The database keeps the code's hash, never the code, and the address until the
+/// invitation runs out (it is who the code lets in). A newer invitation of the address to the same place replaces
+/// the one before. `app_url`: the website, for the link.
+pub async fn queue_email_invite(
+    db: &mut Db,
     actor: &Actor,
-    space: &str,
+    shared: Shared<'_>,
     email: &str,
     role: &str,
+    app_url: Option<&str>,
     queue: Option<&InviteMailSink>,
 ) -> Result<()> {
     let queue = queue.ok_or_else(|| invalid("mail_unavailable", "no email provider configured"))?;
-    owns(db, actor, space)?;
+    let (space, list, place) = match shared {
+        Shared::Space(space) => {
+            owns(db, actor, space).await?;
+            let name: String = db
+                .query_row("SELECT name FROM spaces WHERE id=?", [space], |r| r.get(0))
+                .await?;
+            (space.to_owned(), None, name)
+        }
+        Shared::List(list) => {
+            let board = list_row(db, list).await?.ok_or(Error::NotFound("list"))?;
+            owns(db, actor, &board.space_id).await?;
+            if board.is_default || is_personal(db, &board.space_id, &actor.user_id).await? {
+                return Err(invalid("list_id", "choose a shared board"));
+            }
+            (board.space_id, Some(list), board.name)
+        }
+    };
     let email = invite_mail_address(email).ok_or_else(|| invalid("email", "unsupported email address"))?;
+    let kept = email.to_lowercase();
     if !matches!(role, "editor" | "viewer") {
         return Err(invalid("role", "editor or viewer"));
     }
-    let now = now_ms();
-    let tx = db.unchecked_transaction()?;
-    tx.execute("DELETE FROM email_space_invites WHERE expires_ms < ?", [now])?;
-    let sent: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM email_space_invites WHERE invited_by=? AND created_ms>?",
-        params![actor.user_id, now - 24 * 3600 * 1000],
-        |r| r.get(0),
-    )?;
-    if sent >= 20 {
-        return Err(invalid("mail_rate_limit", "too many invitations"));
+    if let (Some(list), Some(person)) = (list, person_by_email(db, &kept).await?)
+        && list_role(db, &person, list).await?.is_some()
+    {
+        return Ok(()); // they have it already
     }
-    let code = crate::random::token_urlsafe(32);
-    let hash = hex::encode(sha256(&SHA256, code.as_bytes()).as_ref());
+    let now = now_ms();
+    let day = now - 24 * 3600 * 1000;
+    let mut tx = db.begin().await?;
+    // Counted one at a time, so that many at once do not all find room.
+    tx.exclusive("ondaero-hub-mailed-invites").await?;
+    forget_mailed_invites(&mut tx).await?;
+    for (column, value, most) in [
+        ("invited_by", &actor.user_id, MAILS_PER_INVITER),
+        ("email", &kept, MAILS_PER_ADDRESS),
+    ] {
+        let query = format!("SELECT COUNT(*) FROM email_space_invites WHERE {column}=? AND created_ms>?");
+        let mailed: i64 = tx.query_row(&query, params![value, day], |r| r.get(0)).await?;
+        if mailed >= most {
+            return Err(invalid("mail_rate_limit", "too many invitations"));
+        }
+    }
+    let code = crate::joining::code_of(MAIL_CODE_LENGTH);
+    let hash = mailed_hash(&code);
     tx.execute(
-        "INSERT INTO email_space_invites (code_hash,space_id,invited_by,role,created_ms,expires_ms)
-         VALUES (?,?,?,?,?,?)",
-        params![hash, space, actor.user_id, role, now, now + SPACE_INVITE_MS],
-    )?;
+        "INSERT INTO email_space_invites (code_hash,space_id,list_id,email,invited_by,role,created_ms,expires_ms)
+         VALUES (?,?,?,?,?,?,?,?)",
+        params![hash, space, list, kept, actor.user_id, role, now, now + SPACE_INVITE_MS],
+    )
+    .await?;
     // Publish only once the claim is durable. A full/closed provider queue has not
     // taken ownership of the code, so invalidate that unused hash immediately.
-    tx.commit()?;
-    let lang = person_lang(db, &actor.user_id)?.unwrap_or_default();
-    if !queue(&email, &code, lang) {
-        db.execute("DELETE FROM email_space_invites WHERE code_hash=?", [&hash])?;
+    tx.commit().await?;
+    // In the language of who reads it, if they have an account, else of who invites.
+    let reader = match person_by_email(db, &kept).await? {
+        Some(person) => person_lang(db, &person).await?,
+        None => None,
+    };
+    let lang = match reader {
+        Some(lang) => lang,
+        None => person_lang(db, &actor.user_id).await?.unwrap_or_default(),
+    };
+    // After `#`: the code stays in the browser, out of every server's log and of `Referer`.
+    let link = app_url.map(|url| format!("{url}/join#{code}"));
+    let mail = InviteMail {
+        code: &crate::joining::shown(&code),
+        link: link.as_deref(),
+        inviter: &mailed_name(&user_name(db, &actor.user_id).await?.unwrap_or_default()),
+        place: &mailed_name(&place),
+        list: list.is_some(),
+        lang,
+    };
+    if !queue(&email, &mail) {
+        db.execute("DELETE FROM email_space_invites WHERE code_hash=?", [&hash])
+            .await?;
         return Err(invalid("mail_failed", "email could not be queued"));
     }
+    db.execute(
+        "UPDATE email_space_invites SET used_ms=?1 WHERE used_ms IS NULL AND email=?2 AND space_id=?3 AND (list_id=?4 OR (?4 IS NULL AND list_id IS NULL))
+         AND code_hash<>?5",
+        params![now, kept, space, list, hash],
+    ).await?;
     Ok(())
 }
 
-pub fn claim_email_invite(db: &Connection, actor: &Actor, code: &str) -> Result<(String, bool)> {
+/// Mailed invitations that ran out go, with their addresses.
+pub async fn forget_mailed_invites(db: &mut Db) -> Result<()> {
+    db.execute("DELETE FROM email_space_invites WHERE expires_ms < ?", [now_ms()])
+        .await?;
+    Ok(())
+}
+
+fn mailed_hash(code: &str) -> String {
+    hex::encode(sha256(&SHA256, code.as_bytes()).as_ref())
+}
+
+/// The hash of a code as given: letters in any case and with any dashes, or one mailed before codes were letters
+/// (43 characters, as they are).
+fn given_hash(code: &str) -> Option<String> {
+    let code = code.trim();
+    if code.len() == 43 {
+        return Some(mailed_hash(code));
+    }
+    let code = (code.len() <= 64).then(|| crate::joining::normal(code))?;
+    (code.len() == MAIL_CODE_LENGTH).then(|| mailed_hash(&code))
+}
+
+/// A mailed invitation that is still good: not used, not out of time, its inviter still an owner and its list there.
+pub struct MailedInvite {
+    hash: String,
+    space: String,
+    list: Option<String>,
+    role: String,
+    /// Whom it was mailed to; none for one from before this was kept.
+    pub email: Option<String>,
+    pub inviter: String,
+    pub place: String,
+}
+
+impl MailedInvite {
+    pub fn kind(&self) -> &'static str {
+        if self.list.is_some() { "list" } else { "space" }
+    }
+
+    pub fn role(&self) -> &str {
+        &self.role
+    }
+}
+
+pub async fn mailed_invite(db: &mut Db, code: &str) -> Result<MailedInvite> {
+    let hash = given_hash(code).ok_or(Error::NotFound("invite"))?;
+    db.query_row(
+        "SELECT i.code_hash, i.space_id, i.list_id, i.role, i.email, u.name, COALESCE(l.name, s.name)
+         FROM email_space_invites i
+         JOIN spaces s ON s.id=i.space_id
+         JOIN users u ON u.id=i.invited_by
+         JOIN space_members m ON m.space_id=i.space_id AND m.user_id=i.invited_by AND m.role='owner'
+         LEFT JOIN lists l ON l.id=i.list_id AND l.space_id=i.space_id AND l.deleted=0
+         WHERE i.code_hash=? AND i.used_ms IS NULL AND i.expires_ms>? AND (i.list_id IS NULL OR l.id IS NOT NULL)",
+        params![hash, now_ms()],
+        |r| {
+            Ok(MailedInvite {
+                hash: r.get(0)?,
+                space: r.get(1)?,
+                list: r.get(2)?,
+                role: r.get(3)?,
+                email: r.get(4)?,
+                inviter: r.get(5)?,
+                place: r.get(6)?,
+            })
+        },
+    )
+    .await
+    .optional()?
+    .ok_or(Error::NotFound("invite"))
+}
+
+/// Uses a mailed invitation up for the caller: the space they are in now (`board:<list>` for one list), and whether
+/// they were not before.
+pub async fn claim_email_invite(db: &mut Db, actor: &Actor, code: &str) -> Result<(String, bool)> {
     if !actor.write {
         return Err(Error::Scope);
     }
-    if code.len() != 43
-        || !code
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-    {
+    let mut tx = db.begin().await?;
+    let invite = mailed_invite(&mut tx, code).await?;
+    // It lets one person in: of two who use it at once, the second finds it used.
+    let used = tx
+        .execute(
+            "UPDATE email_space_invites SET used_ms=? WHERE code_hash=? AND used_ms IS NULL",
+            params![now_ms(), invite.hash],
+        )
+        .await?;
+    if used == 0 {
         return Err(Error::NotFound("invite"));
     }
-    let hash = hex::encode(sha256(&SHA256, code.as_bytes()).as_ref());
-    let tx = db.unchecked_transaction()?;
-    let (space, role): (String, String) = tx
-        .query_row(
-            "SELECT i.space_id,i.role FROM email_space_invites i JOIN space_members m
-         ON m.space_id=i.space_id AND m.user_id=i.invited_by AND m.role='owner'
-         WHERE i.code_hash=? AND i.used_ms IS NULL AND i.expires_ms>?",
-            params![hash, now_ms()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?
-        .ok_or(Error::NotFound("invite"))?;
-    let new = tx.execute(
-        "INSERT INTO space_members (space_id,user_id,role) VALUES (?,?,?)
-         ON CONFLICT(space_id,user_id) DO NOTHING",
-        params![space, actor.user_id, role],
-    )? > 0;
-    tx.execute(
-        "UPDATE email_space_invites SET used_ms=? WHERE code_hash=?",
-        params![now_ms(), hash],
-    )?;
-    tx.commit()?;
-    Ok((space, new))
+    let (place, new) = match &invite.list {
+        None => {
+            let new = tx
+                .execute(
+                    "INSERT INTO space_members (space_id,user_id,role) VALUES (?,?,?)
+                 ON CONFLICT(space_id,user_id) DO NOTHING",
+                    params![invite.space, actor.user_id, invite.role],
+                )
+                .await?
+                > 0;
+            (invite.space.clone(), new)
+        }
+        // In the whole space already.
+        Some(_) if self::role(&mut tx, &actor.user_id, &invite.space).await?.is_some() => (invite.space.clone(), false),
+        Some(list) => {
+            let new = list_role(&mut tx, &actor.user_id, list).await?.is_none();
+            if new {
+                tx.execute(
+                    "INSERT INTO board_access(id,list_id,user_id,invited_by,role,expires_ms,accepted)
+                     SELECT ?1,list_id,?2,invited_by,role,expires_ms,1 FROM email_space_invites WHERE code_hash=?3
+                     ON CONFLICT(list_id,user_id) DO UPDATE SET role=excluded.role,invited_by=excluded.invited_by,
+                     accepted=1",
+                    params![format!("board:{}", crate::random::id()), actor.user_id, invite.hash],
+                )
+                .await?;
+            }
+            (format!("board:{list}"), new)
+        }
+    };
+    tx.commit().await?;
+    Ok((place, new))
+}
+
+/// Someone taken out of a space (or off one list): the invitations mailed to them before no longer let them in.
+async fn void_mailed_invites(db: &mut Db, space: &str, list: Option<&str>, person: &str) -> Result<()> {
+    db.execute(
+        "UPDATE email_space_invites SET used_ms=?1 WHERE used_ms IS NULL AND space_id=?2
+         AND (?3 IS NULL OR list_id=?3) AND email=(SELECT lower(email) FROM users WHERE id=?4)",
+        params![now_ms(), space, list, person],
+    )
+    .await?;
+    Ok(())
 }
 
 /// Takes a person out of a space (an owner does it, or they leave): the tasks that had them assigned, as they
 /// are now.
-pub fn remove_member(db: &Connection, actor: &Actor, space: &str, person: &str) -> Result<Vec<Task>> {
+pub async fn remove_member(db: &mut Db, actor: &Actor, space: &str, person: &str) -> Result<Vec<Task>> {
+    if let Some(list) = space.strip_prefix("board:") {
+        return remove_guest(db, actor, list, person).await;
+    }
+    let mut tx = db.begin().await?;
+    lock_space(&mut tx, space).await?;
     if person != actor.user_id {
-        owns(db, actor, space)?;
+        owns(&mut tx, actor, space).await?;
     } else {
-        readable(db, actor, space, "space")?;
+        readable(&mut tx, actor, space, "space").await?;
         if !actor.write {
             return Err(Error::Scope);
         }
     }
-    let role = self::role(db, person, space)?.ok_or(Error::NotFound("member"))?;
-    if role == Role::Owner && owners(db, space)? == 1 {
+    let role = self::role(&mut tx, person, space)
+        .await?
+        .ok_or(Error::NotFound("member"))?;
+    if role == Role::Owner && owners(&mut tx, space).await? == 1 {
         return Err(invalid("person_id", "a space keeps at least one owner"));
     }
-    if is_personal(db, space, person)? {
+    if is_personal(&mut tx, space, person).await? {
         return Err(invalid("person_id", "a person keeps their own space"));
     }
-    db.execute(
+    void_mailed_invites(&mut tx, space, None, person).await?;
+    tx.execute(
         "DELETE FROM space_members WHERE space_id = ? AND user_id = ?",
         params![space, person],
-    )?;
-    let mut changed = Vec::new();
-    for mut task in tasks_in_space(db, space)? {
-        if task.assignees.iter().any(|assigned| assigned == person) {
-            task.assignees.retain(|assigned| assigned != person);
-            task.touched();
-            save(db, &task)?;
-            changed.push(task);
-        }
-    }
+    )
+    .await?;
+    let tasks = tasks_to_change(&mut tx, "space_id = ? AND deleted = 0", params![space]).await?;
+    let changed = unassign(&mut tx, tasks, person).await?;
+    tx.commit().await?;
     Ok(changed)
 }
 
 /// A space of the person's own (made with them, with a default list) that they own.
-fn is_personal(db: &Connection, space: &str, person: &str) -> Result<bool> {
-    let defaults: i64 = db.query_row(
-        "SELECT COUNT(*) FROM lists WHERE space_id = ? AND is_default = 1",
-        [space],
-        |row| row.get(0),
-    )?;
-    Ok(defaults > 0 && self::role(db, person, space)? == Some(Role::Owner))
-}
-
-fn tasks_in_space(db: &Connection, space: &str) -> Result<Vec<Task>> {
-    let mut query = db.prepare("SELECT * FROM tasks WHERE space_id = ? AND deleted = 0")?;
-    Ok(query.query_map([space], task_of)?.collect::<rusqlite::Result<_>>()?)
+async fn is_personal(db: &mut Db, space: &str, person: &str) -> Result<bool> {
+    let defaults: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM lists WHERE space_id = ? AND is_default = 1",
+            [space],
+            |row| row.get(0),
+        )
+        .await?;
+    Ok(defaults > 0 && self::role(db, person, space).await? == Some(Role::Owner))
 }
 
 /// Everyone on this hub (to put in a space): `{id, name}`.
-pub fn people(db: &Connection) -> Result<Vec<Value>> {
-    let mut query = db.prepare("SELECT id, name FROM users ORDER BY created_ms, rowid")?;
-    let rows = query.query_map([], |row| {
-        Ok(json!({"id": row.get::<_, String>(0)?, "name": row.get::<_, String>(1)?}))
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+pub async fn people(db: &mut Db) -> Result<Vec<Value>> {
+    let query = "SELECT id, name FROM users ORDER BY created_ms, rowid";
+    let rows = db
+        .query_map(query, (), |row| {
+            Ok(json!({"id": row.get::<_, String>(0)?, "name": row.get::<_, String>(1)?}))
+        })
+        .await?;
+    Ok(rows)
 }
 
 /// The people `user` knows on a cloud hub: themselves and everyone in a space with them, `{id, name}`.
-pub fn people_of(db: &Connection, user: &str) -> Result<Vec<Value>> {
-    let mut query = db.prepare(
-        "SELECT id, name FROM users WHERE id = ?1 OR id IN \
+pub async fn people_of(db: &mut Db, user: &str) -> Result<Vec<Value>> {
+    let query = "SELECT id, name FROM users WHERE id = ?1 OR id IN \
          (SELECT b.user_id FROM space_members a JOIN space_members b ON b.space_id = a.space_id WHERE a.user_id = ?1) \
-         ORDER BY created_ms, rowid",
-    )?;
-    let rows = query.query_map([user], |row| {
-        Ok(json!({"id": row.get::<_, String>(0)?, "name": row.get::<_, String>(1)?}))
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+         ORDER BY created_ms, rowid";
+    let rows = db
+        .query_map(query, [user], |row| {
+            Ok(json!({"id": row.get::<_, String>(0)?, "name": row.get::<_, String>(1)?}))
+        })
+        .await?;
+    Ok(rows)
 }
 
 // A person's own profile: name and e-mail
@@ -953,45 +1476,49 @@ pub fn clean_email(text: &str) -> Option<String> {
 }
 
 /// Who a person is, to themselves: `{person_id, name, email}` (the welcome's `me`).
-pub fn me_wire(db: &Connection, person: &str) -> Result<Value> {
+pub async fn me_wire(db: &mut Db, person: &str) -> Result<Value> {
     let (name, email) = db
         .query_row("SELECT name, email FROM users WHERE id = ?", [person], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
         })
+        .await
         .optional()?
         .unwrap_or_default();
     Ok(json!({"person_id": person, "name": name, "email": email}))
 }
 
 /// The language of a person's e-mails, as their app last said: `None` when it never did.
-pub fn person_lang(db: &Connection, person: &str) -> Result<Option<crate::letter::Lang>> {
+pub async fn person_lang(db: &mut Db, person: &str) -> Result<Option<crate::letter::Lang>> {
     let kept: Option<String> = db
         .query_row("SELECT lang FROM users WHERE id = ?", [person], |row| row.get(0))
+        .await
         .optional()?
         .flatten();
     Ok(kept.as_deref().and_then(crate::letter::Lang::parse))
 }
 
 /// Keeps `lang` as the language of a person's e-mails.
-pub fn set_person_lang(db: &Connection, person: &str, lang: crate::letter::Lang) -> Result<()> {
-    db.execute("UPDATE users SET lang = ? WHERE id = ?", params![lang.code(), person])?;
+pub async fn set_person_lang(db: &mut Db, person: &str, lang: crate::letter::Lang) -> Result<()> {
+    db.execute("UPDATE users SET lang = ? WHERE id = ?", params![lang.code(), person])
+        .await?;
     Ok(())
 }
 
 /// The person whose e-mail this is (any case).
-pub fn person_by_email(db: &Connection, email: &str) -> Result<Option<String>> {
+pub async fn person_by_email(db: &mut Db, email: &str) -> Result<Option<String>> {
     Ok(db
         .query_row(
             "SELECT id FROM users WHERE lower(email) = lower(?) LIMIT 1",
             [email],
             |row| row.get(0),
         )
+        .await
         .optional()?)
 }
 
 /// Changes a person's name and e-mail (`None`: as it is; an e-mail of `""` removes it): who they are now. A name
 /// or an address that does not pass is `invalid`; an address of someone else's is `EmailTaken`.
-pub fn set_profile(db: &Connection, person: &str, name: Option<&str>, email: Option<&str>) -> Result<Value> {
+pub async fn set_profile(db: &mut Db, person: &str, name: Option<&str>, email: Option<&str>) -> Result<Value> {
     let name = name.map(person_name).transpose()?;
     let email = match email.map(str::trim) {
         None => None,
@@ -1000,46 +1527,54 @@ pub fn set_profile(db: &Connection, person: &str, name: Option<&str>, email: Opt
             clean_email(text).ok_or_else(|| invalid("email", "not an e-mail address"))?,
         )),
     };
-    if user_name(db, person)?.is_none() {
+    // A savepoint inside a caller's transaction: an address refused there leaves the rest of it as it was.
+    let mut tx = db.begin().await?;
+    if user_name(&mut tx, person).await?.is_none() {
         return Err(Error::NotFound("person"));
     }
     if let Some(Some(email)) = &email
-        && person_by_email(db, email)?.is_some_and(|other| other != person)
+        && person_by_email(&mut tx, email)
+            .await?
+            .is_some_and(|other| other != person)
     {
         return Err(Error::EmailTaken);
     }
-    // The e-mail first: it is the one that may be refused, and then nothing has changed (no transaction of its own,
-    // so it may run in a caller's).
     if let Some(email) = &email {
-        db.execute("UPDATE users SET email = ? WHERE id = ?", params![email, person])
+        tx.execute("UPDATE users SET email = ? WHERE id = ?", params![email, person])
+            .await
             .map_err(taken)?;
     }
     if let Some(name) = &name {
-        db.execute("UPDATE users SET name = ? WHERE id = ?", params![name, person])?;
+        tx.execute("UPDATE users SET name = ? WHERE id = ?", params![name, person])
+            .await?;
     }
-    me_wire(db, person)
+    let me = me_wire(&mut tx, person).await?;
+    tx.commit().await?;
+    Ok(me)
 }
 
 /// A unique index refusing the row: the e-mail is someone else's.
-fn taken(error: rusqlite::Error) -> Error {
-    match error.sqlite_error_code() {
-        Some(rusqlite::ErrorCode::ConstraintViolation) => Error::EmailTaken,
-        _ => Error::Db(error),
+fn taken(error: crate::db::Error) -> Error {
+    if error.is_unique() {
+        Error::EmailTaken
+    } else {
+        Error::Db(error)
     }
 }
 
 // Cloud accounts
 
 /// A new cloud account: a person with this (verified) e-mail, a space and a list of their own, made in one go.
-pub fn add_account(db: &Connection, name: &str, email: &str, time_zone: Option<&str>) -> Result<String> {
-    let tx = db.unchecked_transaction()?;
-    let (person, _, _) = add_user(&tx, name)?;
+pub async fn add_account(db: &mut Db, name: &str, email: &str, time_zone: Option<&str>) -> Result<String> {
+    let mut tx = db.begin().await?;
+    let (person, _, _) = add_user(&mut tx, name).await?;
     tx.execute(
         "UPDATE users SET email = ?, created_via = 'signup', time_zone = ? WHERE id = ?",
         params![email, time_zone, person],
     )
+    .await
     .map_err(taken)?;
-    tx.commit()?;
+    tx.commit().await?;
     Ok(person)
 }
 
@@ -1050,28 +1585,30 @@ pub fn valid_time_zone(name: &str) -> bool {
 
 /// A person's own time zone, from their device. It is kept for when "today" becomes each person's; until then the
 /// hub's clock counts.
-pub fn set_time_zone(db: &Connection, person: &str, zone: &str) -> Result<()> {
+pub async fn set_time_zone(db: &mut Db, person: &str, zone: &str) -> Result<()> {
     if !valid_time_zone(zone) {
         return Err(invalid("tz", "an IANA time zone"));
     }
-    db.execute("UPDATE users SET time_zone = ? WHERE id = ?", params![zone, person])?;
+    db.execute("UPDATE users SET time_zone = ? WHERE id = ?", params![zone, person])
+        .await?;
     Ok(())
 }
 
 /// Whether the operator blocked the person (`users.disabled_ms`).
-pub fn disabled(db: &Connection, person: &str) -> Result<bool> {
+pub async fn disabled(db: &mut Db, person: &str) -> Result<bool> {
     Ok(db
         .query_row(
             "SELECT disabled_ms IS NOT NULL FROM users WHERE id = ?",
             [person],
             |row| row.get::<_, bool>(0),
         )
+        .await
         .optional()?
         .unwrap_or(false))
 }
 
 /// Whether the person owns the hub: its first person ("Owner"), or anyone with an owner device.
-pub fn owns_hub(db: &Connection, person: &str) -> Result<bool> {
+pub async fn owns_hub(db: &mut Db, person: &str) -> Result<bool> {
     Ok(db
         .query_row(
             "SELECT 1 WHERE ? = (SELECT id FROM users ORDER BY created_ms, rowid LIMIT 1) \
@@ -1079,6 +1616,7 @@ pub fn owns_hub(db: &Connection, person: &str) -> Result<bool> {
             [person],
             |_| Ok(()),
         )
+        .await
         .optional()?
         .is_some())
 }
@@ -1089,7 +1627,7 @@ pub fn owns_hub(db: &Connection, person: &str) -> Result<bool> {
 pub const PERSON_INVITE_MS: i64 = 7 * 24 * 3600 * 1000;
 
 /// A pending person invite, as hub owners list it (never its code).
-fn person_invite_wire(row: &Row<'_>) -> rusqlite::Result<Value> {
+fn person_invite_wire(row: &Row) -> crate::db::Result<Value> {
     Ok(json!({
         "id": row.get::<_, String>("id")?,
         "name": row.get::<_, String>("name")?,
@@ -1112,7 +1650,7 @@ pub struct NewPerson {
 
 /// Checks a person invite's fields as they came (`name`, `email`?, `space_id`?, `role`?) and whether `actor` may
 /// make it: a hub owner's device, or (with `space_id`) the space's owner.
-pub fn new_person(db: &Connection, actor: &Actor, hub_owner: bool, fields: &Object) -> Result<NewPerson> {
+pub async fn new_person(db: &mut Db, actor: &Actor, hub_owner: bool, fields: &Object) -> Result<NewPerson> {
     let text = |key: &str| match fields.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Ok(Some(text.as_str())),
@@ -1129,12 +1667,12 @@ pub fn new_person(db: &Connection, actor: &Actor, hub_owner: bool, fields: &Obje
         return Err(invalid("role", "editor or viewer"));
     }
     match &space {
-        Some(space) => owns(db, actor, space)?,
+        Some(space) => owns(db, actor, space).await?,
         None if !hub_owner => return Err(Error::Forbidden("only a hub owner invites people".into())),
         None => {}
     }
     if let Some(email) = &email
-        && person_by_email(db, email)?.is_some()
+        && person_by_email(db, email).await?.is_some()
     {
         return Err(Error::EmailTaken);
     }
@@ -1147,9 +1685,10 @@ pub fn new_person(db: &Connection, actor: &Actor, hub_owner: bool, fields: &Obje
 }
 
 /// Keeps a person invite, found later by the SHA-256 of its proof: `{id, expires_ms}`.
-pub fn add_person_invite(db: &Connection, actor: &Actor, new: &NewPerson, proof_hash: &str) -> Result<Value> {
+pub async fn add_person_invite(db: &mut Db, actor: &Actor, new: &NewPerson, proof_hash: &str) -> Result<Value> {
     let now = now_ms();
-    db.execute("DELETE FROM person_invites WHERE expires_ms <= ?", [now])?;
+    db.execute("DELETE FROM person_invites WHERE expires_ms <= ?", [now])
+        .await?;
     let id = crate::random::id();
     let expires_ms = now + PERSON_INVITE_MS;
     db.execute(
@@ -1166,27 +1705,28 @@ pub fn add_person_invite(db: &Connection, actor: &Actor, new: &NewPerson, proof_
             now,
             expires_ms
         ],
-    )?;
+    )
+    .await?;
     Ok(json!({"id": id, "expires_ms": expires_ms}))
 }
 
 /// The pending person invites: all of them to a hub owner, else those the person made.
-pub fn person_invites(db: &Connection, actor: &Actor, hub_owner: bool) -> Result<Vec<Value>> {
-    let mut query = db.prepare(
-        "SELECT i.*, s.name AS space_name FROM person_invites i LEFT JOIN spaces s ON s.id = i.space_id \
-         WHERE i.expires_ms > ? AND (? OR i.invited_by = ?) ORDER BY i.created_ms, i.id",
-    )?;
-    Ok(query
-        .query_map(params![now_ms(), hub_owner, actor.user_id], person_invite_wire)?
-        .collect::<rusqlite::Result<_>>()?)
+pub async fn person_invites(db: &mut Db, actor: &Actor, hub_owner: bool) -> Result<Vec<Value>> {
+    let query = "SELECT i.*, s.name AS space_name FROM person_invites i LEFT JOIN spaces s ON s.id = i.space_id \
+         WHERE i.expires_ms > ? AND (? = 1 OR i.invited_by = ?) ORDER BY i.created_ms, i.id";
+    Ok(db
+        .query_map(query, params![now_ms(), hub_owner, actor.user_id], person_invite_wire)
+        .await?)
 }
 
 /// Revokes a person invite: a hub owner any, anyone else only their own (others are not found).
-pub fn revoke_person_invite(db: &Connection, actor: &Actor, hub_owner: bool, id: &str) -> Result<()> {
-    let gone = db.execute(
-        "DELETE FROM person_invites WHERE id = ? AND (? OR invited_by = ?)",
-        params![id, hub_owner, actor.user_id],
-    )?;
+pub async fn revoke_person_invite(db: &mut Db, actor: &Actor, hub_owner: bool, id: &str) -> Result<()> {
+    let gone = db
+        .execute(
+            "DELETE FROM person_invites WHERE id = ? AND (? = 1 OR invited_by = ?)",
+            params![id, hub_owner, actor.user_id],
+        )
+        .await?;
     if gone == 0 {
         return Err(Error::NotFound("invite"));
     }
@@ -1196,8 +1736,8 @@ pub fn revoke_person_invite(db: &Connection, actor: &Actor, hub_owner: bool, id:
 /// Uses up the live person invite whose proof hashes to `proof_hash`: the new person (with a space and a list of
 /// their own, and their e-mail unless someone took it meanwhile), and the space it puts them in, if its inviter
 /// still owns it. `None`: no such invite.
-pub fn take_person_invite(db: &Connection, proof_hash: &str) -> Result<Option<(String, Option<String>)>> {
-    let tx = db.unchecked_transaction()?;
+pub async fn take_person_invite(db: &mut Db, proof_hash: &str) -> Result<Option<(String, Option<String>)>> {
+    let mut tx = db.begin().await?;
     let found = tx
         .query_row(
             "SELECT id, name, email, space_id, role, invited_by FROM person_invites \
@@ -1214,29 +1754,36 @@ pub fn take_person_invite(db: &Connection, proof_hash: &str) -> Result<Option<(S
                 ))
             },
         )
+        .await
         .optional()?;
     let Some((id, name, email, space, role, by)) = found else {
         return Ok(None);
     };
-    tx.execute("DELETE FROM person_invites WHERE id = ?", [&id])?;
-    let (person, _, _) = add_user(&tx, &name)?;
-    if let Some(email) = &email
-        && person_by_email(&tx, email)?.is_none()
-    {
-        tx.execute("UPDATE users SET email = ? WHERE id = ?", params![email, person])?;
+    // It makes one person: of two who use it at once, the second finds it gone.
+    if tx.execute("DELETE FROM person_invites WHERE id = ?", [&id]).await? == 0 {
+        return Ok(None);
+    }
+    let (person, _, _) = add_user(&mut tx, &name).await?;
+    if let Some(email) = &email {
+        // An address someone else took meanwhile is left out.
+        match set_profile(&mut tx, &person, None, Some(email)).await {
+            Ok(_) | Err(Error::EmailTaken) => {}
+            Err(error) => return Err(error),
+        }
     }
     let space = match space {
-        Some(space) if self::role(&tx, &by, &space)? == Some(Role::Owner) => {
+        Some(space) if self::role(&mut tx, &by, &space).await? == Some(Role::Owner) => {
             tx.execute(
                 "INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, ?) \
                  ON CONFLICT(space_id, user_id) DO NOTHING",
                 params![space, person, role],
-            )?;
+            )
+            .await?;
             Some(space)
         }
         _ => None,
     };
-    tx.commit()?;
+    tx.commit().await?;
     Ok(Some((person, space)))
 }
 
@@ -1335,7 +1882,7 @@ fn columns_of_text(text: Option<String>) -> Vec<Column> {
         .collect()
 }
 
-fn list_of(row: &Row) -> rusqlite::Result<List> {
+fn list_of(row: &Row) -> crate::db::Result<List> {
     Ok(List {
         id: row.get("id")?,
         space_id: row.get("space_id")?,
@@ -1349,28 +1896,33 @@ fn list_of(row: &Row) -> rusqlite::Result<List> {
 
 /// Gives `list` the columns `columns` and moves the live tasks whose column is gone to the first column left (or
 /// to none, with no column left), each bumped as a change: the tasks moved. The list itself is not written.
-fn set_columns(db: &Connection, list: &mut List, columns: Vec<Column>) -> Result<Vec<Task>> {
+async fn set_columns(db: &mut Db, list: &mut List, columns: Vec<Column>) -> Result<Vec<Task>> {
     list.columns = columns;
     let first = list.columns.first().map(|column| column.id.clone());
     let mut moved = Vec::new();
-    let mut query = db.prepare("SELECT * FROM tasks WHERE list_id = ? AND deleted = 0 AND column_id IS NOT NULL")?;
-    let found: Vec<Task> = query.query_map([&list.id], task_of)?.collect::<rusqlite::Result<_>>()?;
+    let found = tasks_to_change(
+        db,
+        "list_id = ? AND deleted = 0 AND column_id IS NOT NULL",
+        params![list.id],
+    )
+    .await?;
     for mut task in found {
         if task.column_id.as_deref().is_some_and(|id| !list.has_column(id)) {
             task.column_id = first.clone();
             task.touched();
-            save(db, &task)?;
+            save(db, &task).await?;
             moved.push(task);
         }
     }
     Ok(moved)
 }
 
-fn write_columns(db: &Connection, list: &List) -> Result<()> {
+async fn write_columns(db: &mut Db, list: &List) -> Result<()> {
     db.execute(
         "UPDATE lists SET columns = ? WHERE id = ?",
         params![list.columns_wire().to_string(), list.id],
-    )?;
+    )
+    .await?;
     Ok(())
 }
 
@@ -1383,15 +1935,21 @@ pub struct ListChanged {
 
 /// Renames a list or gives it new columns (over the API): needs edit permission in its space. `columns` as
 /// `clean_columns` keeps them.
-pub fn update_list(
-    db: &Connection,
+pub async fn update_list(
+    db: &mut Db,
     actor: &Actor,
     id: &str,
     name: Option<&str>,
     columns: Option<&Value>,
 ) -> Result<ListChanged> {
-    let mut list = list_row(db, id)?.ok_or(Error::NotFound("list"))?;
-    write_board(db, actor, &list.id)?;
+    let mut tx = db.begin().await?;
+    let query = format!("SELECT * FROM lists WHERE id = ? AND deleted = 0{}", tx.for_update());
+    let mut list = tx
+        .query_row(&query, [id], list_of)
+        .await
+        .optional()?
+        .ok_or(Error::NotFound("list"))?;
+    write_board(&mut tx, actor, &list.id).await?;
     if let Some(name) = name {
         let name = py::clean(name, LIST_NAME_MAX);
         if name.is_empty() {
@@ -1402,91 +1960,104 @@ pub fn update_list(
     let columns = columns
         .map(|value| clean_columns(value).ok_or_else(|| invalid("columns", "a list of {id, name}")))
         .transpose()?;
-    let tx = db.unchecked_transaction()?;
     let moved = match columns {
-        Some(columns) => set_columns(&tx, &mut list, columns)?,
+        Some(columns) => set_columns(&mut tx, &mut list, columns).await?,
         None => Vec::new(),
     };
     list.updated_ms = now_ms().max(list.updated_ms + 1);
     tx.execute(
         "UPDATE lists SET name = ?, updated_ms = ? WHERE id = ?",
         params![list.name, list.updated_ms, list.id],
-    )?;
-    write_columns(&tx, &list)?;
-    tx.commit()?;
+    )
+    .await?;
+    write_columns(&mut tx, &list).await?;
+    tx.commit().await?;
     Ok(ListChanged { list, moved })
 }
 
-fn list_row(db: &Connection, id: &str) -> Result<Option<List>> {
+async fn list_row(db: &mut Db, id: &str) -> Result<Option<List>> {
     Ok(db
         .query_row("SELECT * FROM lists WHERE id = ? AND deleted = 0", [id], list_of)
+        .await
         .optional()?)
 }
 
+/// `list_row` for a task about to be put there: the list is not deleted before this transaction ends.
+async fn list_to_fill(tx: &mut Db, id: &str) -> Result<Option<List>> {
+    let query = format!("SELECT * FROM lists WHERE id = ? AND deleted = 0{}", tx.for_share());
+    Ok(tx.query_row(&query, [id], list_of).await.optional()?)
+}
+
 /// The lists a person sees, space by space.
-pub fn lists_of(db: &Connection, user: &str) -> Result<Vec<List>> {
-    let mut query = db.prepare(
-        "SELECT l.*,m.space_id AS visible_space FROM lists l JOIN list_access m ON m.list_id=l.id JOIN spaces s ON s.id = l.space_id \
-         WHERE m.user_id = ? AND l.deleted = 0 ORDER BY s.created_ms, s.rowid, l.position, l.created_ms, l.rowid",
-    )?;
-    Ok(query
-        .query_map([user], |r| {
+pub async fn lists_of(db: &mut Db, user: &str) -> Result<Vec<List>> {
+    let query = "SELECT l.*,m.space_id AS visible_space FROM lists l JOIN list_access m ON m.list_id=l.id JOIN spaces s ON s.id = l.space_id \
+         WHERE m.user_id = ? AND l.deleted = 0 ORDER BY s.created_ms, s.rowid, l.position, l.created_ms, l.rowid";
+    Ok(db
+        .query_map(query, [user], |r| {
             let mut l = list_of(r)?;
             l.space_id = r.get("visible_space")?;
             Ok(l)
-        })?
-        .collect::<rusqlite::Result<_>>()?)
+        })
+        .await?)
 }
 
 /// Where a task goes when no list is named: the first list of the first space the person owns.
-fn default_list(db: &Connection, user: &str) -> Result<List> {
+async fn default_list(db: &mut Db, user: &str) -> Result<List> {
     let found = db
         .query_row(
             "SELECT l.* FROM lists l JOIN space_members m ON m.space_id = l.space_id JOIN spaces s ON s.id = l.space_id \
              WHERE m.user_id = ? AND m.role IN ('owner', 'editor') AND l.deleted = 0 \
-             ORDER BY m.role = 'owner' DESC, s.created_ms, l.is_default DESC, l.position, l.created_ms LIMIT 1",
+             ORDER BY CASE m.role WHEN 'owner' THEN 0 ELSE 1 END, s.created_ms, l.is_default DESC, l.position, l.created_ms LIMIT 1",
             [user],
             list_of,
-        )
+        ).await
         .optional()?;
     found.ok_or_else(|| invalid("list_id", "you have no list to put a task in"))
 }
 
-pub fn list_lists(db: &Connection, actor: &Actor) -> Result<Vec<Value>> {
-    let spaces = spaces(db, &actor.user_id)?;
-    let mut counts = db.prepare("SELECT COUNT(*) FROM tasks WHERE list_id = ? AND deleted = 0 AND done = 0")?;
+pub async fn list_lists(db: &mut Db, actor: &Actor) -> Result<Vec<Value>> {
+    let spaces = spaces(db, &actor.user_id).await?;
+    let counts = "SELECT t.list_id, COUNT(*) FROM tasks t JOIN list_access a ON a.list_id = t.list_id \
+         WHERE a.user_id = ? AND t.deleted = 0 AND t.done = 0 GROUP BY t.list_id";
+    let open: std::collections::HashMap<String, i64> = db
+        .query_map(counts, [&actor.user_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .await?
+        .into_iter()
+        .collect();
     let mut out = Vec::new();
-    for list in lists_of(db, &actor.user_id)? {
+    for list in lists_of(db, &actor.user_id).await? {
         let (space_name, role) = spaces
             .iter()
             .find(|(id, _, _)| *id == list.space_id)
             .map(|(_, name, role)| (name.clone(), *role))
             .unwrap_or((String::new(), Role::Viewer));
-        let open: i64 = counts.query_row([&list.id], |row| row.get(0))?;
         out.push(json!({
             "id": list.id, "name": list.name, "space_id": list.space_id, "space_name": space_name,
-            "role": role.name(), "default": list.is_default, "open_tasks": open, "columns": list.columns_wire(),
+            "role": role.name(), "default": list.is_default, "open_tasks": open.get(&list.id).copied().unwrap_or(0),
+            "columns": list.columns_wire(),
         }));
     }
     Ok(out)
 }
 
-pub fn create_list(db: &Connection, actor: &Actor, name: &str, space: Option<&str>) -> Result<List> {
+pub async fn create_list(db: &mut Db, actor: &Actor, name: &str, space: Option<&str>) -> Result<List> {
     let name = py::clean(name, LIST_NAME_MAX);
     if name.is_empty() {
         return Err(invalid("name", "a name is needed"));
     }
     let space = match space {
         Some(space) => space.to_string(),
-        None => default_list(db, &actor.user_id)?.space_id,
+        None => default_list(db, &actor.user_id).await?.space_id,
     };
-    writable(db, actor, &space, "space")?;
+    writable(db, actor, &space, "space").await?;
     let now = now_ms();
-    let position: i64 = db.query_row(
-        "SELECT COALESCE(MAX(position), -1) + 1 FROM lists WHERE space_id = ?",
-        [&space],
-        |row| row.get(0),
-    )?;
+    let position: i64 = db
+        .query_row(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM lists WHERE space_id = ?",
+            [&space],
+            |row| row.get(0),
+        )
+        .await?;
     let list = List {
         id: crate::random::id(),
         space_id: space,
@@ -1499,14 +2070,15 @@ pub fn create_list(db: &Connection, actor: &Actor, name: &str, space: Option<&st
     db.execute(
         "INSERT INTO lists (id, space_id, name, position, is_default, created_ms, updated_ms) VALUES (?, ?, ?, ?, 0, ?, ?)",
         params![list.id, list.space_id, list.name, list.position, now, now],
-    )?;
+    ).await?;
     Ok(list)
 }
 
 /// A list named exactly so (letter case aside) among those the caller sees.
-pub fn list_named(db: &Connection, actor: &Actor, name: &str) -> Result<List> {
+pub async fn list_named(db: &mut Db, actor: &Actor, name: &str) -> Result<List> {
     let wanted = name.trim().to_lowercase();
-    let mut found: Vec<List> = lists_of(db, &actor.user_id)?
+    let mut found: Vec<List> = lists_of(db, &actor.user_id)
+        .await?
         .into_iter()
         .filter(|list| list.name.to_lowercase() == wanted)
         .collect();
@@ -1559,34 +2131,33 @@ pub struct Task {
     pub version: i64,
 }
 
-fn int_column(row: &Row, name: &str) -> rusqlite::Result<Option<i64>> {
+fn int_column(row: &Row, name: &str) -> crate::db::Result<Option<i64>> {
     Ok(match row.get_ref(name)? {
-        ValueRef::Null => None,
-        ValueRef::Integer(value) => Some(value),
-        ValueRef::Real(value) => Some(value as i64),
-        ValueRef::Text(text) => std::str::from_utf8(text).ok().and_then(py::parse_int),
-        ValueRef::Blob(_) => None,
+        Cell::Null => None,
+        Cell::Int(value) => Some(*value),
+        Cell::Real(value) => Some(*value as i64),
+        Cell::Text(text) => py::parse_int(text),
     })
 }
 
-fn text_column(row: &Row, name: &str) -> rusqlite::Result<Option<String>> {
+fn text_column(row: &Row, name: &str) -> crate::db::Result<Option<String>> {
     Ok(match row.get_ref(name)? {
-        ValueRef::Null => None,
-        ValueRef::Text(text) | ValueRef::Blob(text) => Some(String::from_utf8_lossy(text).into_owned()),
-        ValueRef::Integer(value) => Some(value.to_string()),
-        ValueRef::Real(value) => Some(value.to_string()),
+        Cell::Null => None,
+        Cell::Text(text) => Some(text.clone()),
+        Cell::Int(value) => Some(value.to_string()),
+        Cell::Real(value) => Some(value.to_string()),
     })
 }
 
 /// A JSON array kept as text (none, or not one: empty).
-fn json_column(row: &Row, name: &str) -> rusqlite::Result<Vec<Value>> {
+fn json_column(row: &Row, name: &str) -> crate::db::Result<Vec<Value>> {
     Ok(match text_column(row, name)?.map(|text| serde_json::from_str(&text)) {
         Some(Ok(Value::Array(items))) => items,
         _ => Vec::new(),
     })
 }
 
-fn string_column(row: &Row, name: &str) -> rusqlite::Result<Vec<String>> {
+fn string_column(row: &Row, name: &str) -> crate::db::Result<Vec<String>> {
     Ok(json_column(row, name)?
         .into_iter()
         .filter_map(|item| item.as_str().map(str::to_string))
@@ -1597,7 +2168,7 @@ fn json_text(items: impl Into<Value>) -> String {
     items.into().to_string()
 }
 
-fn task_of(row: &Row) -> rusqlite::Result<Task> {
+fn task_of(row: &Row) -> crate::db::Result<Task> {
     let text = |name| text_column(row, name).map(Option::unwrap_or_default);
     Ok(Task {
         id: text("id")?,
@@ -1630,15 +2201,46 @@ fn task_of(row: &Row) -> rusqlite::Result<Task> {
 }
 
 /// A task kept (deleted or not), whoever may see it.
-fn task_row(db: &Connection, id: &str) -> Result<Option<(Task, bool)>> {
+async fn task_row(db: &mut Db, id: &str) -> Result<Option<(Task, bool)>> {
+    task_in(db, id, "").await
+}
+
+async fn task_in(db: &mut Db, id: &str, lock: &str) -> Result<Option<(Task, bool)>> {
     Ok(db
-        .query_row("SELECT *, deleted AS gone FROM tasks WHERE id = ?", [id], |row| {
-            Ok((task_of(row)?, int_column(row, "gone")?.unwrap_or(0) != 0))
-        })
+        .query_row(
+            &format!("SELECT *, deleted AS gone FROM tasks WHERE id = ?{lock}"),
+            [id],
+            |row| Ok((task_of(row)?, int_column(row, "gone")?.unwrap_or(0) != 0)),
+        )
+        .await
         .optional()?)
 }
 
-fn save(db: &Connection, task: &Task) -> Result<()> {
+/// `task_row` about to be changed on what it says: nobody else changes it before this transaction ends, nor makes a
+/// task with this id if there is none.
+async fn task_held(tx: &mut Db, id: &str) -> Result<Option<(Task, bool)>> {
+    let lock = tx.for_update();
+    let found = task_in(tx, id, lock).await?;
+    if found.is_some() || !tx.postgres() {
+        return Ok(found);
+    }
+    tx.exclusive(&format!("task:{id}")).await?;
+    task_in(tx, id, lock).await
+}
+
+/// How the task is by now, if that is not how `known` (kept a moment ago) has it; and whether it is deleted. Only with
+/// PostgreSQL: SQLite's one connection is still the caller's, nobody changed anything since.
+pub async fn newer(db: &mut Db, known: &Task) -> Result<Option<(Task, bool)>> {
+    if !db.postgres() {
+        return Ok(None);
+    }
+    Ok(match task_row(db, &known.id).await? {
+        None => Some((known.clone(), true)),
+        Some((task, gone)) => (gone || task.version != known.version).then_some((task, gone)),
+    })
+}
+
+async fn save(db: &mut Db, task: &Task) -> Result<()> {
     db.execute(
         "INSERT INTO tasks (id, title, done, done_at_ms, created_ms, updated_ms, deleted, due_ms, list_id, space_id, \
          created_by, note, due_date, due_time, plan_day, remind_at_ms, remind_sent_ms, remind_devices, version, \
@@ -1680,7 +2282,7 @@ fn save(db: &Connection, task: &Task) -> Result<()> {
             json_text(task.attachments.clone()),
             task.column_id,
         ],
-    )?;
+    ).await?;
     Ok(())
 }
 
@@ -1778,10 +2380,12 @@ impl Task {
 }
 
 /// A task the caller may see.
-pub fn get_task(db: &Connection, actor: &Actor, id: &str) -> Result<Task> {
-    match task_row(db, id)? {
+pub async fn get_task(db: &mut Db, actor: &Actor, id: &str) -> Result<Task> {
+    match task_row(db, id).await? {
         Some((task, false)) => {
-            list_role(db, &actor.user_id, &task.list_id)?.ok_or(Error::NotFound("task"))?;
+            list_role(db, &actor.user_id, &task.list_id)
+                .await?
+                .ok_or(Error::NotFound("task"))?;
             Ok(task)
         }
         _ => Err(Error::NotFound("task")),
@@ -1790,9 +2394,8 @@ pub fn get_task(db: &Connection, actor: &Actor, id: &str) -> Result<Task> {
 
 /// Returns the caller's own planned tasks. Legacy days belong here only for a workspace
 /// with a single member and a personal default list; shared legacy days stay unmodified.
-pub fn personal_plan(db: &Connection, actor: &Actor) -> Result<Vec<(String, String)>> {
-    let mut q = db.prepare(
-        "WITH own AS (
+pub async fn personal_plan(db: &mut Db, actor: &Actor) -> Result<Vec<(String, String)>> {
+    let q = "WITH own AS (
             SELECT t.id, CASE WHEN p.task_id IS NOT NULL THEN p.day
                 WHEN EXISTS (SELECT 1 FROM lists l WHERE l.space_id=t.space_id AND l.is_default=1)
                      AND NOT EXISTS (SELECT 1 FROM space_members o
@@ -1801,19 +2404,19 @@ pub fn personal_plan(db: &Connection, actor: &Actor) -> Result<Vec<(String, Stri
             FROM tasks t JOIN list_access m ON m.list_id=t.list_id AND m.user_id=?
             LEFT JOIN member_task_plan p ON p.task_id=t.id AND p.person_id=m.user_id
             WHERE t.deleted=0
-         ) SELECT id, day FROM own WHERE day IS NOT NULL ORDER BY day,id",
-    )?;
-    let rows = q.query_map([&actor.user_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+         ) SELECT id, day FROM own WHERE day IS NOT NULL ORDER BY day,id";
+    Ok(db
+        .query_map(q, [&actor.user_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .await?)
 }
 
 /// Planning is personal, even for a viewer of a shared task. A read-only token cannot write.
 /// Keep a NULL row to explicitly override a legacy personal day without changing legacy clients.
-pub fn set_personal_plan(db: &Connection, actor: &Actor, task_id: &str, day: Option<&str>) -> Result<()> {
+pub async fn set_personal_plan(db: &mut Db, actor: &Actor, task_id: &str, day: Option<&str>) -> Result<()> {
     if !actor.write {
         return Err(Error::Scope);
     }
-    get_task(db, actor, task_id)?;
+    get_task(db, actor, task_id).await?;
     let day = day
         .map(|day| valid_date(day).ok_or_else(|| invalid("day", "expected a date YYYY-MM-DD")))
         .transpose()?;
@@ -1821,33 +2424,63 @@ pub fn set_personal_plan(db: &Connection, actor: &Actor, task_id: &str, day: Opt
         "INSERT INTO member_task_plan (person_id,task_id,day) VALUES (?,?,?)
          ON CONFLICT(person_id,task_id) DO UPDATE SET day=excluded.day",
         params![actor.user_id, task_id, day],
-    )?;
+    )
+    .await?;
     Ok(())
 }
 
-fn task_to_change(db: &Connection, actor: &Actor, id: &str) -> Result<Task> {
-    let task = get_task(db, actor, id)?;
-    write_board(db, actor, &task.list_id)?;
+async fn task_to_change(tx: &mut Db, actor: &Actor, id: &str) -> Result<Task> {
+    let lock = tx.for_update();
+    let Some((task, false)) = task_in(tx, id, lock).await? else {
+        return Err(Error::NotFound("task"));
+    };
+    list_role(tx, &actor.user_id, &task.list_id)
+        .await?
+        .ok_or(Error::NotFound("task"))?;
+    write_board(tx, actor, &task.list_id).await?;
     Ok(task)
 }
 
 /// Every task (not deleted) in the spaces a person is in, as devices get them when they connect.
-pub fn tasks_of(db: &Connection, user: &str) -> Result<Vec<Task>> {
-    db.execute(
-        "DELETE FROM tasks WHERE deleted = 1 AND updated_ms < ?",
-        [now_ms() - TOMBSTONE_MS],
-    )?;
-    let mut query = db.prepare(
+pub async fn tasks_of(db: &mut Db, user: &str) -> Result<Vec<Task>> {
+    tasks_seen(db, user, "1 = 1", Vec::new()).await
+}
+
+/// Of the tasks `user` sees, those `filter` (on `t`, its arguments after the first) picks.
+async fn tasks_seen(db: &mut Db, user: &str, filter: &str, more: Vec<crate::db::Val>) -> Result<Vec<Task>> {
+    let query = format!(
         "SELECT t.*,m.space_id AS visible_space FROM tasks t JOIN list_access m ON m.list_id=t.list_id \
-         WHERE m.user_id = ? AND t.deleted = 0 ORDER BY t.created_ms, t.rowid",
-    )?;
-    Ok(query
-        .query_map([user], |r| {
+         WHERE m.user_id = ? AND t.deleted = 0 AND {filter} ORDER BY t.created_ms, t.rowid"
+    );
+    let mut args = params![user];
+    args.extend(more);
+    Ok(db
+        .query_map(&query, args, |r| {
             let mut t = task_of(r)?;
             t.space_id = r.get("visible_space")?;
             Ok(t)
-        })?
-        .collect::<rusqlite::Result<_>>()?)
+        })
+        .await?)
+}
+
+/// Rows nobody asks for any more: the marks of tasks deleted long ago, requests remembered, invitations, codes and
+/// tokens out of time. The hub does it now and then (`hub::tidy_often`).
+pub async fn forget_old(db: &mut Db) -> Result<()> {
+    let now = now_ms();
+    for (query, before) in [
+        (
+            "DELETE FROM tasks WHERE deleted = 1 AND updated_ms < ?",
+            now - TOMBSTONE_MS,
+        ),
+        ("DELETE FROM idempotency WHERE created_ms < ?", now - KEY_KEPT_MS),
+        ("DELETE FROM person_invites WHERE expires_ms < ?", now),
+        ("DELETE FROM space_invites WHERE expires_ms < ?", now),
+        ("DELETE FROM signin_codes WHERE expires_ms < ?", now),
+        ("DELETE FROM oauth_tokens WHERE expires_ms < ?", now),
+    ] {
+        db.execute(query, [before]).await?;
+    }
+    forget_mailed_invites(db).await
 }
 
 // Finding tasks
@@ -1855,10 +2488,15 @@ pub fn tasks_of(db: &Connection, user: &str) -> Result<Vec<Task>> {
 #[derive(Clone, Debug, Default)]
 pub struct Query {
     pub list_id: Option<String>,
-    /// `open` (the default), `done` or `all`.
+    /// Only those of this space (or `board:<list>`).
+    pub space_id: Option<String>,
+    /// `open` (the default), `done` (the default with `done_from` or `done_to`) or `all`.
     pub status: Option<String>,
     pub due_from: Option<String>,
     pub due_to: Option<String>,
+    /// Done on or after, and on or before, these days here.
+    pub done_from: Option<String>,
+    pub done_to: Option<String>,
     /// Only those planned for this day ("My day").
     pub my_day: Option<String>,
     /// In the title or the note, letter case aside.
@@ -1866,7 +2504,7 @@ pub struct Query {
     /// Only those with this tag (letter case aside).
     pub tag: Option<String>,
     pub pinned: Option<bool>,
-    /// Only those assigned to this person (`me`: the caller).
+    /// Only those assigned to this person (`me`: the caller; `none`: to nobody).
     pub assignee: Option<String>,
     /// `created` (the default) or `due`.
     pub sort: Option<String>,
@@ -1892,8 +2530,9 @@ fn sort_key(task: &Task, sort: &str) -> String {
     }
 }
 
-pub fn list_tasks(db: &Connection, actor: &Actor, clock: &Clock, query: &Query) -> Result<Page> {
-    let status = query.status.as_deref().unwrap_or("open");
+pub async fn list_tasks(db: &mut Db, actor: &Actor, clock: &Clock, query: &Query) -> Result<Page> {
+    let by_done = query.done_from.is_some() || query.done_to.is_some();
+    let status = query.status.as_deref().unwrap_or(if by_done { "done" } else { "open" });
     if !["open", "done", "all"].contains(&status) {
         return Err(invalid("status", "open, done or all"));
     }
@@ -1916,6 +2555,7 @@ pub fn list_tasks(db: &Connection, actor: &Actor, clock: &Clock, query: &Query) 
         date("due_to", &query.due_to)?,
         date("my_day", &query.my_day)?,
     );
+    let (done_from, done_to) = (date("done_from", &query.done_from)?, date("done_to", &query.done_to)?);
     let limit = query.limit.unwrap_or(PAGE_DEFAULT);
     if !(1..=PAGE_MAX).contains(&limit) {
         return Err(invalid("limit", format!("from 1 to {PAGE_MAX}")));
@@ -1934,17 +2574,45 @@ pub fn list_tasks(db: &Connection, actor: &Actor, clock: &Clock, query: &Query) 
         None => None,
     };
     if let Some(list) = &query.list_id {
-        let found = list_row(db, list)?.ok_or(Error::NotFound("list"))?;
-        list_role(db, &actor.user_id, &found.id)?.ok_or(Error::NotFound("list"))?;
+        let found = list_row(db, list).await?.ok_or(Error::NotFound("list"))?;
+        list_role(db, &actor.user_id, &found.id)
+            .await?
+            .ok_or(Error::NotFound("list"))?;
+    }
+    if let Some(space) = &query.space_id
+        && !spaces(db, &actor.user_id).await?.iter().any(|(id, _, _)| id == space)
+    {
+        return Err(Error::NotFound("space"));
     }
     let text = query
         .text
         .as_deref()
         .map(str::to_lowercase)
         .filter(|text| !text.is_empty());
-    let mut found: Vec<(String, Task)> = tasks_of(db, &actor.user_id)?
+    // What the database can pick it picks; letter case and days in the hub's time zone are for the code below.
+    let (mut filter, mut args) = ("1 = 1".to_string(), Vec::new());
+    for (column, value) in [("t.list_id", &query.list_id), ("t.plan_day", &my_day)] {
+        if let Some(value) = value {
+            filter += &format!(" AND {column} = ?");
+            args.extend(params![value]);
+        }
+    }
+    if status != "all" {
+        filter += " AND t.done = ?";
+        args.extend(params![i64::from(status == "done")]);
+    }
+    let mut found: Vec<(String, Task)> = tasks_seen(db, &actor.user_id, &filter, args)
+        .await?
         .into_iter()
         .filter(|task| query.list_id.as_ref().is_none_or(|list| *list == task.list_id))
+        .filter(|task| query.space_id.as_ref().is_none_or(|space| *space == task.space_id))
+        .filter(|task| {
+            let day = || task.done_at_ms.filter(|_| task.done).and_then(|at| clock.split(at));
+            !by_done
+                || day().is_some_and(|(day, _)| {
+                    done_from.as_ref().is_none_or(|from| day >= *from) && done_to.as_ref().is_none_or(|to| day <= *to)
+                })
+        })
         .filter(|task| match status {
             "open" => !task.done,
             "done" => task.done,
@@ -1968,6 +2636,9 @@ pub fn list_tasks(db: &Connection, actor: &Actor, clock: &Clock, query: &Query) 
         .filter(|task| query.pinned.is_none_or(|pinned| task.pinned == pinned))
         .filter(|task| {
             query.assignee.as_ref().is_none_or(|person| {
+                if person == "none" {
+                    return task.assignees.is_empty();
+                }
                 let person = if person == "me" { &actor.user_id } else { person };
                 task.assignees.contains(person)
             })
@@ -2078,7 +2749,13 @@ pub struct Created {
 
 /// A new task. `key`: the caller's idempotency key; with none, the same request again within ten minutes (the
 /// same title, list, dates and note) gives back the first task.
-pub fn create_task(db: &Connection, actor: &Actor, clock: &Clock, new: &NewTask, key: Option<&str>) -> Result<Created> {
+pub async fn create_task(
+    db: &mut Db,
+    actor: &Actor,
+    clock: &Clock,
+    new: &NewTask,
+    key: Option<&str>,
+) -> Result<Created> {
     let fingerprint = new.fingerprint();
     let (key, kept_for) = match key {
         Some(key) if key.is_empty() || key.len() > 200 => {
@@ -2088,47 +2765,48 @@ pub fn create_task(db: &Connection, actor: &Actor, clock: &Clock, new: &NewTask,
         None => (format!("same:{fingerprint}"), SAME_CREATE_MS),
     };
     let now = now_ms();
-    db.execute("DELETE FROM idempotency WHERE created_ms < ?", [now - KEY_KEPT_MS])?;
-    let earlier: Option<(String, String, i64)> = db
+    let mut tx = db.begin().await?;
+    // The same request twice at once: the second waits, and then finds what the first made.
+    tx.exclusive(&format!("request:{}:{key}", actor.principal)).await?;
+    let earlier: Option<(String, String)> = tx
         .query_row(
-            "SELECT fingerprint, task_id, created_ms FROM idempotency WHERE principal = ? AND key = ?",
-            [&actor.principal, &key],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            "SELECT fingerprint, task_id FROM idempotency WHERE principal = ? AND key = ? AND created_ms >= ?",
+            params![actor.principal, key, now - kept_for],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
+        .await
         .optional()?;
-    if let Some((earlier_fingerprint, task_id, at)) = earlier {
-        if at >= now - kept_for {
-            if earlier_fingerprint != fingerprint {
-                return Err(Error::KeyReused);
-            }
-            if let Ok(task) = get_task(db, actor, &task_id) {
-                write_board(db, actor, &task.list_id)?;
+    if let Some((earlier_fingerprint, task_id)) = earlier {
+        if earlier_fingerprint != fingerprint {
+            return Err(Error::KeyReused);
+        }
+        match get_task(&mut tx, actor, &task_id).await {
+            Ok(task) => {
+                write_board(&mut tx, actor, &task.list_id).await?;
                 return Ok(Created { task, replayed: true });
             }
+            Err(Error::NotFound(_)) => {}
+            Err(error) => return Err(error),
         }
-        db.execute(
-            "DELETE FROM idempotency WHERE principal = ? AND key = ?",
-            [&actor.principal, &key],
-        )?;
     }
 
     let title = title(&new.title)?;
     let note = note(new.note.as_deref().unwrap_or_default())?;
-    let list = match &new.list_id {
-        Some(id) => list_row(db, id)?.ok_or(Error::NotFound("list"))?,
+    let wanted = match &new.list_id {
+        Some(id) => id.clone(),
         None => {
             if !actor.write {
                 return Err(Error::Scope);
             }
-            default_list(db, &actor.user_id)?
+            default_list(&mut tx, &actor.user_id).await?.id
         }
     };
-    write_board(db, actor, &list.id)?;
-    let column_id = new
-        .column_id
-        .as_deref()
-        .map(|id| column_field(db, &list.id, id))
-        .transpose()?;
+    let list = list_to_fill(&mut tx, &wanted).await?.ok_or(Error::NotFound("list"))?;
+    write_board(&mut tx, actor, &list.id).await?;
+    let column_id = match new.column_id.as_deref() {
+        Some(id) => Some(column_field(&mut tx, &list.id, id).await?),
+        None => None,
+    };
     let due_date = date_field(clock, "due_date", new.due_date.as_deref())?;
     let due_time = time_field(new.due_time.as_deref())?;
     if due_time.is_some() && due_date.is_none() {
@@ -2166,7 +2844,7 @@ pub fn create_task(db: &Connection, actor: &Actor, clock: &Clock, new: &NewTask,
             .transpose()?
             .unwrap_or_default(),
         assignees: match &new.assignees {
-            Some(value) => assignees_field(db, &list.id, value)?,
+            Some(value) => assignees_field(&mut tx, &list.id, value).await?,
             None => Vec::new(),
         },
         column_id,
@@ -2174,13 +2852,9 @@ pub fn create_task(db: &Connection, actor: &Actor, clock: &Clock, new: &NewTask,
         ..Task::default()
     };
     task.set_due(clock, due_date, due_time);
-    save(db, &task)?;
-    db.execute(
-        "INSERT INTO idempotency (principal, key, fingerprint, task_id, created_ms) VALUES (?, ?, ?, ?, ?) \
-         ON CONFLICT(principal, key) DO UPDATE SET fingerprint = excluded.fingerprint, task_id = excluded.task_id, \
-         created_ms = excluded.created_ms",
-        params![actor.principal, key, fingerprint, task.id, now],
-    )?;
+    save(&mut tx, &task).await?;
+    remember(&mut tx, actor, &key, &fingerprint, &task.id, now).await?;
+    tx.commit().await?;
     Ok(Created { task, replayed: false })
 }
 
@@ -2207,8 +2881,8 @@ fn repeat_field(value: Option<&str>) -> Result<Option<String>> {
 }
 
 /// `id`, if it is one of the columns of the list `list_id`.
-fn column_field(db: &Connection, list_id: &str, id: &str) -> Result<String> {
-    match list_row(db, list_id)? {
+async fn column_field(db: &mut Db, list_id: &str, id: &str) -> Result<String> {
+    match list_row(db, list_id).await? {
         Some(list) if list.has_column(id) => Ok(id.to_string()),
         _ => Err(invalid("column_id", "not a column of the task's list")),
     }
@@ -2290,27 +2964,33 @@ impl Changed {
     }
 }
 
-fn finish(db: &Connection, actor: &Actor, before: &Task, mut task: Task) -> Result<Changed> {
+async fn finish(db: &mut Db, actor: &Actor, before: &Task, mut task: Task) -> Result<Changed> {
     if task == *before {
         let mut changed = Changed::of(Some(before), task, &actor.user_id);
         changed.same = true;
         changed.assigned.clear();
         return Ok(changed);
     }
-    task.assignees = keep_assignees(db, &task.list_id, &task.assignees)?;
+    task.assignees = keep_assignees(db, &task.list_id, &task.assignees).await?;
     task.touched();
-    save(db, &task)?;
+    save(db, &task).await?;
     Ok(Changed::of(Some(before), task, &actor.user_id))
 }
 
 /// Of `people`, those who may change tasks in `list` (each once, at most `ASSIGNEES_MAX`).
-fn keep_assignees(db: &Connection, list: &str, people: &[String]) -> Result<Vec<String>> {
+async fn keep_assignees(db: &mut Db, list: &str, people: &[String]) -> Result<Vec<String>> {
     let mut kept: Vec<String> = Vec::new();
+    if people.is_empty() {
+        return Ok(kept);
+    }
+    let query = "SELECT user_id FROM list_access WHERE list_id = ? AND role <> 'viewer'";
+    let able: std::collections::HashSet<String> = db
+        .query_map(query, [list], |row| row.get(0))
+        .await?
+        .into_iter()
+        .collect();
     for person in people {
-        if kept.len() < ASSIGNEES_MAX
-            && !kept.contains(person)
-            && list_role(db, person, list)?.is_some_and(Role::writes)
-        {
+        if kept.len() < ASSIGNEES_MAX && !kept.contains(person) && able.contains(person) {
             kept.push(person.clone());
         }
     }
@@ -2373,9 +3053,9 @@ fn subtasks_field(value: &Value) -> Result<Vec<Value>> {
 }
 
 /// People to assign, each of whom must be able to change tasks in `space`.
-fn assignees_field(db: &Connection, list: &str, value: &Value) -> Result<Vec<String>> {
+async fn assignees_field(db: &mut Db, list: &str, value: &Value) -> Result<Vec<String>> {
     let people = person_ids(value).ok_or_else(|| invalid("assignee_ids", "a list of person ids, or null"))?;
-    let kept = keep_assignees(db, list, &people)?;
+    let kept = keep_assignees(db, list, &people).await?;
     match people.iter().find(|person| !kept.contains(person)) {
         Some(person) if kept.len() < ASSIGNEES_MAX => Err(invalid(
             "assignee_ids",
@@ -2395,15 +3075,17 @@ pub fn person_ids(value: &Value) -> Option<Vec<String>> {
     }
 }
 
-pub fn update_task(
-    db: &Connection,
+pub async fn update_task(
+    db: &mut Db,
     actor: &Actor,
     clock: &Clock,
     id: &str,
     patch: &Patch,
     expected_version: Option<i64>,
 ) -> Result<Changed> {
-    let before = task_to_change(db, actor, id)?;
+    let mut tx = db.begin().await?;
+    let db = &mut *tx;
+    let before = task_to_change(db, actor, id).await?;
     if expected_version.is_some_and(|version| version != before.version) {
         return Err(Error::Conflict(Box::new(before)));
     }
@@ -2417,8 +3099,8 @@ pub fn update_task(
         Change::Set(text) => task.note = note(text)?,
     }
     if let Some(list_id) = &patch.list_id {
-        let list = list_row(db, list_id)?.ok_or(Error::NotFound("list"))?;
-        write_board(db, actor, &list.id)?;
+        let list = list_to_fill(db, list_id).await?.ok_or(Error::NotFound("list"))?;
+        write_board(db, actor, &list.id).await?;
         task.list_id = list.id;
         task.space_id = list.space_id;
         if task.list_id != before.list_id {
@@ -2470,14 +3152,16 @@ pub fn update_task(
         task.subtasks = subtasks_field(subtasks)?;
     }
     if let Some(assignees) = &patch.assignees {
-        task.assignees = assignees_field(db, &task.list_id, assignees)?;
+        task.assignees = assignees_field(db, &task.list_id, assignees).await?;
     }
     match &patch.column_id {
         Change::Keep => {}
         Change::Clear => task.column_id = None,
-        Change::Set(id) => task.column_id = Some(column_field(db, &task.list_id, id)?),
+        Change::Set(id) => task.column_id = Some(column_field(db, &task.list_id, id).await?),
     }
-    finish(db, actor, &before, task)
+    let changed = finish(db, actor, &before, task).await?;
+    tx.commit().await?;
+    Ok(changed)
 }
 
 fn clear_reminder(task: &mut Task) {
@@ -2498,34 +3182,41 @@ fn set_reminder_at(task: &mut Task, at: i64, by: &str) {
 }
 
 /// Marks it done or open again (already so: nothing changes).
-pub fn set_done(db: &Connection, actor: &Actor, id: &str, done: bool) -> Result<Changed> {
-    let before = task_to_change(db, actor, id)?;
+pub async fn set_done(db: &mut Db, actor: &Actor, id: &str, done: bool) -> Result<Changed> {
+    let mut tx = db.begin().await?;
+    let before = task_to_change(&mut tx, actor, id).await?;
     let mut task = before.clone();
     if task.done != done {
         task.done = done;
         task.done_at_ms = done.then(now_ms);
     }
-    finish(db, actor, &before, task)
+    let changed = finish(&mut tx, actor, &before, task).await?;
+    tx.commit().await?;
+    Ok(changed)
 }
 
 /// Plans it for a day ("My day" on that date), or for none.
-pub fn set_my_day(db: &Connection, actor: &Actor, clock: &Clock, id: &str, day: Option<&str>) -> Result<Changed> {
-    let before = task_to_change(db, actor, id)?;
+pub async fn set_my_day(db: &mut Db, actor: &Actor, clock: &Clock, id: &str, day: Option<&str>) -> Result<Changed> {
+    let mut tx = db.begin().await?;
+    let before = task_to_change(&mut tx, actor, id).await?;
     let mut task = before.clone();
     task.plan_day = date_field(clock, "date", day)?;
-    finish(db, actor, &before, task)
+    let changed = finish(&mut tx, actor, &before, task).await?;
+    tx.commit().await?;
+    Ok(changed)
 }
 
 /// Sets its reminder to a moment, or takes it away (and its repeat with it). `repeat` left as it is keeps the one it has.
-pub fn set_reminder(
-    db: &Connection,
+pub async fn set_reminder(
+    db: &mut Db,
     actor: &Actor,
     clock: &Clock,
     id: &str,
     at: Option<&str>,
     repeat: &Change<String>,
 ) -> Result<Changed> {
-    let before = task_to_change(db, actor, id)?;
+    let mut tx = db.begin().await?;
+    let before = task_to_change(&mut tx, actor, id).await?;
     let mut task = before.clone();
     match at {
         Some(text) => set_reminder_at(
@@ -2547,13 +3238,15 @@ pub fn set_reminder(
             Change::Set(text) => task.remind_repeat = repeat_field(Some(text))?,
         }
     }
-    finish(db, actor, &before, task)
+    let changed = finish(&mut tx, actor, &before, task).await?;
+    tx.commit().await?;
+    Ok(changed)
 }
 
 /// The reminder due at `at` went out, at `now`, to `devices` devices. A repeating one moves on to its next time
 /// after `now` (the due date stays as it is): the task as it is then, for the devices to be told.
-pub fn reminded(
-    db: &Connection,
+pub async fn reminded(
+    db: &mut Db,
     clock: &Clock,
     task: &Task,
     at: i64,
@@ -2572,7 +3265,8 @@ pub fn reminded(
         db.execute(
             "UPDATE tasks SET remind_sent_ms = ?, remind_devices = ? WHERE id = ? AND remind_at_ms = ?",
             params![now, devices as i64, task.id, at],
-        )?;
+        )
+        .await?;
         return Ok(None);
     };
     let mut task = task.clone();
@@ -2580,14 +3274,14 @@ pub fn reminded(
     task.remind_sent_ms = Some(now);
     task.remind_devices = Some(devices as i64);
     task.touched();
-    save(db, &task)?;
+    save(db, &task).await?;
     Ok(Some(task))
 }
 
 /// Whom a task's reminder rings for: its assignees; with none, whoever set the reminder (for a reminder at the due
 /// time: whoever made the task); if they have left the space, all its people.
-pub fn reminded_people(db: &Connection, task: &Task) -> Result<Vec<String>> {
-    let members = members(db, &format!("board:{}", task.list_id))?;
+pub async fn reminded_people(db: &mut Db, task: &Task) -> Result<Vec<String>> {
+    let members = members(db, &format!("board:{}", task.list_id)).await?;
     let assigned: Vec<String> = task
         .assignees
         .iter()
@@ -2608,33 +3302,44 @@ pub fn reminded_people(db: &Connection, task: &Task) -> Result<Vec<String>> {
     })
 }
 
-/// Open tasks to be reminded of after `after`, the soonest first.
-pub fn reminders_after(db: &Connection, after: i64) -> Result<Vec<(i64, Task)>> {
-    let mut query = db.prepare(
-        "SELECT * FROM tasks WHERE deleted = 0 AND done = 0 AND \
-         (remind_at_ms > ?1 OR (remind_at_ms IS NULL AND due_ms > ?1 AND (due_time IS NOT NULL OR due_date IS NULL)))",
-    )?;
-    let mut found: Vec<(i64, Task)> = query
-        .query_map([after], task_of)?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .into_iter()
-        .filter_map(|task| {
-            // A due moment from before due dates (no due_date kept) reminds as it did.
-            let at = task
-                .remind_at()
-                .or(if task.due_date.is_none() { task.due_ms } else { None })?;
-            (at > after).then_some((at, task))
-        })
-        .collect();
-    found.sort_by_key(|(at, _)| *at);
-    Ok(found)
+/// When an open task is reminded of, in SQL as in `Task::remind_at`: its reminder, else its due time (a due moment from
+/// before due dates, with no `due_date` kept, reminds as it did). The index `tasks_remind` is on exactly this.
+const REMIND_AT: &str = "COALESCE(remind_at_ms, \
+     CASE WHEN due_time IS NOT NULL OR due_date IS NULL THEN due_ms END)";
+
+/// When the next reminder after `after` is.
+pub async fn next_reminder(db: &mut Db, after: i64) -> crate::db::Result<Option<i64>> {
+    let query = format!("SELECT MIN({REMIND_AT}) FROM tasks WHERE deleted = 0 AND done = 0 AND {REMIND_AT} > ?");
+    db.query_row(&query, [after], |row| row.get(0)).await
+}
+
+/// The most reminders sent in one go: after a long pause there may be many.
+const REMINDERS_AT_ONCE: i64 = 200;
+
+/// The open tasks to be reminded of after `last` and by `now`, the soonest first, and up to when these are all of them.
+pub async fn reminders_between(db: &mut Db, last: i64, now: i64) -> crate::db::Result<(i64, Vec<(i64, Task)>)> {
+    let at = |row: &Row| row.get::<_, i64>("at");
+    let due = format!("deleted = 0 AND done = 0 AND {REMIND_AT} > ?1 AND {REMIND_AT} <= ?2");
+    // Never only some of those of one moment: the rest would be taken for sent.
+    let query = format!(
+        "SELECT {REMIND_AT} AS at FROM tasks WHERE {due} ORDER BY {REMIND_AT} LIMIT 1 OFFSET {REMINDERS_AT_ONCE}"
+    );
+    let upto = db.query_row(&query, [last, now], at).await.optional()?.unwrap_or(now);
+    let query = format!(
+        "SELECT *, {REMIND_AT} AS at FROM tasks WHERE {due} ORDER BY {REMIND_AT}, id{}",
+        db.for_update()
+    );
+    let found = db
+        .query_map(&query, [last, upto], |row| Ok((at(row)?, task_of(row)?)))
+        .await?;
+    Ok((upto.max(last), found))
 }
 
 // The devices' sync (protocol 2's `task` put and delete)
 
 /// A put from a device of `user`: kept if it is newer than what is kept and the person may change it there.
 /// Fields it does not carry stay as they are (a device from before lists keeps a task's list, note and day).
-pub fn device_put(db: &Connection, user: &str, clock: &Clock, put: &Object) -> Result<Option<Changed>> {
+pub async fn device_put(db: &mut Db, user: &str, clock: &Clock, put: &Object) -> Result<Option<Changed>> {
     let id = py::cut(&py::text_of(put, "id", ""), 64);
     let title = py::clean(&py::text_of(put, "title", ""), TITLE_MAX);
     if id.is_empty() || title.is_empty() {
@@ -2647,10 +3352,21 @@ pub fn device_put(db: &Connection, user: &str, clock: &Clock, put: &Object) -> R
         write: true,
         principal: String::new(),
     };
-    let before = match task_row(db, &id)? {
+    let mut tx = db.begin().await?;
+    let db = &mut *tx;
+    let held = task_held(db, &id).await?;
+    // Asked once the task is held: its list may have been deleted while this waited for it.
+    let retired = "SELECT EXISTS(SELECT 1 FROM retired_objects WHERE kind='task' AND id=?)";
+    if db.query_row(retired, [&id], |r| r.get::<_, bool>(0)).await? {
+        return Ok(None);
+    }
+    let before = match held {
         Some((task, _)) => {
             // Someone else's task (or one this person only views): not theirs to change, and not told why.
-            if list_role(db, user, &task.list_id)?.is_none_or(|role| !role.writes()) {
+            if list_role(db, user, &task.list_id)
+                .await?
+                .is_none_or(|role| !role.writes())
+            {
                 return Ok(None);
             }
             if task.updated_ms >= updated {
@@ -2663,7 +3379,7 @@ pub fn device_put(db: &Connection, user: &str, clock: &Clock, put: &Object) -> R
     let mut task = match &before {
         Some(task) => task.clone(),
         None => {
-            let list = default_list(db, user)?;
+            let list = default_list(db, user).await?;
             Task {
                 id: id.clone(),
                 created_ms: py::int_or(put, "created_ms", updated),
@@ -2687,22 +3403,31 @@ pub fn device_put(db: &Connection, user: &str, clock: &Clock, put: &Object) -> R
     if let Some(Value::String(note)) = put.get("note") {
         task.note = py::cut(note.trim(), NOTE_MAX);
     }
-    if let Some(Value::String(list_id)) = put.get("list_id")
-        && *list_id != task.list_id
-        && let Some(list) = list_row(db, list_id)?
-    {
-        if write_board(db, &actor, &list.id).is_err() {
+    // A disconnected device may have missed removal of the destination. Do not
+    // silently put its data in a personal list or edit the previous workspace.
+    if let Some(target) = put.get("list_id").filter(|v| !v.is_null()) {
+        let Some(list_id) = target.as_str() else {
             return Ok(None);
+        };
+        if !list_id.is_empty() && list_id != task.list_id {
+            let Some(list) = list_to_fill(db, list_id).await? else {
+                return Ok(None);
+            };
+            match write_board(db, &actor, &list.id).await {
+                Ok(()) => {}
+                Err(Error::Db(error)) => return Err(Error::Db(error)),
+                Err(_) => return Ok(None),
+            }
+            task.list_id = list.id;
+            task.space_id = list.space_id;
+            // Its column was one of the old list's.
+            task.column_id = None;
         }
-        task.list_id = list.id;
-        task.space_id = list.space_id;
-        // Its column was one of the old list's.
-        task.column_id = None;
     }
     if put.contains_key("column_id") {
         // One of its list's columns, else none.
         let wanted = put.get("column_id").and_then(Value::as_str);
-        task.column_id = match (wanted, list_row(db, &task.list_id)?) {
+        task.column_id = match (wanted, list_row(db, &task.list_id).await?) {
             (Some(id), Some(list)) if list.has_column(id) => Some(id.to_string()),
             _ => None,
         };
@@ -2763,26 +3488,47 @@ pub fn device_put(db: &Connection, user: &str, clock: &Clock, put: &Object) -> R
         task.assignees = people;
     }
     // Those who may not change tasks here (any more) are dropped without a word.
-    task.assignees = keep_assignees(db, &task.list_id, &task.assignees)?;
+    task.assignees = keep_assignees(db, &task.list_id, &task.assignees).await?;
     task.version += 1;
     task.updated_ms = updated;
-    save(db, &task)?;
+    save(db, &task).await?;
+    tx.commit().await?;
     Ok(Some(Changed::of(before.as_ref(), task, user)))
 }
 
-/// A delete from a device of `user`: the space the task was in, if it was deleted.
-pub fn device_delete(db: &Connection, user: &str, id: &str, updated: i64) -> Result<Option<String>> {
-    let updated = updated.min(now_ms() + CLOCK_AHEAD_MS);
-    let Some((task, _)) = task_row(db, id)? else {
-        return Ok(None);
-    };
-    if list_role(db, user, &task.list_id)?.is_none_or(|role| !role.writes()) || task.updated_ms >= updated {
-        return Ok(None);
-    }
-    db.execute(
+/// Deletes a task for everyone who sees it: the space it was in, and when.
+pub async fn delete_task(db: &mut Db, actor: &Actor, id: &str) -> Result<(String, i64)> {
+    let mut tx = db.begin().await?;
+    let task = task_to_change(&mut tx, actor, id).await?;
+    // Newer than any copy a device may still send.
+    let updated = now_ms().max(task.updated_ms + 1);
+    tx.execute(
         "UPDATE tasks SET deleted = 1, updated_ms = ?, version = version + 1 WHERE id = ?",
         params![updated, id],
-    )?;
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((task.space_id, updated))
+}
+
+/// A delete from a device of `user`: the space the task was in, if it was deleted.
+pub async fn device_delete(db: &mut Db, user: &str, id: &str, updated: i64) -> Result<Option<String>> {
+    let updated = updated.min(now_ms() + CLOCK_AHEAD_MS);
+    let mut tx = db.begin().await?;
+    let lock = tx.for_update();
+    let Some((task, _)) = task_in(&mut tx, id, lock).await? else {
+        return Ok(None);
+    };
+    let role = list_role(&mut tx, user, &task.list_id).await?;
+    if role.is_none_or(|role| !role.writes()) || task.updated_ms >= updated {
+        return Ok(None);
+    }
+    tx.execute(
+        "UPDATE tasks SET deleted = 1, updated_ms = ?, version = version + 1 WHERE id = ?",
+        params![updated, id],
+    )
+    .await?;
+    tx.commit().await?;
     Ok(Some(task.space_id))
 }
 
@@ -2791,7 +3537,7 @@ pub fn device_delete(db: &Connection, user: &str, id: &str, updated: i64) -> Res
 /// `space_id` is missing or null, to `space_id` if it is theirs to change, and is dropped otherwise. With a
 /// `columns` array its columns become those (`clean_columns`), and the tasks of a column that is gone move to the
 /// first one left; without one (or with something else) they stay as they are.
-pub fn device_list_put(db: &Connection, user: &str, put: &Object) -> Result<Option<ListChanged>> {
+pub async fn device_list_put(db: &mut Db, user: &str, put: &Object) -> Result<Option<ListChanged>> {
     let id = py::cut(&py::text_of(put, "id", ""), 64);
     let name = py::clean(&py::text_of(put, "name", ""), LIST_NAME_MAX);
     if id.is_empty() || name.is_empty() {
@@ -2801,16 +3547,24 @@ pub fn device_list_put(db: &Connection, user: &str, put: &Object) -> Result<Opti
     let updated = py::int_or(put, "updated_ms", now).min(now + CLOCK_AHEAD_MS);
     let position = py::int(put.get("position"));
     let columns = put.get("columns").and_then(clean_columns);
-    let writes = |space: &str| -> Result<bool> { Ok(role(db, user, space)?.is_some_and(|role| role.writes())) };
+    let mut tx = db.begin().await?;
+    let db = &mut *tx;
+    db.exclusive(&format!("list:{id}")).await?;
+    let query = format!("SELECT *, deleted AS gone FROM lists WHERE id = ?{}", db.for_update());
     let kept = db
-        .query_row("SELECT *, deleted AS gone FROM lists WHERE id = ?", [&id], |row| {
+        .query_row(&query, [&id], |row| {
             Ok((list_of(row)?, row.get::<_, i64>("gone")? != 0))
         })
+        .await
         .optional()?;
+    let retired = "SELECT EXISTS(SELECT 1 FROM retired_objects WHERE kind='list' AND id=?)";
+    if db.query_row(retired, [&id], |r| r.get::<_, bool>(0)).await? {
+        return Ok(None);
+    }
     if let Some((mut list, gone)) = kept {
         // Someone else's list, one only viewed, a deleted one, or an older change: dropped, and not told why.
         if gone
-            || !list_role(db, user, &list.id)?.is_some_and(Role::writes)
+            || !list_role(db, user, &list.id).await?.is_some_and(Role::writes)
             || list.updated_ms >= updated
             || put.get("space_id").is_some_and(|space| {
                 !space.is_null()
@@ -2823,32 +3577,35 @@ pub fn device_list_put(db: &Connection, user: &str, put: &Object) -> Result<Opti
         list.name = name;
         list.position = position.unwrap_or(list.position);
         list.updated_ms = updated;
-        let tx = db.unchecked_transaction()?;
         let moved = match columns {
-            Some(columns) => set_columns(&tx, &mut list, columns)?,
+            Some(columns) => set_columns(db, &mut list, columns).await?,
             None => Vec::new(),
         };
-        tx.execute(
+        db.execute(
             "UPDATE lists SET name = ?, position = ?, updated_ms = ? WHERE id = ?",
             params![list.name, list.position, list.updated_ms, list.id],
-        )?;
-        write_columns(&tx, &list)?;
-        tx.commit()?;
+        )
+        .await?;
+        write_columns(db, &list).await?;
+        tx.commit().await?;
         return Ok(Some(ListChanged { list, moved }));
     }
     let space = match put.get("space_id") {
         // Missing or null (what phones send for a list made on them): the person's default space.
-        None | Some(Value::Null) => default_list(db, user)?.space_id,
-        Some(Value::String(space)) if writes(space)? => space.clone(),
+        None | Some(Value::Null) => default_list(db, user).await?.space_id,
+        Some(Value::String(space)) if role(db, user, space).await?.is_some_and(Role::writes) => space.clone(),
         Some(_) => return Ok(None),
     };
     let position = match position {
         Some(position) => position,
-        None => db.query_row(
-            "SELECT COALESCE(MAX(position), -1) + 1 FROM lists WHERE space_id = ?",
-            [&space],
-            |row| row.get(0),
-        )?,
+        None => {
+            db.query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM lists WHERE space_id = ?",
+                [&space],
+                |row| row.get(0),
+            )
+            .await?
+        }
     };
     let list = List {
         id,
@@ -2871,7 +3628,9 @@ pub fn device_list_put(db: &Connection, user: &str, put: &Object) -> Result<Opti
             list.updated_ms,
             list.columns_wire().to_string()
         ],
-    )?;
+    )
+    .await?;
+    tx.commit().await?;
     Ok(Some(ListChanged {
         list,
         moved: Vec::new(),
@@ -2887,25 +3646,30 @@ pub struct DeletedList {
     /// Its tasks that were not deleted yet, with their tombstones' `updated_ms`.
     pub tasks: Vec<(String, i64)>,
     pub attachments: Vec<String>,
+    pub board_guests: Vec<String>,
 }
 
 /// Deletes a list and its tasks (their comments, attachments and personal plan entries too), in one transaction,
-/// leaving tombstones as a task delete does. `None`, and nothing done, if there is no such list for the caller
+/// keeping only retired identifiers. `None`, and nothing done, if there is no such list for the caller
 /// (deleted already, never there, or in a space they are not in: told apart from none of these) or the delete is
 /// not newer than the list's last change. Viewers are forbidden; a person's default list is `Error::DefaultList`.
-pub fn delete_list(db: &Connection, actor: &Actor, id: &str, updated: i64) -> Result<Option<DeletedList>> {
+pub async fn delete_list(db: &mut Db, actor: &Actor, id: &str, updated: i64) -> Result<Option<DeletedList>> {
     let updated = updated.min(now_ms() + CLOCK_AHEAD_MS);
-    let kept: Option<(String, bool, i64)> = db
-        .query_row(
-            "SELECT space_id, is_default, updated_ms FROM lists WHERE id = ? AND deleted = 0",
-            [id],
-            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?)),
-        )
+    let mut tx = db.begin().await?;
+    let query = format!(
+        "SELECT space_id, is_default, updated_ms FROM lists WHERE id = ? AND deleted = 0{}",
+        tx.for_update()
+    );
+    let kept: Option<(String, bool, i64)> = tx
+        .query_row(&query, [id], |row| {
+            Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?))
+        })
+        .await
         .optional()?;
     let Some((space, is_default, list_updated)) = kept else {
         return Ok(None);
     };
-    let Some(role) = role(db, &actor.user_id, &space)? else {
+    let Some(role) = role(&mut tx, &actor.user_id, &space).await? else {
         return Ok(None);
     };
     if !actor.write {
@@ -2920,57 +3684,51 @@ pub fn delete_list(db: &Connection, actor: &Actor, id: &str, updated: i64) -> Re
     if updated <= list_updated {
         return Ok(None);
     }
-    let tx = db.unchecked_transaction()?;
-    tx.execute(
-        "UPDATE lists SET deleted = 1, updated_ms = ? WHERE id = ?",
-        params![updated, id],
-    )?;
-    let live: Vec<String> = {
-        let mut query = tx.prepare("SELECT id FROM tasks WHERE list_id = ? AND deleted = 0")?;
-        query
-            .query_map([id], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?
-    };
+    let gone = erase_list(&mut tx, id, space, updated).await?;
+    tx.commit().await?;
+    Ok(Some(gone))
+}
+
+async fn erase_list(tx: &mut Db, id: &str, space: String, updated: i64) -> Result<DeletedList> {
+    let board_guests = guests(tx, id).await?;
+    let query = format!(
+        "SELECT id, updated_ms, deleted FROM tasks WHERE list_id = ? ORDER BY id{}",
+        tx.for_update()
+    );
+    let all: Vec<(String, i64, i64)> = tx
+        .query_map(&query, [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .await?;
     // A tombstone newer than any copy a device may still send, as for a task deleted on its own.
-    tx.execute(
-        "UPDATE tasks SET deleted = 1, updated_ms = MAX(updated_ms + 1, ?1), version = version + 1
-          WHERE list_id = ?2 AND deleted = 0",
-        params![updated, id],
-    )?;
-    let mut tasks = Vec::with_capacity(live.len());
-    for task in live {
-        let at: i64 = tx.query_row("SELECT updated_ms FROM tasks WHERE id = ?", [&task], |row| row.get(0))?;
-        tasks.push((task, at));
-    }
+    let tasks = all
+        .into_iter()
+        .filter(|(_, _, deleted)| *deleted == 0)
+        .map(|(task, at, _)| (task, updated.max(at + 1)))
+        .collect();
     let attachments = {
-        let mut query =
-            tx.prepare("SELECT id FROM attachments WHERE task_id IN (SELECT id FROM tasks WHERE list_id = ?)")?;
-        query
-            .query_map([id], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?
+        let query = "SELECT id FROM attachments WHERE task_id IN (SELECT id FROM tasks WHERE list_id = ?)";
+        tx.query_map(query, [id], |row| row.get(0)).await?
     };
-    tx.execute(
+    for sql in [
+        "INSERT INTO pending_file_removal SELECT id FROM attachments \
+         WHERE task_id IN (SELECT id FROM tasks WHERE list_id = ?) ON CONFLICT DO NOTHING",
         "DELETE FROM attachments WHERE task_id IN (SELECT id FROM tasks WHERE list_id = ?)",
-        [id],
-    )?;
-    tx.execute("UPDATE tasks SET attachments = '[]' WHERE list_id = ?", [id])?;
-    tx.execute(
-        "UPDATE comments SET deleted = 1, updated_ms = ? WHERE deleted = 0
-            AND task_id IN (SELECT id FROM tasks WHERE list_id = ?)",
-        params![updated, id],
-    )?;
-    tx.execute(
-        "DELETE FROM member_task_plan WHERE task_id IN (SELECT id FROM tasks WHERE list_id = ?)",
-        [id],
-    )?;
-    tx.commit()?;
-    Ok(Some(DeletedList {
+        // Offline clients can replay puts. Keep only identifiers, never the deleted content.
+        "INSERT INTO retired_objects SELECT 'task', id FROM tasks WHERE list_id = ? ON CONFLICT DO NOTHING",
+        "INSERT INTO retired_objects VALUES ('list', ?) ON CONFLICT DO NOTHING",
+        "DELETE FROM comments WHERE task_id IN (SELECT id FROM tasks WHERE list_id = ?)",
+        "DELETE FROM tasks WHERE list_id = ?",
+        "DELETE FROM lists WHERE id = ?",
+    ] {
+        tx.execute(sql, [id]).await?;
+    }
+    Ok(DeletedList {
+        board_guests,
         id: id.to_string(),
         space_id: space,
         updated_ms: updated,
         tasks,
         attachments,
-    }))
+    })
 }
 
 // Attachments: files on a task, kept by the hub (the bytes in its data folder, under the attachment's id)
@@ -2981,79 +3739,112 @@ pub const ATTACHMENTS_TOTAL: u64 = 2 * 1024 * 1024 * 1024;
 
 /// How much more may be put on the task by `user` (who must be able to change it): the least of one file's
 /// limit, the task's room and the hub's.
-pub fn attachment_room(db: &Connection, user: &str, task_id: &str) -> Result<u64> {
-    attachment_room_in(db, user, task_id, ATTACHMENTS_TOTAL)
+pub async fn attachment_room(db: &mut Db, user: &str, task_id: &str) -> Result<u64> {
+    attachment_room_in(db, user, task_id, ATTACHMENTS_TOTAL).await
 }
 
 /// As `attachment_room`, with the hub's pool `hub_total` (a cloud hub counts each account's storage instead).
-pub fn attachment_room_in(db: &Connection, user: &str, task_id: &str, hub_total: u64) -> Result<u64> {
-    let task = get_task(db, &device_actor(user), task_id)?;
-    if !list_role(db, user, &task.list_id)?.is_some_and(Role::writes) {
+pub async fn attachment_room_in(db: &mut Db, user: &str, task_id: &str, hub_total: u64) -> Result<u64> {
+    let task = get_task(db, &device_actor(user), task_id).await?;
+    if !list_role(db, user, &task.list_id).await?.is_some_and(Role::writes) {
         return Err(Error::Forbidden("you only view this task's space".into()));
     }
-    let sum = |sql: &str, key: &str| -> Result<u64> {
-        Ok(db.query_row(sql, [key], |row| row.get::<_, i64>(0))?.max(0) as u64)
+    let query = "SELECT CAST(COALESCE(SUM(size), 0) AS BIGINT), \
+         CAST(COALESCE(SUM(CASE WHEN task_id = ? THEN size END), 0) AS BIGINT) FROM attachments";
+    let (on_hub, on_task) = if hub_total == u64::MAX {
+        // Accounts have their own room: the whole table need not be added up.
+        let query = "SELECT CAST(COALESCE(SUM(size), 0) AS BIGINT) FROM attachments WHERE task_id = ?";
+        (0, db.query_row(query, [task_id], |row| row.get::<_, i64>(0)).await?)
+    } else {
+        db.query_row(query, [task_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })
+        .await?
     };
-    let on_task = sum(
-        "SELECT COALESCE(SUM(size), 0) FROM attachments WHERE task_id = ?",
-        task_id,
-    )?;
-    let on_hub = db
-        .query_row("SELECT COALESCE(SUM(size), 0) FROM attachments", [], |row| {
-            row.get::<_, i64>(0)
-        })?
-        .max(0) as u64;
     Ok(ATTACHMENT_MAX
-        .min(TASK_ATTACHMENTS_MAX.saturating_sub(on_task))
-        .min(hub_total.saturating_sub(on_hub)))
+        .min(TASK_ATTACHMENTS_MAX.saturating_sub(on_task.max(0) as u64))
+        .min(hub_total.saturating_sub(on_hub.max(0) as u64)))
 }
 
-/// A file put on a task (its bytes already kept under `id`): the task as it is now.
-pub fn add_attachment(
-    db: &Connection,
+/// A file just received, to be put on a task.
+pub struct NewAttachment<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub size: u64,
+    pub mime: &'a str,
+    pub sha256: &'a str,
+}
+
+/// A file put on a task (its bytes already kept under its id): the task as it is now; `Err`: how much there is still
+/// room for, less than it needs. The task is held meanwhile, so files put on it at once never add up to more.
+pub async fn add_attachment(
+    db: &mut Db,
     user: &str,
     task_id: &str,
-    id: &str,
-    name: &str,
-    size: u64,
-    mime: &str,
-) -> Result<Changed> {
+    file: &NewAttachment<'_>,
+    hub_total: u64,
+) -> Result<std::result::Result<Changed, u64>> {
     let actor = device_actor(user);
-    let before = task_to_change(db, &actor, task_id)?;
+    let mut tx = db.begin().await?;
+    let before = task_to_change(&mut tx, &actor, task_id).await?;
+    let left = attachment_room_in(&mut tx, user, task_id, hub_total).await?;
+    if file.size > left {
+        return Ok(Err(left));
+    }
     let now = now_ms();
-    db.execute(
-        "INSERT INTO attachments (id, task_id, name, size, mime, created_ms, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        params![id, task_id, name, size as i64, mime, now, user],
-    )?;
+    tx.execute(
+        "INSERT INTO attachments (id, task_id, name, size, mime, created_ms, created_by, sha256) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        params![
+            file.id,
+            task_id,
+            file.name,
+            file.size as i64,
+            file.mime,
+            now,
+            user,
+            file.sha256
+        ],
+    )
+    .await?;
     let mut task = before.clone();
-    task.attachments
-        .push(json!({"id": id, "name": name, "size": size, "mime": mime, "created_ms": now, "by": user}));
-    finish(db, &actor, &before, task)
+    task.attachments.push(
+        json!({"id": file.id, "name": file.name, "size": file.size, "mime": file.mime, "created_ms": now, "by": user}),
+    );
+    let changed = finish(&mut tx, &actor, &before, task).await?;
+    tx.commit().await?;
+    Ok(Ok(changed))
 }
 
 /// An attachment `user` may read: its task's id, name and type.
-pub fn attachment_of(db: &Connection, user: &str, id: &str) -> Result<(String, String, String)> {
+pub async fn attachment_of(db: &mut Db, user: &str, id: &str) -> Result<(String, String, String)> {
     let found: Option<(String, String, String)> = db
         .query_row(
             "SELECT task_id, name, mime FROM attachments WHERE id = ?",
             [id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
+        .await
         .optional()?;
     let (task_id, name, mime) = found.ok_or(Error::NotFound("attachment"))?;
-    get_task(db, &device_actor(user), &task_id).map_err(|_| Error::NotFound("attachment"))?;
+    get_task(db, &device_actor(user), &task_id)
+        .await
+        .map_err(|_| Error::NotFound("attachment"))?;
     Ok((task_id, name, mime))
 }
 
 /// Takes an attachment off its task (by someone who may change the task): the task as it is now.
-pub fn remove_attachment(db: &Connection, user: &str, id: &str) -> Result<Changed> {
-    let (task_id, _, _) = attachment_of(db, user, id)?;
+pub async fn remove_attachment(db: &mut Db, user: &str, id: &str) -> Result<Changed> {
+    let mut tx = db.begin().await?;
+    let (task_id, _, _) = attachment_of(&mut tx, user, id).await?;
     let actor = device_actor(user);
-    let before = task_to_change(db, &actor, &task_id)?;
-    db.execute("DELETE FROM attachments WHERE id = ?", [id])?;
+    let before = task_to_change(&mut tx, &actor, &task_id).await?;
+    tx.execute("DELETE FROM attachments WHERE id = ?", [id]).await?;
     let mut task = before.clone();
     task.attachments.retain(|attachment| attachment["id"] != id);
-    finish(db, &actor, &before, task)
+    let changed = finish(&mut tx, &actor, &before, task).await?;
+    tx.commit().await?;
+    Ok(changed)
 }
 
 /// A device acts for its person, reading and writing.
@@ -3069,27 +3860,27 @@ pub(crate) fn device_actor(user: &str) -> Actor {
 
 pub const COMMENT_MAX: usize = 10_000;
 
-fn comment_wire(db: &Connection, id: &str) -> Result<Option<Value>> {
-    Ok(db
-        .query_row(
-            "SELECT c.id, c.task_id, c.text, c.created_by, COALESCE(u.name, CASE c.created_by WHEN 'deleted' THEN 'Deleted account' ELSE '' END), c.created_ms, c.updated_ms \
-             FROM comments c LEFT JOIN users u ON u.id = c.created_by WHERE c.id = ? AND c.deleted = 0",
-            [id],
-            |row| {
-                Ok(
-                    json!({"id": row.get::<_, String>(0)?, "task_id": row.get::<_, String>(1)?,
-                          "text": row.get::<_, String>(2)?, "by": row.get::<_, String>(3)?,
-                          "by_name": row.get::<_, String>(4)?, "created_ms": row.get::<_, i64>(5)?,
-                          "updated_ms": row.get::<_, i64>(6)?}),
-                )
-            },
-        )
-        .optional()?)
+async fn comment_wire(db: &mut Db, id: &str) -> Result<Option<Value>> {
+    let query = format!("{COMMENT} WHERE c.id = ? AND c.deleted = 0");
+    Ok(db.query_row(&query, [id], comment_of).await.optional()?)
+}
+
+const COMMENT: &str = "SELECT c.id, c.task_id, c.text, c.created_by, COALESCE(u.name, CASE c.created_by \
+     WHEN 'deleted' THEN 'Deleted account' ELSE '' END), c.created_ms, c.updated_ms \
+     FROM comments c LEFT JOIN users u ON u.id = c.created_by";
+
+fn comment_of(row: &Row) -> crate::db::Result<Value> {
+    Ok(
+        json!({"id": row.get::<_, String>(0)?, "task_id": row.get::<_, String>(1)?,
+              "text": row.get::<_, String>(2)?, "by": row.get::<_, String>(3)?,
+              "by_name": row.get::<_, String>(4)?, "created_ms": row.get::<_, i64>(5)?,
+              "updated_ms": row.get::<_, i64>(6)?}),
+    )
 }
 
 /// A comment made or edited on a device of `user` (the device makes its id): the comment as kept and its task's
 /// space, or `None` if it is not theirs to write (a task they only view, someone else's comment, an older edit).
-pub fn comment_put(db: &Connection, user: &str, put: &Object) -> Result<Option<(Value, String)>> {
+pub async fn comment_put(db: &mut Db, user: &str, put: &Object) -> Result<Option<(Value, String)>> {
     let id = py::cut(&py::text_of(put, "id", ""), 64);
     let text = py::clean(&py::text_of(put, "text", ""), COMMENT_MAX);
     if id.is_empty() || text.is_empty() {
@@ -3097,83 +3888,93 @@ pub fn comment_put(db: &Connection, user: &str, put: &Object) -> Result<Option<(
     }
     let now = now_ms();
     let updated = py::int_or(put, "updated_ms", now).min(now + CLOCK_AHEAD_MS);
-    let kept: Option<(String, String, i64, i64)> = db
+    let mut tx = db.begin().await?;
+    tx.exclusive(&format!("comment:{id}")).await?;
+    let kept: Option<(String, String, i64, i64)> = tx
         .query_row(
             "SELECT task_id, created_by, updated_ms, deleted FROM comments WHERE id = ?",
             [&id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
+        .await
         .optional()?;
     let task_id = match &kept {
         Some((task_id, _, _, _)) => task_id.clone(),
         None => py::text_of(put, "task_id", ""),
     };
-    let Ok(task) = task_to_change(db, &device_actor(user), &task_id) else {
-        return Ok(None);
+    let task = match task_to_change(&mut tx, &device_actor(user), &task_id).await {
+        Ok(task) => task,
+        Err(Error::Db(error)) => return Err(Error::Db(error)),
+        Err(_) => return Ok(None),
     };
     match kept {
         Some((_, by, at, deleted)) => {
             if by != user || deleted != 0 || at >= updated {
                 return Ok(None);
             }
-            db.execute(
+            tx.execute(
                 "UPDATE comments SET text = ?, updated_ms = ? WHERE id = ?",
                 params![text, updated, id],
-            )?;
+            )
+            .await?;
         }
         None => {
             let created = py::int_or(put, "created_ms", updated).min(updated);
-            db.execute(
+            tx.execute(
                 "INSERT INTO comments (id, task_id, created_by, text, created_ms, updated_ms) VALUES (?, ?, ?, ?, ?, ?)",
                 params![id, task_id, user, text, created, updated],
-            )?;
+            )
+            .await?;
         }
     }
-    Ok(comment_wire(db, &id)?.map(|comment| (comment, task.space_id)))
+    let kept = comment_wire(&mut tx, &id).await?;
+    tx.commit().await?;
+    Ok(kept.map(|comment| (comment, task.space_id)))
 }
 
 /// Deletes a comment of `user`'s own: its task and the task's space.
-pub fn comment_delete(db: &Connection, user: &str, id: &str) -> Result<Option<(String, String)>> {
-    let kept: Option<String> = db
+pub async fn comment_delete(db: &mut Db, user: &str, id: &str) -> Result<Option<(String, String)>> {
+    let mut tx = db.begin().await?;
+    tx.exclusive(&format!("comment:{id}")).await?;
+    let kept: Option<String> = tx
         .query_row(
             "SELECT task_id FROM comments WHERE id = ? AND created_by = ? AND deleted = 0",
             [id, user],
             |row| row.get(0),
         )
+        .await
         .optional()?;
     let Some(task_id) = kept else { return Ok(None) };
-    let Ok(task) = task_to_change(db, &device_actor(user), &task_id) else {
-        return Ok(None);
+    let task = match task_to_change(&mut tx, &device_actor(user), &task_id).await {
+        Ok(task) => task,
+        Err(Error::Db(error)) => return Err(Error::Db(error)),
+        Err(_) => return Ok(None),
     };
-    db.execute(
+    tx.execute(
         "UPDATE comments SET deleted = 1, updated_ms = ? WHERE id = ?",
         params![now_ms(), id],
-    )?;
+    )
+    .await?;
+    tx.commit().await?;
     Ok(Some((task_id, task.space_id)))
 }
 
 /// The comments on a task `user` sees, the oldest first (`None`: no such task for them).
-pub fn comments_of(db: &Connection, user: &str, task_id: &str) -> Result<Option<Vec<Value>>> {
-    if get_task(db, &device_actor(user), task_id).is_err() {
-        return Ok(None);
+pub async fn comments_of(db: &mut Db, user: &str, task_id: &str) -> Result<Option<Vec<Value>>> {
+    match get_task(db, &device_actor(user), task_id).await {
+        Ok(_) => {}
+        Err(Error::Db(error)) => return Err(Error::Db(error)),
+        Err(_) => return Ok(None),
     }
-    let mut query =
-        db.prepare("SELECT id FROM comments WHERE task_id = ? AND deleted = 0 ORDER BY created_ms, rowid LIMIT 1000")?;
-    let ids: Vec<String> = query
-        .query_map([task_id], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut items = Vec::new();
-    for id in ids {
-        items.extend(comment_wire(db, &id)?);
-    }
-    Ok(Some(items))
+    let query = format!("{COMMENT} WHERE c.task_id = ? AND c.deleted = 0 ORDER BY c.created_ms, c.rowid LIMIT 1000");
+    Ok(Some(db.query_map(&query, [task_id], comment_of).await?))
 }
 
 // API tokens
 
 /// A token an API client or MCP client uses; it is shown this once and kept only as its SHA-256.
-pub fn add_token(
-    db: &Connection,
+pub async fn add_token(
+    db: &mut Db,
     user: &str,
     name: &str,
     write: bool,
@@ -3192,7 +3993,7 @@ pub fn add_token(
     db.execute(
         "INSERT INTO api_tokens (id, user_id, name, token_hash, scopes, created_ms, expires_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
         params![id, user, name, crate::store::digest(&token), scopes, now, expires_ms],
-    )?;
+    ).await?;
     let shown = json!({"id": id, "user_id": user, "name": name, "scopes": scopes.split(' ').collect::<Vec<_>>(),
                        "created_at": utc(now), "expires_at": expires_ms.map(utc)});
     Ok((shown, token))
@@ -3202,7 +4003,7 @@ pub fn add_token(
 type TokenRow = (String, String, String, Option<i64>, Option<i64>, Option<i64>);
 
 /// The token's person, its id and whether it writes; `None` if unknown, revoked or expired.
-pub fn token_user(db: &Connection, token: &str) -> Result<Option<(String, String, bool)>> {
+pub async fn token_user(db: &mut Db, token: &str) -> Result<Option<(String, String, bool)>> {
     let found: Option<TokenRow> = db
         .query_row(
             "SELECT id, user_id, scopes, expires_ms, revoked_ms, last_used_ms FROM api_tokens WHERE token_hash = ?",
@@ -3218,6 +4019,7 @@ pub fn token_user(db: &Connection, token: &str) -> Result<Option<(String, String
                 ))
             },
         )
+        .await
         .optional()?;
     let now = now_ms();
     let Some((id, user, scopes, expires, revoked, last_used)) = found else {
@@ -3228,38 +4030,56 @@ pub fn token_user(db: &Connection, token: &str) -> Result<Option<(String, String
     }
     // Written at most once a minute, not on every request.
     if last_used.is_none_or(|last| last < now - 60_000) {
-        db.execute("UPDATE api_tokens SET last_used_ms = ? WHERE id = ?", params![now, id])?;
+        db.execute("UPDATE api_tokens SET last_used_ms = ? WHERE id = ?", params![now, id])
+            .await?;
     }
     let write = scopes.split(' ').any(|scope| scope == WRITE);
     Ok(Some((id, user, write)))
 }
 
-pub fn tokens(db: &Connection, user: Option<&str>) -> Result<Vec<Value>> {
-    let mut query = db.prepare(
-        "SELECT id, user_id, name, scopes, created_ms, last_used_ms, expires_ms, revoked_ms FROM api_tokens \
-         WHERE ?1 IS NULL OR user_id = ?1 ORDER BY created_ms",
-    )?;
-    let rows = query.query_map([user], |row| {
-        Ok(json!({
-            "id": row.get::<_, String>(0)?,
-            "user_id": row.get::<_, String>(1)?,
-            "name": row.get::<_, String>(2)?,
-            "scopes": row.get::<_, String>(3)?.split(' ').map(str::to_string).collect::<Vec<_>>(),
-            "created_at": utc(row.get(4)?),
-            "last_used_at": row.get::<_, Option<i64>>(5)?.map(utc),
-            "expires_at": row.get::<_, Option<i64>>(6)?.map(utc),
-            "revoked_at": row.get::<_, Option<i64>>(7)?.map(utc),
-        }))
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+pub async fn tokens(db: &mut Db, user: Option<&str>) -> Result<Vec<Value>> {
+    let query = "SELECT t.id, t.user_id, t.name, t.scopes, t.created_ms, t.last_used_ms, t.expires_ms, t.revoked_ms, d.name \
+         FROM api_tokens t LEFT JOIN devices d ON d.id = t.device_id \
+         WHERE ?1 IS NULL OR t.user_id = ?1 ORDER BY t.created_ms";
+    let rows = db
+        .query_map(query, [user], |row| {
+            Ok(json!({
+                "id": row.get::<_, String>(0)?,
+                "user_id": row.get::<_, String>(1)?,
+                "name": row.get::<_, String>(2)?,
+                "scopes": row.get::<_, String>(3)?.split(' ').map(str::to_string).collect::<Vec<_>>(),
+                "created_at": utc(row.get(4)?),
+                "last_used_at": row.get::<_, Option<i64>>(5)?.map(utc),
+                "expires_at": row.get::<_, Option<i64>>(6)?.map(utc),
+                "revoked_at": row.get::<_, Option<i64>>(7)?.map(utc),
+                "device": row.get::<_, Option<String>>(8)?,
+            }))
+        })
+        .await?;
+    Ok(rows)
+}
+
+/// How many tokens of `user` work now.
+pub async fn live_tokens(db: &mut Db, user: &str) -> Result<i64> {
+    Ok(db
+        .query_row(
+            "SELECT COUNT(*) FROM api_tokens WHERE user_id = ? AND revoked_ms IS NULL \
+         AND (expires_ms IS NULL OR expires_ms > ?)",
+            params![user, now_ms()],
+            |row| row.get(0),
+        )
+        .await?)
 }
 
 /// Revokes a token of `user` (any person's when `None`); whether there was one.
-pub fn revoke_token(db: &Connection, user: Option<&str>, id: &str) -> Result<bool> {
-    Ok(db.execute(
-        "UPDATE api_tokens SET revoked_ms = ? WHERE id = ? AND revoked_ms IS NULL AND (?3 IS NULL OR user_id = ?3)",
-        params![now_ms(), id, user],
-    )? > 0)
+pub async fn revoke_token(db: &mut Db, user: Option<&str>, id: &str) -> Result<bool> {
+    Ok(db
+        .execute(
+            "UPDATE api_tokens SET revoked_ms = ? WHERE id = ? AND revoked_ms IS NULL AND (?3 IS NULL OR user_id = ?3)",
+            params![now_ms(), id, user],
+        )
+        .await?
+        > 0)
 }
 
 /// An object made of the pairs given (for the JSON answers).
@@ -3274,30 +4094,30 @@ pub fn object(pairs: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
 
 /// Due moments kept before due dates (devices of protocol 2 sent only `due_ms`): given their date and time here,
 /// once, as the hub starts. How many.
-pub fn backfill_due(db: &Connection, clock: &Clock) -> Result<usize> {
-    let mut query = db.prepare("SELECT id, due_ms FROM tasks WHERE due_ms > 0 AND due_date IS NULL")?;
-    let found: Vec<(String, i64)> = query
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+pub async fn backfill_due(db: &mut Db, clock: &Clock) -> Result<usize> {
+    let query = "SELECT id, due_ms FROM tasks WHERE due_ms > 0 AND due_date IS NULL";
+    let found: Vec<(String, i64)> = db.query_map(query, (), |row| Ok((row.get(0)?, row.get(1)?))).await?;
     for (id, due) in &found {
         if let Some((date, time)) = clock.split(*due) {
             db.execute(
                 "UPDATE tasks SET due_date = ?, due_time = ? WHERE id = ?",
                 params![date, time, id],
-            )?;
+            )
+            .await?;
         }
     }
     Ok(found.len())
 }
 
 /// The bytes of the attachments a person put (on a cloud hub: their account's storage, with their sent files).
-pub fn attachment_bytes(db: &Connection, person: &str) -> Result<u64> {
+pub async fn attachment_bytes(db: &mut Db, person: &str) -> Result<u64> {
     Ok(db
         .query_row(
-            "SELECT COALESCE(SUM(size), 0) FROM attachments WHERE created_by = ?",
+            "SELECT CAST(COALESCE(SUM(size), 0) AS BIGINT) FROM attachments WHERE created_by = ?",
             [person],
             |row| row.get::<_, i64>(0),
-        )?
+        )
+        .await?
         .max(0) as u64)
 }
 
@@ -3324,34 +4144,33 @@ pub struct DeletedAccount {
 /// tasks, comments, attachments); a shared space they were the last owner of gets the member longest in it as its
 /// owner; what they wrote in shared spaces stays, by `DELETED_PERSON`. No row keeps their id. `None` if there is
 /// no such person.
-pub fn delete_account(db: &Connection, person: &str) -> Result<Option<DeletedAccount>> {
-    let tx = db.unchecked_transaction()?;
-    let known: i64 = tx.query_row("SELECT COUNT(*) FROM users WHERE id = ?", [person], |row| row.get(0))?;
-    if known == 0 {
+pub async fn delete_account(db: &mut Db, person: &str) -> Result<Option<DeletedAccount>> {
+    let mut tx = db.begin().await?;
+    if !lock_person(&mut tx, person).await? {
         return Ok(None);
     }
+    // Invitations waiting for this address go with it.
+    tx.execute(
+        "DELETE FROM email_space_invites WHERE email = (SELECT lower(email) FROM users WHERE id = ?)",
+        [person],
+    )
+    .await?;
     let mut gone = DeletedAccount::default();
     let spaces: Vec<(String, String)> = {
-        let mut query = tx.prepare("SELECT space_id, role FROM space_members WHERE user_id = ? ORDER BY rowid")?;
-        query
-            .query_map([person], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?
+        let query = "SELECT space_id, role FROM space_members WHERE user_id = ? ORDER BY space_id";
+        tx.query_map(query, [person], |row| Ok((row.get(0)?, row.get(1)?)))
+            .await?
     };
     for (space, role) in spaces {
+        lock_space(&mut tx, &space).await?;
         let others: Vec<(String, String)> = {
-            let mut query = tx.prepare(
-                "SELECT user_id, role FROM space_members WHERE space_id = ? AND user_id <> ? ORDER BY rowid",
-            )?;
-            query
-                .query_map(params![space, person], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?
+            let query = "SELECT user_id, role FROM space_members WHERE space_id = ? AND user_id <> ? ORDER BY rowid";
+            tx.query_map(query, params![space, person], |row| Ok((row.get(0)?, row.get(1)?)))
+                .await?
         };
         if others.is_empty() {
-            let mut query =
-                tx.prepare("SELECT id FROM attachments WHERE task_id IN (SELECT id FROM tasks WHERE space_id = ?)")?;
-            let files = query
-                .query_map([&space], |row| row.get(0))?
-                .collect::<rusqlite::Result<Vec<String>>>()?;
+            let query = "SELECT id FROM attachments WHERE task_id IN (SELECT id FROM tasks WHERE space_id = ?)";
+            let files = tx.query_map(query, [&space], |row| row.get(0)).await?;
             gone.attachments.extend(files);
             let in_space = "IN (SELECT id FROM tasks WHERE space_id = ?)";
             for sql in [
@@ -3366,7 +4185,7 @@ pub fn delete_account(db: &Connection, person: &str) -> Result<Option<DeletedAcc
                 "DELETE FROM space_members WHERE space_id = ?".to_string(),
                 "DELETE FROM spaces WHERE id = ?".to_string(),
             ] {
-                tx.execute(&sql, [&space])?;
+                tx.execute(&sql, [&space]).await?;
             }
             gone.spaces.push(space);
             continue;
@@ -3377,24 +4196,23 @@ pub fn delete_account(db: &Connection, person: &str) -> Result<Option<DeletedAcc
             tx.execute(
                 "UPDATE space_members SET role = 'owner' WHERE space_id = ? AND user_id = ?",
                 params![space, heir],
-            )?;
+            )
+            .await?;
             owner = Some(heir);
         }
         tx.execute(
             "DELETE FROM space_members WHERE space_id = ? AND user_id = ?",
             params![space, person],
-        )?;
+        )
+        .await?;
         gone.shared.push((space, owner, Vec::new()));
     }
     // What they left in the spaces others keep, deleted tasks too: by no one known, and assigned to them no more.
     let marked = format!("%{person}%");
     let touched: Vec<Task> = {
-        let mut query = tx.prepare(
-            "SELECT * FROM tasks WHERE created_by = ?1 OR remind_by = ?1 OR assignees LIKE ?2 OR attachments LIKE ?2",
-        )?;
-        query
-            .query_map(params![person, marked], task_of)?
-            .collect::<rusqlite::Result<_>>()?
+        let query = "SELECT * FROM tasks WHERE created_by = ?1 OR remind_by = ?1 OR assignees LIKE ?2 OR attachments LIKE ?2 ORDER BY id";
+        let query = &format!("{query}{}", tx.for_update());
+        tx.query_map(query, params![person, marked], task_of).await?
     };
     let now = now_ms();
     for mut task in touched {
@@ -3424,8 +4242,11 @@ pub fn delete_account(db: &Connection, person: &str) -> Result<Option<DeletedAcc
                 task.updated_ms,
                 task.id
             ],
-        )?;
-        let live: i64 = tx.query_row("SELECT deleted FROM tasks WHERE id = ?", [&task.id], |row| row.get(0))?;
+        )
+        .await?;
+        let live: i64 = tx
+            .query_row("SELECT deleted FROM tasks WHERE id = ?", [&task.id], |row| row.get(0))
+            .await?;
         if live == 0
             && let Some(shared) = gone.shared.iter_mut().find(|(space, _, _)| *space == task.space_id)
         {
@@ -3436,19 +4257,19 @@ pub fn delete_account(db: &Connection, person: &str) -> Result<Option<DeletedAcc
         tx.execute(
             &format!("UPDATE {table} SET created_by = ? WHERE created_by = ?"),
             params![DELETED_PERSON, person],
-        )?;
+        )
+        .await?;
     }
     gone.devices = {
-        let mut query = tx.prepare("SELECT id FROM devices WHERE user_id = ?")?;
-        query
-            .query_map([person], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?
+        let query = "SELECT id FROM devices WHERE user_id = ?";
+        tx.query_map(query, [person], |row| row.get(0)).await?
     };
     tx.execute(
         "DELETE FROM idempotency WHERE principal IN (SELECT 'device:' || id FROM devices WHERE user_id = ?1) \
          OR principal IN (SELECT 'token:' || id FROM api_tokens WHERE user_id = ?1) OR principal LIKE ?2",
         params![person, marked],
-    )?;
+    )
+    .await?;
     for sql in [
         "DELETE FROM devices WHERE user_id = ?1",
         "DELETE FROM api_tokens WHERE user_id = ?1",
@@ -3462,20 +4283,23 @@ pub fn delete_account(db: &Connection, person: &str) -> Result<Option<DeletedAcc
         "DELETE FROM member_task_plan WHERE person_id = ?1",
         "DELETE FROM users WHERE id = ?1",
     ] {
-        tx.execute(sql, [person])?;
+        tx.execute(sql, [person]).await?;
     }
-    tx.commit()?;
+    tx.commit().await?;
     Ok(Some(gone))
 }
 
 /// Everything `actor` can read, for them to keep: `{me, spaces, lists, tasks, comments, plan, attachments}`
 /// (attachments as `{id, task_id, name, size, url}`, fetched with the same token).
-pub fn export(db: &Connection, actor: &Actor, clock: &Clock) -> Result<Value> {
-    let tasks = tasks_of(db, &actor.user_id)?;
-    let mut comments = Vec::new();
+pub async fn export(db: &mut Db, actor: &Actor, clock: &Clock) -> Result<Value> {
+    let tasks = tasks_of(db, &actor.user_id).await?;
+    let query = format!(
+        "{COMMENT} JOIN tasks t ON t.id = c.task_id JOIN list_access a ON a.list_id = t.list_id AND a.user_id = ? \
+         WHERE c.deleted = 0 AND t.deleted = 0 ORDER BY t.created_ms, t.rowid, c.created_ms, c.rowid"
+    );
+    let comments = db.query_map(&query, [&actor.user_id], comment_of).await?;
     let mut attachments = Vec::new();
     for task in &tasks {
-        comments.extend(comments_of(db, &actor.user_id, &task.id)?.unwrap_or_default());
         for attachment in &task.attachments {
             let id = attachment.get("id").and_then(Value::as_str).unwrap_or_default();
             attachments.push(json!({
@@ -3487,15 +4311,16 @@ pub fn export(db: &Connection, actor: &Actor, clock: &Clock) -> Result<Value> {
             }));
         }
     }
-    let plan: Vec<Value> = personal_plan(db, actor)?
+    let plan: Vec<Value> = personal_plan(db, actor)
+        .await?
         .into_iter()
         .map(|(task_id, day)| json!({"task_id": task_id, "day": day}))
         .collect();
     Ok(json!({
-        "me": me_wire(db, &actor.user_id)?,
+        "me": me_wire(db, &actor.user_id).await?,
         "exported_ms": now_ms(),
-        "spaces": team_of(db, &actor.user_id)?,
-        "lists": list_lists(db, actor)?,
+        "spaces": team_of(db, &actor.user_id).await?,
+        "lists": list_lists(db, actor).await?,
         "tasks": tasks.iter().map(|task| task.api(clock)).collect::<Vec<_>>(),
         "comments": comments,
         "plan": plan,

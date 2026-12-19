@@ -1,0 +1,276 @@
+# Ondaero Hub for the public: the hub, PostgreSQL 17, HTTPS (Caddy), backups. Read docs/DEPLOYMENT.md first.
+#   ./init-secrets.sh && cp env.example .env   (and edit .env)
+#   docker compose up -d --build
+#   docker compose --profile monitoring up -d
+# Only Caddy is reachable from outside. PostgreSQL has no published port, and its network has no way out.
+name: ${ONDAERO_PROJECT:-ondaero-cloud}
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "20m", max-file: "5" }
+
+x-hub: &hub
+  ONDAERO_HUB_MODE: cloud
+  ONDAERO_HUB_DATABASE_BACKEND: postgres
+  ONDAERO_HUB_DATABASE_URL_FILE: /run/secrets/app_url
+  ONDAERO_HUB_DATABASE_MIGRATE: command
+  ONDAERO_HUB_DB_POOL_MIN: "2"
+  ONDAERO_HUB_DB_POOL_MAX: "20"
+  ONDAERO_HUB_DATA: /data
+  ONDAERO_HUB_PUBLIC_URL: https://${ONDAERO_HOST:?the hub's public host, see env.example}
+  ONDAERO_HUB_APP_URL: ${ONDAERO_APP_URL:-}
+  ONDAERO_HUB_SIGNUP: ${ONDAERO_SIGNUP:-closed}
+  ONDAERO_HUB_EMAIL_SIGNIN: ${ONDAERO_EMAIL_SIGNIN:-confirm_device}
+  ONDAERO_HUB_SMTP_HOST: ${ONDAERO_SMTP_HOST:?see env.example}
+  ONDAERO_HUB_SMTP_PORT: ${ONDAERO_SMTP_PORT:-587}
+  ONDAERO_HUB_SMTP_FROM: ${ONDAERO_SMTP_FROM:?see env.example}
+  ONDAERO_HUB_SMTP_USERNAME: ${ONDAERO_SMTP_USERNAME:?see env.example}
+  ONDAERO_HUB_SMTP_PASSWORD_FILE: /run/secrets/smtp_password
+  ONDAERO_HUB_ADMIN_TOKEN_FILE: /run/secrets/admin_token
+  # Caddy's network below, and nobody else's X-Forwarded-For.
+  ONDAERO_HUB_TRUSTED_PROXIES: ${ONDAERO_EDGE_SUBNET:-172.30.47.0/24}
+  ONDAERO_HUB_METRICS_PORT: "9100"
+  ONDAERO_HUB_METRICS_BIND: 0.0.0.0
+  ONDAERO_HUB_BACKUP_STAMP: /stamp/last-good
+  ONDAERO_HUB_FILES: ${ONDAERO_FILES:-local}
+  ONDAERO_HUB_FILES_TOTAL: ${ONDAERO_FILES_TOTAL:-21474836480}
+
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - shared_buffers=${ONDAERO_PG_SHARED_BUFFERS:-1GB}
+      - -c
+      - effective_cache_size=${ONDAERO_PG_CACHE:-3GB}
+      - -c
+      - work_mem=8MB
+      - -c
+      - maintenance_work_mem=128MB
+      - -c
+      - max_connections=60
+      - -c
+      - max_wal_size=2GB
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - log_min_duration_statement=500
+      # Never what a query asked for: it may be what somebody wrote.
+      - -c
+      - log_parameter_max_length=0
+      - -c
+      - log_parameter_max_length_on_error=0
+    environment:
+      POSTGRES_DB: ondaero
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --data-checksums
+    secrets: [postgres_password, migrate_password, app_password, backup_password, monitor_password]
+    volumes:
+      - postgres:/var/lib/postgresql/data
+      - ./postgres/10-roles.sh:/docker-entrypoint-initdb.d/10-roles.sh:ro
+    networks: [database]
+    shm_size: 256m
+    stop_grace_period: 60s
+    healthcheck:
+      # Over TCP: the server that sets the database up the first time listens only on its socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "ondaero"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    deploy:
+      resources:
+        limits: { cpus: "3", memory: 4g }
+    logging: *logging
+
+  # Brings the schema up to date as the role that may, then ends. The hub itself cannot change tables.
+  migrate:
+    image: ${ONDAERO_IMAGE:-ondaero-hub:local}
+    build: ../..
+    command: [migrate]
+    restart: "no"
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      <<: *hub
+      ONDAERO_HUB_DATABASE_MIGRATE_URL_FILE: /run/secrets/migrate_url
+    secrets: [app_url, migrate_url, smtp_password, admin_token]
+    networks: [database]
+    logging: *logging
+
+  hub:
+    image: ${ONDAERO_IMAGE:-ondaero-hub:local}
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    environment: *hub
+    secrets: [app_url, smtp_password, admin_token]
+    volumes:
+      - files:/data
+      - stamp:/stamp:ro
+    networks: [edge, database, monitoring]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # One for every device's socket.
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "/ondaero-hub", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    deploy:
+      resources:
+        limits: { cpus: "3", memory: 2g }
+    logging: *logging
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    # Not once the hub is healthy: it answers 502 for a moment rather than keeping the port closed.
+    depends_on: [hub]
+    environment:
+      ONDAERO_HOST: ${ONDAERO_HOST}
+    ports:
+      - "${ONDAERO_HTTP_PORT:-80}:80"
+      - "${ONDAERO_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+    networks: [edge, public]
+    ulimits:
+      nofile: { soft: 131072, hard: 131072 }
+    deploy:
+      resources:
+        limits: { memory: 1g }
+    logging: *logging
+
+  backup:
+    image: postgres:17
+    restart: unless-stopped
+    # After the hub: the first to mount the volume of files decides whose it is.
+    depends_on:
+      hub: { condition: service_healthy }
+    entrypoint: ["/bin/bash", "/backup.sh", "loop"]
+    environment:
+      BACKUP_EVERY: ${ONDAERO_BACKUP_EVERY:-21600}
+      BACKUP_KEEP_DAYS: ${ONDAERO_BACKUP_KEEP_DAYS:-14}
+    secrets: [backup_password]
+    volumes:
+      - ./backup.sh:/backup.sh:ro
+      - ${ONDAERO_BACKUP_DIR:-./backups}:/backups
+      - files:/files:ro
+      - stamp:/stamp
+    networks: [database]
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 512m }
+    logging: *logging
+
+  # restore.sh puts files back with it.
+  files:
+    profiles: [tools]
+    image: postgres:17
+    entrypoint: [tar, -C, /files]
+    network_mode: none
+    volumes: ["files:/files"]
+
+  prometheus:
+    profiles: [monitoring]
+    image: prom/prometheus:v3.5.0
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=30d
+    volumes:
+      - ../monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus:/prometheus
+    networks: [monitoring]
+    deploy:
+      resources:
+        limits: { memory: 512m }
+    logging: *logging
+
+  grafana:
+    profiles: [monitoring]
+    image: grafana/grafana:12.1.0
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_password
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    secrets: [grafana_password]
+    # On this server only: ssh -L 3000:127.0.0.1:3000 server
+    ports: ["127.0.0.1:${ONDAERO_GRAFANA_PORT:-3000}:3000"]
+    volumes:
+      - ../monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana:/var/lib/grafana
+    networks: [monitoring, public]
+    deploy:
+      resources:
+        limits: { memory: 512m }
+    logging: *logging
+
+  postgres-exporter:
+    profiles: [monitoring]
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    restart: unless-stopped
+    environment:
+      DATA_SOURCE_URI: postgres:5432/ondaero?sslmode=disable
+      DATA_SOURCE_USER: ondaero_monitor
+      DATA_SOURCE_PASS_FILE: /run/secrets/monitor_password
+    secrets: [monitor_password]
+    networks: [database, monitoring]
+    deploy:
+      resources:
+        limits: { memory: 128m }
+    logging: *logging
+
+  node-exporter:
+    profiles: [monitoring]
+    image: prom/node-exporter:v1.9.1
+    restart: unless-stopped
+    command: [--path.rootfs=/host]
+    volumes: ["/:/host:ro,rslave"]
+    networks: [monitoring]
+    deploy:
+      resources:
+        limits: { memory: 64m }
+    logging: *logging
+
+networks:
+  public:
+  # The hub reaches the mail server and the bucket through this one.
+  edge:
+    ipam:
+      config: [{ subnet: "${ONDAERO_EDGE_SUBNET:-172.30.47.0/24}" }]
+  database: { internal: true }
+  monitoring: { internal: true }
+
+volumes:
+  postgres:
+  files:
+  stamp:
+  caddy:
+  prometheus:
+  grafana:
+
+secrets:
+  postgres_password: { file: ./secrets/postgres_password }
+  migrate_password: { file: ./secrets/migrate_password }
+  app_password: { file: ./secrets/app_password }
+  backup_password: { file: ./secrets/backup_password }
+  monitor_password: { file: ./secrets/monitor_password }
+  app_url: { file: ./secrets/app_url }
+  migrate_url: { file: ./secrets/migrate_url }
+  smtp_password: { file: ./secrets/smtp_password }
+  admin_token: { file: ./secrets/admin_token }
+  grafana_password: { file: ./secrets/grafana_password }

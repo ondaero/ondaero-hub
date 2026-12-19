@@ -1,0 +1,35 @@
+# PostgreSQL 17 and an S3 service for the tests; nothing in them is kept.
+#   docker compose -f deploy/test/compose.yaml up -d --wait
+#   ONDAERO_TEST_POSTGRES=postgres://postgres:test@127.0.0.1:54317/postgres ONDAERO_TEST_S3=http://127.0.0.1:54900 cargo test
+name: ondaero-test
+services:
+  postgres:
+    image: postgres:17
+    environment: { POSTGRES_PASSWORD: test }
+    # A test ends by dropping its database, which waits for a connection of its own that had not said its password yet.
+    command: [postgres, -c, max_connections=400, -c, fsync=off, -c, authentication_timeout=2s]
+    ports: ["127.0.0.1:54317:5432"]
+    tmpfs: [/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 2s
+      retries: 30
+  s3:
+    image: chrislusf/seaweedfs:4.58
+    command: [server, -dir=/data, -ip.bind=0.0.0.0, -s3, -s3.config=/etc/s3.json]
+    configs: [{ source: s3, target: /etc/s3.json }]
+    ports: ["127.0.0.1:54900:8333"]
+    tmpfs: [/data]
+    healthcheck:
+      # Ready once the tests' bucket is there; made here the first time.
+      test:
+        - CMD-SHELL
+        - echo s3.bucket.list | weed shell | grep -q ondaero-test || { echo s3.bucket.create -name ondaero-test | weed shell; false; }
+      interval: 3s
+      timeout: 20s
+      retries: 30
+configs:
+  s3:
+    content: |
+      {"identities": [{"name": "test", "actions": ["Admin", "Read", "Write", "List", "Tagging"],
+        "credentials": [{"accessKey": "ondaero-test", "secretKey": "ondaero-test-secret"}]}]}

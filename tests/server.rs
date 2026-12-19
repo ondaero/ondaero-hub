@@ -188,7 +188,10 @@ async fn settings_are_shared_and_kept() {
     let told = ws_laptop.next_of("settings").await;
     assert_eq!(told["data"]["focus_quiet"], false);
     assert_eq!(told["data"]["battery_full"], 80);
-    assert_eq!(hub.hub.lock().store.get("settings").unwrap()["focus_quiet"], false);
+    assert_eq!(
+        hub.hub.db().await.unwrap().get("settings").await.unwrap()["focus_quiet"],
+        false
+    );
 }
 
 #[tokio::test]
@@ -266,7 +269,8 @@ async fn a_finished_focus_is_logged() {
     let (mut ws_phone, welcome) = client.connect_ws(&client.register("Phone", "phone").await).await;
     assert_eq!(welcome["focus_log"], json!([]));
     hub.hub
-        .focus_done(&mut hub.hub.lock(), &ondaero_hub::hub::Mesh::Hub, 25 * 60_000);
+        .focus_done(&mut hub.db().await, &ondaero_hub::hub::Mesh::Hub, 25 * 60_000)
+        .await;
     let told = ws_phone.next_of("focus_log").await;
     assert_eq!(told["entry"]["minutes"], 25);
 }

@@ -7,9 +7,9 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
+use common::Store;
 use common::TestHub;
 use ondaero_hub::pomodoro::Pomodoro;
-use ondaero_hub::store::Store;
 use ondaero_hub::{discovery, hub, joining, py, tasks};
 use serde_json::{Value, json};
 
@@ -48,9 +48,9 @@ fn legacy(tasks: &Value) -> Value {
 }
 
 /// The tasks of the hub's first person, as devices get them.
-fn wire_tasks(store: &Store) -> Value {
-    let user = store.first_user().unwrap();
-    let tasks = tasks::tasks_of(store.connection(), &user).unwrap();
+async fn wire_tasks(store: &mut Store) -> Value {
+    let user = store.first_user().await.unwrap();
+    let tasks = tasks::tasks_of(store.connection(), &user).await.unwrap();
     Value::Array(tasks.iter().map(tasks::Task::wire).collect())
 }
 
@@ -204,33 +204,36 @@ fn the_timer_takes_a_devices_timer_whole() {
     assert_eq!(timer.state(2_000), given.state(2_000));
 }
 
-#[test]
-fn the_python_hubs_database_reads_the_same() {
+#[tokio::test]
+async fn the_python_hubs_database_reads_the_same() {
     let expected = &vectors()["store"];
     let (_dir, path) = copy_of("sync.db");
-    let store = Store::open(&path).unwrap();
+    let mut store = Store::open(&path).await.unwrap();
     let devices: Vec<Value> = store
         .devices()
+        .await
         .unwrap()
         .iter()
         .map(|device| device.public(false))
         .collect();
     assert_eq!(Value::Array(devices), expected["devices"]);
-    assert_eq!(legacy(&wire_tasks(&store)), expected["tasks"]);
-    let due: Vec<Value> = tasks::reminders_after(store.connection(), 0)
+    assert_eq!(legacy(&wire_tasks(&mut store).await), expected["tasks"]);
+    let due: Vec<Value> = common::reminders(store.connection())
+        .await
         .unwrap()
         .iter()
         .map(|(_, task)| task.wire())
         .collect();
     assert_eq!(legacy(&Value::Array(due)), expected["due_tasks"]);
     for (key, value) in expected["kv"].as_object().unwrap() {
-        assert_eq!(&store.get(key).unwrap(), value, "{key}");
+        assert_eq!(&store.get(key).await.unwrap(), value, "{key}");
     }
-    let timer = Pomodoro::load(&object(&store.get("timer").unwrap()));
+    let timer = Pomodoro::load(&object(&store.get("timer").await.unwrap()));
     assert_eq!(timer.state(1_700_000_100_000), expected["timer_state"]);
     for (who, token) in expected["tokens"].as_object().unwrap() {
         let device = store
             .device_by_token(token.as_str().unwrap())
+            .await
             .unwrap()
             .unwrap_or_else(|| panic!("{who}"));
         assert!(
@@ -241,46 +244,52 @@ fn the_python_hubs_database_reads_the_same() {
                 .any(|listed| listed["id"] == device.id.as_str())
         );
     }
-    assert!(store.device_by_token("not a token").unwrap().is_none());
+    assert!(store.device_by_token("not a token").await.unwrap().is_none());
 }
 
-#[test]
-fn a_database_from_before_roles_is_brought_up_to_date() {
+#[tokio::test]
+async fn a_database_from_before_roles_is_brought_up_to_date() {
     let expected = &vectors()["old_store"];
     let (_dir, path) = copy_of("sync-old.db");
-    let store = Store::open(&path).unwrap();
+    let mut store = Store::open(&path).await.unwrap();
     let devices: Vec<Value> = store
         .devices()
+        .await
         .unwrap()
         .iter()
         .map(|device| device.public(false))
         .collect();
     assert_eq!(Value::Array(devices), expected["devices"]);
-    assert_eq!(legacy(&wire_tasks(&store)), expected["tasks"]);
+    assert_eq!(legacy(&wire_tasks(&mut store).await), expected["tasks"]);
     assert_eq!(
-        store.device_by_token("test").unwrap().unwrap().public(false),
+        store.device_by_token("test").await.unwrap().unwrap().public(false),
         expected["by_token_test"]
     );
     // Opened again, nothing changes.
-    drop(store);
-    let store = Store::open(&path).unwrap();
-    assert_eq!(store.devices().unwrap().len(), 1);
+    store.close().await;
+    let mut store = Store::open(&path).await.unwrap();
+    assert_eq!(store.devices().await.unwrap().len(), 1);
 }
 
 /// What the Rust hub writes, the Python hub's table and column types read as before.
-#[test]
-fn what_is_written_keeps_the_python_layout() {
+#[tokio::test]
+async fn what_is_written_keeps_the_python_layout() {
     let (_dir, path) = copy_of("sync.db");
-    let store = Store::open(&path).unwrap();
-    store.put("settings", &json!({"look": "Тёмный", "n": 1.5})).unwrap();
-    let raw = rusqlite::Connection::open(&path).unwrap();
+    let mut store = Store::open(&path).await.unwrap();
+    store
+        .put("settings", &json!({"look": "Тёмный", "n": 1.5}))
+        .await
+        .unwrap();
+    let mut raw = common::raw(&path).await;
     let text: String = raw
-        .query_row("SELECT value FROM kv WHERE key = 'settings'", [], |row| row.get(0))
+        .query_row("SELECT value FROM kv WHERE key = 'settings'", (), |row| row.get(0))
+        .await
         .unwrap();
     // json.dumps, as the Python hub wrote it.
     assert_eq!(text, r#"{"look": "\u0422\u0451\u043c\u043d\u044b\u0439", "n": 1.5}"#);
     let (device, token) = store
         .add_device("New", "phone", "member", "Android 16", "0.7.0", None)
+        .await
         .unwrap();
     assert_eq!(device.id.len(), 12);
     assert_eq!(token.len(), 43);
@@ -290,6 +299,7 @@ fn what_is_written_keeps_the_python_layout() {
             [&device.id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
+        .await
         .unwrap();
     assert_eq!((kind.as_str(), created.as_str()), ("text", "integer"));
 }
@@ -333,13 +343,14 @@ async fn devices_sign_in_with_their_tokens_and_see_their_data() {
 
 /// Phones on the first hub's protocol send `"space_id": null` for a list made on them: it goes to the person's
 /// default space, and a rename with null keeps the list where it is.
-#[test]
-fn a_list_from_a_phone_with_a_null_space_is_kept() {
+#[tokio::test]
+async fn a_list_from_a_phone_with_a_null_space_is_kept() {
     let (_dir, path) = copy_of("sync.db");
-    let store = Store::open(&path).unwrap();
+    let mut store = Store::open(&path).await.unwrap();
     let db = store.connection();
-    let user = store.first_user().unwrap();
+    let user = db.first_user().await.unwrap();
     let home = tasks::lists_of(db, &user)
+        .await
         .unwrap()
         .into_iter()
         .find(|list| list.is_default)
@@ -350,6 +361,7 @@ fn a_list_from_a_phone_with_a_null_space_is_kept() {
         &user,
         &object(&json!({"id": "phone-list", "name": "Groceries", "space_id": null, "updated_ms": 1_000})),
     )
+    .await
     .unwrap()
     .expect("a new list with a null space is kept")
     .list;
@@ -359,6 +371,7 @@ fn a_list_from_a_phone_with_a_null_space_is_kept() {
         &user,
         &object(&json!({"id": "phone-list", "name": "Shopping", "space_id": null, "updated_ms": 2_000})),
     )
+    .await
     .unwrap()
     .expect("a rename with a null space is kept")
     .list;
@@ -368,5 +381,10 @@ fn a_list_from_a_phone_with_a_null_space_is_kept() {
     );
     // A space the person cannot write is still refused.
     let foreign = json!({"id": "other-list", "name": "X", "space_id": "not-a-space", "updated_ms": 1_000});
-    assert!(tasks::device_list_put(db, &user, &object(&foreign)).unwrap().is_none());
+    assert!(
+        tasks::device_list_put(db, &user, &object(&foreign))
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

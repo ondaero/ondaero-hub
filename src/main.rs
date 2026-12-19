@@ -4,14 +4,15 @@
 use std::process::ExitCode;
 
 use ondaero_hub::config::Config;
-use ondaero_hub::store::Store;
-use ondaero_hub::{py, tasks};
+use ondaero_hub::db::Db;
+use ondaero_hub::storage::{Bucket, Storage};
+use ondaero_hub::{py, store, tasks};
 use serde_json::json;
 
 const USAGE: &str = "\
 Usage: ondaero-hub                      run the hub (settings: ONDAERO_HUB_* in the environment, see README.md)
        ondaero-hub --force-mode         run it even if its database was last run in the other mode (MODE)
-       ondaero-hub healthcheck          check the local API or cloud listener and SQLite
+       ondaero-hub healthcheck          check the local API or cloud listener and its database
        ondaero-hub devices              list the devices in the hub's database, as JSON
        ondaero-hub users                list the people
        ondaero-hub user add NAME        a new person, with a space and a list of their own
@@ -28,6 +29,13 @@ Usage: ondaero-hub                      run the hub (settings: ONDAERO_HUB_* in 
        ondaero-hub admin stats | account find EMAIL | account show|disable|enable ID | device remove ID
                                         a cloud hub's operator commands, through the running hub
                                         (ONDAERO_HUB_ADMIN_TOKEN, ONDAERO_HUB_ADMIN_PORT)
+       ondaero-hub migrate              bring the database's schema up to date (PostgreSQL: as the role of
+                                        ONDAERO_HUB_DATABASE_MIGRATE_URL, if given)
+       ondaero-hub import-sqlite FILE [--dry-run]
+                                        copy a hub's SQLite file into an empty PostgreSQL database and compare them
+                                        (docs/MIGRATION.md); the file is only read
+       ondaero-hub export-sqlite FILE   the way back: a PostgreSQL database into a new SQLite file, compared too
+       ondaero-hub files move           move files from the data folder to the bucket (ONDAERO_HUB_FILES=s3)
        ondaero-hub --version
 A person is the hub's first one unless --user names another (ondaero-hub users); a cloud hub needs --user.";
 
@@ -65,7 +73,8 @@ fn healthcheck(config: &Config) -> Result<(), String> {
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,hyper=warn".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,hyper=warn,sqlx=error".into()),
         )
         .with_writer(std::io::stderr)
         .with_target(false)
@@ -97,28 +106,31 @@ fn main() -> ExitCode {
             println!("ondaero-hub {}", ondaero_hub::VERSION);
             Ok(())
         }
-        ["devices"] => with_store(&config, |store| {
-            let listed: Vec<_> = store.devices()?.iter().map(|device| device.public(false)).collect();
+        ["migrate"] => migrate(&config),
+        ["import-sqlite", file] => import(&config, file, false),
+        ["import-sqlite", "--dry-run", file] | ["import-sqlite", file, "--dry-run"] => import(&config, file, true),
+        ["files", "move"] => files_move(&config),
+        ["export-sqlite", file] => export(&config, file),
+        ["devices"] => with_db(&config, async |db| {
+            let listed: Vec<_> = db.devices().await?.iter().map(|device| device.public(false)).collect();
             Ok(json!({"devices": listed}))
         }),
-        ["users"] => with_store(&config, |store| Ok(json!({"users": tasks::users(store.connection())?}))),
-        ["user", "add", name] => with_store(&config, |store| {
-            let (user, space, list) = tasks::add_user(store.connection(), name)?;
+        ["users"] => with_db(&config, async |db| Ok(json!({"users": tasks::users(db).await?}))),
+        ["user", "add", name] => with_db(&config, async |db| {
+            let (user, space, list) = tasks::add_user(db, name).await?;
             Ok(json!({"user_id": user, "space_id": space, "list_id": list}))
         }),
-        ["user", "rename", id, name] => with_store(&config, |store| {
-            tasks::set_profile(store.connection(), id, Some(name), None)
-        }),
-        ["user", "email", id, email] => with_store(&config, |store| {
-            tasks::set_profile(store.connection(), id, None, Some(email))
-        }),
-        ["device", "person", device, person] => with_store(&config, |store| {
-            if tasks::user_name(store.connection(), person)?.is_none() {
+        ["user", "rename", id, name] => with_db(&config, async |db| tasks::set_profile(db, id, Some(name), None).await),
+        ["user", "email", id, email] => {
+            with_db(&config, async |db| tasks::set_profile(db, id, None, Some(email)).await)
+        }
+        ["device", "person", device, person] => with_db(&config, async |db| {
+            if tasks::user_name(db, person).await?.is_none() {
                 return Err(tasks::Error::NotFound("person"));
             }
-            let changed = store
-                .connection()
-                .execute("UPDATE devices SET user_id = ? WHERE id = ?", [person, device])?;
+            let changed = db
+                .execute("UPDATE devices SET user_id = ? WHERE id = ?", [person, device])
+                .await?;
             if changed == 0 {
                 return Err(tasks::Error::NotFound("device"));
             }
@@ -126,11 +138,11 @@ fn main() -> ExitCode {
                 json!({"device": device, "person_id": person, "restart": "the running hub learns it when it starts again"}),
             )
         }),
-        ["tokens"] => with_store(&config, |store| {
-            Ok(json!({"tokens": tasks::tokens(store.connection(), None)?}))
+        ["tokens"] => with_db(&config, async |db| {
+            Ok(json!({"tokens": tasks::tokens(db, None).await?}))
         }),
-        ["token", "revoke", id] => with_store(&config, |store| {
-            if tasks::revoke_token(store.connection(), None, id)? {
+        ["token", "revoke", id] => with_db(&config, async |db| {
+            if tasks::revoke_token(db, None, id).await? {
                 Ok(json!({"revoked": id}))
             } else {
                 Err(tasks::Error::NotFound("token"))
@@ -138,8 +150,8 @@ fn main() -> ExitCode {
         }),
         ["token", "add", rest @ ..] => {
             options(rest, &["--user", "--name", "--days"], &["--write"]).and_then(|options| {
-                with_store(&config, |store| {
-                    let user = user_of(store, &options, config.cloud.is_some())?;
+                with_db(&config, async |db| {
+                    let user = user_of(db, &options, config.cloud.is_some()).await?;
                     let days = match options.get("--days") {
                         Some(days) => Some(
                             days.parse::<i64>()
@@ -151,13 +163,8 @@ fn main() -> ExitCode {
                     };
                     let expires = days.map(|days| ondaero_hub::store::now_ms() + days * 24 * 3600 * 1000);
                     let name = options.get("--name").map_or("API", String::as_str);
-                    let (mut shown, token) = tasks::add_token(
-                        store.connection(),
-                        &user,
-                        name,
-                        options.contains_key("--write"),
-                        expires,
-                    )?;
+                    let (mut shown, token) =
+                        tasks::add_token(db, &user, name, options.contains_key("--write"), expires).await?;
                     shown["token"] = json!(token);
                     Ok(shown)
                 })
@@ -165,10 +172,9 @@ fn main() -> ExitCode {
         }
         ["signin-code", ..] if config.cloud.is_some() => Err("a cloud hub has no MCP or OAuth sign-in".to_string()),
         ["signin-code", rest @ ..] => options(rest, &["--user"], &["--write"]).and_then(|options| {
-            with_store(&config, |store| {
-                let user = user_of(store, &options, config.cloud.is_some())?;
-                let code =
-                    ondaero_hub::api::oauth::signin_code(store.connection(), &user, options.contains_key("--write"))?;
+            with_db(&config, async |db| {
+                let user = user_of(db, &options, config.cloud.is_some()).await?;
+                let code = ondaero_hub::api::oauth::signin_code(db, &user, options.contains_key("--write")).await?;
                 Ok(json!({"code": code, "user_id": user, "expires_in": 600, "write": options.contains_key("--write")}))
             })
         }),
@@ -228,31 +234,110 @@ fn options(words: &[&str], valued: &[&str], flags: &[&str]) -> Result<Options, S
     Ok(found)
 }
 
-fn user_of(store: &Store, options: &Options, cloud: bool) -> Result<String, tasks::Error> {
+async fn user_of(db: &mut Db, options: &Options, cloud: bool) -> Result<String, tasks::Error> {
     match options.get("--user") {
         Some(user) => {
-            tasks::user_name(store.connection(), user)?.ok_or(tasks::Error::NotFound("user"))?;
+            tasks::user_name(db, user)
+                .await?
+                .ok_or(tasks::Error::NotFound("user"))?;
             Ok(user.clone())
         }
         // A cloud hub's first person is nobody's: the operator names the account.
         None if cloud => Err(tasks::invalid("--user", "a cloud hub needs --user ID")),
-        None => Ok(store.first_user()?),
+        None => Ok(db.first_user().await?),
     }
 }
 
-/// Opens the database (making the newest tables if they are not there), does `work` and prints its answer.
-fn with_store(
+/// Opens the database (a file's tables are brought up to date; PostgreSQL's by the hub or `ondaero-hub migrate`), does
+/// `work` and prints its answer.
+fn with_db(
     config: &Config,
-    work: impl FnOnce(&Store) -> Result<serde_json::Value, tasks::Error>,
+    work: impl AsyncFnOnce(&mut Db) -> Result<serde_json::Value, tasks::Error>,
 ) -> Result<(), String> {
-    let store = Store::open_in(&config.db, config.mode).map_err(|error| format!("the database: {error}"))?;
-    let value = work(&store).map_err(|error| match error {
-        tasks::Error::NotFound(what) => format!("no such {what}"),
-        tasks::Error::Invalid { field, message } => format!("{field}: {message}"),
-        tasks::Error::Db(error) => format!("the database: {error}"),
-        tasks::Error::EmailTaken => "email: another person on this hub has it".to_string(),
-        other => format!("{other:?}"),
-    })?;
-    println!("{}", py::dumps(&value, false));
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    runtime.block_on(async {
+        let failed = |error| format!("the database: {error}");
+        let database = match &config.postgres {
+            Some(postgres) => store::open_postgres(&postgres.settings, None, config.mode).await,
+            None => store::open_in(&config.db, config.mode).await,
+        }
+        .map_err(failed)?;
+        let mut db = database.acquire().await.map_err(failed)?;
+        let value = work(&mut db).await.map_err(|error| match error {
+            tasks::Error::NotFound(what) => format!("no such {what}"),
+            tasks::Error::Invalid { field, message } => format!("{field}: {message}"),
+            tasks::Error::Db(error) => failed(error),
+            tasks::Error::EmailTaken => "email: another person on this hub has it".to_string(),
+            other => format!("{other:?}"),
+        })?;
+        drop(db);
+        database.close().await;
+        println!("{}", py::dumps(&value, false));
+        Ok(())
+    })
+}
+
+/// Brings PostgreSQL's schema up to date, as its migrating role if there is one.
+fn migrate(config: &Config) -> Result<(), String> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    runtime.block_on(async {
+        let failed = |error| format!("the database: {error}");
+        let database = match &config.postgres {
+            Some(postgres) => {
+                let role = postgres.migrate.as_ref().unwrap_or(&postgres.settings);
+                store::open_postgres(&postgres.settings, Some(role), config.mode).await
+            }
+            None => store::open_in(&config.db, config.mode).await,
+        }
+        .map_err(failed)?;
+        let mut db = database.acquire().await.map_err(failed)?;
+        let version = store::version(&mut db).await.map_err(failed)?;
+        println!("{}", json!({"backend": database.backend().as_str(), "schema": version}));
+        Ok(())
+    })
+}
+
+/// `ondaero-hub import-sqlite FILE [--dry-run]`: see `ondaero_hub::import`.
+fn import(config: &Config, file: &str, dry_run: bool) -> Result<(), String> {
+    let postgres = config
+        .postgres
+        .as_ref()
+        .ok_or("import-sqlite needs PostgreSQL (ONDAERO_HUB_DATABASE_URL)")?;
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    let report = runtime.block_on(ondaero_hub::import::run(
+        std::path::Path::new(file),
+        postgres,
+        config.mode,
+        dry_run,
+    ))?;
+    println!("{}", py::dumps(&report, false));
+    Ok(())
+}
+
+/// `ondaero-hub export-sqlite FILE`: the way back, see `ondaero_hub::import::back`.
+fn export(config: &Config, file: &str) -> Result<(), String> {
+    let postgres = config
+        .postgres
+        .as_ref()
+        .ok_or("export-sqlite needs PostgreSQL (ONDAERO_HUB_DATABASE_URL)")?;
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    let report = runtime.block_on(ondaero_hub::import::back(
+        postgres,
+        std::path::Path::new(file),
+        config.mode,
+    ))?;
+    println!("{}", py::dumps(&report, false));
+    Ok(())
+}
+
+/// `ondaero-hub files move`: the files of the data folder to the bucket.
+fn files_move(config: &Config) -> Result<(), String> {
+    let s3 = config.s3.clone().ok_or("files move needs ONDAERO_HUB_FILES=s3")?;
+    let storage = Storage::new(config.data_dir.clone(), Some(Bucket::new(s3)?));
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    let (files, bytes) = runtime
+        .block_on(storage.move_to_bucket())
+        .map_err(|error| error.to_string())?;
+    println!("{}", json!({"moved": files, "bytes": bytes}));
     Ok(())
 }

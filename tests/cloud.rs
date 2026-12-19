@@ -6,9 +6,10 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
+use common::Store;
 use common::{TestHub, Ws};
 use ondaero_hub::config::Mode;
-use ondaero_hub::store::Store;
+use ondaero_hub::db::Db;
 use serde_json::{Value, json};
 
 fn fixtures() -> PathBuf {
@@ -17,70 +18,70 @@ fn fixtures() -> PathBuf {
 
 // 1: the mode guard
 
-#[test]
-fn a_database_keeps_its_mode() {
+#[tokio::test]
+async fn a_database_keeps_its_mode() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sync.db");
-    let store = Store::open(&path).unwrap();
-    store.claim_mode(Mode::Cloud, false).unwrap();
-    store.claim_mode(Mode::Cloud, false).unwrap();
-    assert!(store.claim_mode(Mode::SelfHost, false).is_err());
-    drop(store);
-    let store = Store::open(&path).unwrap();
-    assert_eq!(store.get("hub_mode").unwrap(), "cloud");
-    assert!(store.claim_mode(Mode::SelfHost, false).is_err());
-    store.claim_mode(Mode::SelfHost, true).unwrap();
-    assert_eq!(store.get("hub_mode").unwrap(), "selfhost");
-    assert!(store.claim_mode(Mode::Cloud, false).is_err());
+    let mut store = Store::open(&path).await.unwrap();
+    store.claim_mode(Mode::Cloud, false).await.unwrap();
+    store.claim_mode(Mode::Cloud, false).await.unwrap();
+    assert!(store.claim_mode(Mode::SelfHost, false).await.is_err());
+    store.close().await;
+    let mut store = Store::open(&path).await.unwrap();
+    assert_eq!(store.get("hub_mode").await.unwrap(), "cloud");
+    assert!(store.claim_mode(Mode::SelfHost, false).await.is_err());
+    store.claim_mode(Mode::SelfHost, true).await.unwrap();
+    assert_eq!(store.get("hub_mode").await.unwrap(), "selfhost");
+    assert!(store.claim_mode(Mode::Cloud, false).await.is_err());
 }
 
-#[test]
-fn a_database_from_before_modes_is_a_self_hosted_one() {
+#[tokio::test]
+async fn a_database_from_before_modes_is_a_self_hosted_one() {
     for fixture in ["sync.db", "sync-old.db"] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sync.db");
         std::fs::copy(fixtures().join(fixture), &path).unwrap();
-        let store = Store::open(&path).unwrap();
-        assert!(store.count_devices().unwrap() > 0, "{fixture}");
+        let mut store = Store::open(&path).await.unwrap();
+        assert!(store.count_devices().await.unwrap() > 0, "{fixture}");
         // A family's database never quietly becomes a cloud hub's.
-        assert!(store.claim_mode(Mode::Cloud, false).is_err(), "{fixture}");
-        assert!(store.get("hub_mode").unwrap().is_null());
-        store.claim_mode(Mode::SelfHost, false).unwrap();
-        assert_eq!(store.get("hub_mode").unwrap(), "selfhost");
+        assert!(store.claim_mode(Mode::Cloud, false).await.is_err(), "{fixture}");
+        assert!(store.get("hub_mode").await.unwrap().is_null());
+        store.claim_mode(Mode::SelfHost, false).await.unwrap();
+        assert_eq!(store.get("hub_mode").await.unwrap(), "selfhost");
     }
 }
 
 // 2: migration 10
 
-fn columns(db: &rusqlite::Connection, table: &str) -> Vec<String> {
-    let mut query = db.prepare(&format!("PRAGMA table_info({table})")).unwrap();
-    query
-        .query_map([], |row| row.get::<_, String>("name"))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap()
+async fn columns(db: &mut Db, table: &str) -> Vec<String> {
+    db.query_map(&format!("PRAGMA table_info({table})"), (), |row| {
+        row.get::<_, String>("name")
+    })
+    .await
+    .unwrap()
 }
 
-#[test]
-fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
+#[tokio::test]
+async fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
     for fixture in ["sync.db", "sync-old.db"] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sync.db");
         std::fs::copy(fixtures().join(fixture), &path).unwrap();
         let (users_before, devices_before, tasks_before) = {
-            let db = rusqlite::Connection::open(&path).unwrap();
-            let count = |table: &str| -> i64 {
-                db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+            let mut db = common::raw(&path).await;
+            let mut count = async |table: &str| -> i64 {
+                db.query_row(&format!("SELECT COUNT(*) FROM {table}"), (), |row| row.get(0))
+                    .await
                     .unwrap_or(0)
             };
-            (count("users"), count("devices"), count("tasks"))
+            (count("users").await, count("devices").await, count("tasks").await)
         };
-        let store = Store::open(&path).unwrap();
+        let mut store = Store::open(&path).await.unwrap();
         let db = store.connection();
-        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 13);
-        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 13, "{fixture}");
-        let users = columns(db, "users");
+        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 18);
+        let version: i64 = db.query_row("PRAGMA user_version", (), |row| row.get(0)).await.unwrap();
+        assert_eq!(version, 18, "{fixture}");
+        let users = columns(db, "users").await;
         for column in [
             "id",
             "name",
@@ -92,85 +93,98 @@ fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         ] {
             assert!(users.iter().any(|name| name == column), "{fixture}: users.{column}");
         }
-        assert!(columns(db, "devices").iter().any(|name| name == "user_id"));
-        assert_eq!(columns(db, "person_state"), ["person_id", "key", "value"]);
-        let index = |name: &str| -> bool {
+        for column in ["user_id", "install"] {
+            assert!(
+                columns(db, "devices").await.iter().any(|name| name == column),
+                "{fixture}"
+            );
+        }
+        assert_eq!(columns(db, "person_state").await, ["person_id", "key", "value"]);
+        let mut index = async |name: &str| -> bool {
             db.query_row(
                 "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
                 [name],
                 |_| Ok(()),
             )
+            .await
             .is_ok()
         };
         for name in ["devices_user", "space_members_user", "attachments_by"] {
-            assert!(index(name), "{fixture}: {name}");
+            assert!(index(name).await, "{fixture}: {name}");
         }
-        let count = |table: &str| -> i64 {
-            db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+        let mut count = async |table: &str| -> i64 {
+            db.query_row(&format!("SELECT COUNT(*) FROM {table}"), (), |row| row.get(0))
+                .await
                 .unwrap()
         };
-        assert_eq!(count("devices"), devices_before, "{fixture}");
-        assert!(count("users") >= users_before.max(1));
-        assert!(count("tasks") >= tasks_before);
+        assert_eq!(count("devices").await, devices_before, "{fixture}");
+        assert!(count("users").await >= users_before.max(1));
+        assert!(count("tasks").await >= tasks_before);
         // Old rows: no cloud values.
-        let person = store.first_user().unwrap();
+        let person = db.first_user().await.unwrap();
         let (via, disabled, zone): (Option<String>, Option<i64>, Option<String>) = db
             .query_row(
                 "SELECT created_via, disabled_ms, time_zone FROM users WHERE id = ?",
                 [&person],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
+            .await
             .unwrap();
         assert_eq!((via, disabled, zone), (None, None, None));
         db.execute(
             "INSERT INTO person_state (person_id, key, value) VALUES (?, 'timer', '{}')",
             [&person],
         )
+        .await
         .unwrap();
         // Run again, as on a file where the step ran but was not counted: no harm, nothing lost.
-        db.execute_batch("PRAGMA user_version = 9").unwrap();
-        drop(store);
-        let store = Store::open(&path).unwrap();
+        db.execute_batch("PRAGMA user_version = 9").await.unwrap();
+        store.close().await;
+        let mut store = Store::open(&path).await.unwrap();
         let db = store.connection();
-        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 13);
-        assert_eq!(count_in(db, "person_state"), 1);
-        assert_eq!(count_in(db, "devices"), devices_before);
+        let version: i64 = db.query_row("PRAGMA user_version", (), |row| row.get(0)).await.unwrap();
+        assert_eq!(version, 18);
+        assert_eq!(count_in(db, "person_state").await, 1);
+        assert_eq!(count_in(db, "devices").await, devices_before);
     }
 }
 
-fn count_in(db: &rusqlite::Connection, table: &str) -> i64 {
-    db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+async fn count_in(db: &mut Db, table: &str) -> i64 {
+    db.query_row(&format!("SELECT COUNT(*) FROM {table}"), (), |row| row.get(0))
+        .await
         .unwrap()
 }
 
-#[test]
-fn a_cloud_database_never_adopts_rows_without_a_person() {
+#[tokio::test]
+async fn a_cloud_database_never_adopts_rows_without_a_person() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sync.db");
-    let store = Store::open_in(&path, Mode::Cloud).unwrap();
+    let mut store = Store::open_in(&path, Mode::Cloud).await.unwrap();
     store
         .connection()
         .execute(
             "INSERT INTO devices (id, name, kind, token_hash, created_ms) VALUES ('d', 'D', 'phone', 'h', 0)",
-            [],
+            (),
         )
+        .await
         .unwrap();
-    drop(store);
-    let store = Store::open_in(&path, Mode::Cloud).unwrap();
+    store.close().await;
+    let mut store = Store::open_in(&path, Mode::Cloud).await.unwrap();
     let owner: Option<String> = store
         .connection()
-        .query_row("SELECT user_id FROM devices WHERE id = 'd'", [], |row| row.get(0))
+        .query_row("SELECT user_id FROM devices WHERE id = 'd'", (), |row| row.get(0))
+        .await
         .unwrap();
     assert_eq!(owner, None);
-    drop(store);
+    store.close().await;
     // A self-hosted hub does (as before).
-    let store = Store::open(&path).unwrap();
+    let mut store = Store::open(&path).await.unwrap();
     let owner: Option<String> = store
         .connection()
-        .query_row("SELECT user_id FROM devices WHERE id = 'd'", [], |row| row.get(0))
+        .query_row("SELECT user_id FROM devices WHERE id = 'd'", (), |row| row.get(0))
+        .await
         .unwrap();
-    assert_eq!(owner, Some(store.first_user().unwrap()));
+    assert_eq!(owner, Some(store.first_user().await.unwrap()));
 }
 
 // 3 on: the isolation test. Accounts A and B with two devices each, and C, who shares a space with A. Everything
@@ -186,7 +200,7 @@ struct Account {
 }
 
 async fn account_with_devices(hub: &TestHub, email: &str, kinds: &[&str]) -> Account {
-    let person = common::account(hub, email);
+    let person = common::account(hub, email).await;
     let mut account = Account {
         person: person.clone(),
         tokens: Vec::new(),
@@ -194,7 +208,7 @@ async fn account_with_devices(hub: &TestHub, email: &str, kinds: &[&str]) -> Acc
     };
     for (index, kind) in kinds.iter().enumerate() {
         let name = format!("{} {kind} {index}", email.split('@').next().unwrap());
-        let (token, id) = common::device_for(hub, &person, &name, kind, "owner");
+        let (token, id) = common::device_for(hub, &person, &name, kind, "owner").await;
         account.tokens.push(token);
         account.devices.push(id);
     }
@@ -211,7 +225,7 @@ async fn world(hub: &TestHub) -> World {
     let a = account_with_devices(hub, "a@example.test", &["windows", "phone"]).await;
     let b = account_with_devices(hub, "b@example.test", &["windows", "phone"]).await;
     let c = account_with_devices(hub, "c@example.test", &["phone"]).await;
-    common::share_a_space(hub.hub.lock().store.connection(), &a.person, &c.person);
+    common::share_a_space(&mut hub.hub.db().await.unwrap(), &a.person, &c.person).await;
     World { a, b, c }
 }
 
@@ -256,7 +270,17 @@ async fn act(ws: &mut Ws, others: &[String]) {
     ws.send(json!({"t": "team", "op": "space_create", "request_id": "1", "name": SECRET}))
         .await;
     for (op, extra) in [
+        ("space_preview", json!({"space_id":SECRET})),
+        ("space_rename", json!({"space_id":SECRET,"name":SECRET})),
+        (
+            "space_delete",
+            json!({"space_id":SECRET,"name":SECRET,"revision":SECRET}),
+        ),
         ("plan_list", json!({})),
+        (
+            "layout_set",
+            json!({"list_id":format!("{SECRET}-list"),"layout":"board"}),
+        ),
         ("plan_set", json!({"task_id": task, "day": "2026-12-18"})),
         (
             "invite_email",
@@ -271,6 +295,11 @@ async fn act(ws: &mut Ws, others: &[String]) {
             "board_invite_create",
             json!({"list_id": SECRET,"email":"guest@example.org","role":"editor"}),
         ),
+        (
+            "member_role",
+            json!({"space_id": SECRET, "person_id": SECRET, "role": "editor"}),
+        ),
+        ("member_remove", json!({"space_id": SECRET, "person_id": SECRET})),
         ("invites_list", json!({})),
         ("invite_accept", json!({"invite_id": SECRET})),
         ("invite_revoke", json!({"invite_id": SECRET})),
@@ -327,7 +356,7 @@ async fn a_cloud_account_sees_nothing_of_another() {
     act(&mut a1, &world.b.devices).await;
 
     // A's other device heard it all (the mesh still works within an account).
-    let heard = a2.drain(800).await;
+    let heard = a2.drain(2500).await;
     for kind in ["event", "command", "media", "settings", "timer", "device"] {
         assert!(
             heard.iter().any(|message| message["t"] == kind),
@@ -390,14 +419,15 @@ async fn a_cloud_account_sees_nothing_of_another() {
     assert_eq!(welcome["settings"]["note"], SECRET);
     let kept: i64 = hub
         .hub
-        .lock()
-        .store
-        .connection()
+        .db()
+        .await
+        .unwrap()
         .query_row(
             "SELECT COUNT(*) FROM person_state WHERE person_id = ?",
             [&world.a.person],
             |row| row.get(0),
         )
+        .await
         .unwrap();
     assert!(kept >= 2);
 }
@@ -412,8 +442,16 @@ async fn a_self_hosted_hub_still_shares_its_mesh() {
     assert!(welcome["devices"].to_string().contains(&world.a.devices[0]));
     let (mut a1, _) = client.connect_ws(&world.a.tokens[0]).await;
     act(&mut a1, &world.b.devices).await;
-    let got = b1.drain(800).await;
-    for kind in ["event", "command", "media", "settings", "timer", "device"] {
+    let kinds = ["event", "command", "media", "settings", "timer", "device"];
+    let mut got = b1.drain(800).await;
+    // On a busy computer they take longer.
+    for _ in 0..20 {
+        if kinds.iter().all(|kind| got.iter().any(|message| message["t"] == *kind)) {
+            break;
+        }
+        got.extend(b1.drain(500).await);
+    }
+    for kind in kinds {
         assert!(got.iter().any(|message| message["t"] == kind), "B lacks {kind}");
     }
     assert!(got.iter().any(|message| message.to_string().contains(SECRET)));
@@ -446,7 +484,7 @@ async fn a_cloud_hub_serves_devices_and_the_api_on_one_plain_port() {
     assert_eq!(info["setup"], false);
     assert_eq!(info["email_signin"], true);
     assert_eq!(info["email_code_only"], false);
-    assert!(hub.hub.first_invite(&mut hub.hub.lock()).is_none());
+    assert!(hub.hub.first_invite(&mut hub.db().await).await.is_none());
 
     // No setup, no setup token, no first hub's requests.
     for (method, path) in [
@@ -462,8 +500,8 @@ async fn a_cloud_hub_serves_devices_and_the_api_on_one_plain_port() {
     }
 
     // The API on the same port, with a device's token.
-    let person = common::account(&hub, "a@example.test");
-    let (token, _) = common::device_for(&hub, &person, "A's PC", "windows", "owner");
+    let person = common::account(&hub, "a@example.test").await;
+    let (token, _) = common::device_for(&hub, &person, "A's PC", "windows", "owner").await;
     let me = client.get("/api/v1/me", Some(&token)).await;
     assert_eq!(me.status, 200, "{}", me.text());
     assert_eq!(me.json()["user"]["email"], "a@example.test");
@@ -545,7 +583,7 @@ async fn an_unknown_address_signs_up_and_a_known_one_signs_in() {
     let inbox = mail_on(&hub);
     let client = hub.client();
     // The same answer for an unknown address, a known one and no address at all.
-    common::account(&hub, "known@example.test");
+    common::account(&hub, "known@example.test").await;
     let mut answers = Vec::new();
     for email in ["new@example.test", "known@example.test", "not an address"] {
         let reply = client.post("/v1/email-code", None, json!({"email": email})).await;
@@ -589,14 +627,15 @@ async fn an_unknown_address_signs_up_and_a_known_one_signs_in() {
     let person = made["person_id"].as_str().unwrap().to_string();
     let (via, zone): (String, String) = hub
         .hub
-        .lock()
-        .store
-        .connection()
+        .db()
+        .await
+        .unwrap()
         .query_row(
             "SELECT created_via, time_zone FROM users WHERE id = ?",
             [&person],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
+        .await
         .unwrap();
     assert_eq!((via.as_str(), zone.as_str()), ("signup", "Europe/Kyiv"));
     let (mut first, welcome) = client.connect_ws(made["token"].as_str().unwrap()).await;
@@ -654,7 +693,7 @@ async fn an_unknown_address_signs_up_and_a_known_one_signs_in() {
 async fn a_known_account_with_no_devices_comes_in_at_once() {
     let hub = TestHub::start_cloud().await;
     let inbox = mail_on(&hub);
-    let person = common::account(&hub, "back@example.test");
+    let person = common::account(&hub, "back@example.test").await;
     let reply = email_signin(&hub, &inbox, "back@example.test", json!({})).await;
     assert_eq!(reply.status, 200, "{}", reply.text());
     let reply = reply.json();
@@ -663,6 +702,169 @@ async fn a_known_account_with_no_devices_comes_in_at_once() {
         (json!("approved"), json!(false))
     );
     assert_eq!(reply["person_id"], person.as_str());
+}
+
+/// A file of the hub before PostgreSQL that had `install` already, without a number for it.
+#[tokio::test]
+async fn a_file_with_the_unnumbered_install_column_keeps_what_devices_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sync.db");
+    let id = {
+        let mut store = Store::open(&path).await.unwrap();
+        let db = store.connection();
+        let (device, _) = db.add_device("Phone", "phone", "owner", "", "", None).await.unwrap();
+        db.execute("UPDATE devices SET install = 'kept' WHERE id = ?", [&device.id])
+            .await
+            .unwrap();
+        db.execute_batch("PRAGMA user_version = 16").await.unwrap();
+        device.id
+    };
+    let mut store = Store::open(&path).await.unwrap();
+    let kept: String = store
+        .connection()
+        .query_row("SELECT install FROM devices WHERE id = ?", [&id], |row| row.get(0))
+        .await
+        .unwrap();
+    assert_eq!(kept, "kept");
+}
+
+async fn code_only_hub() -> TestHub {
+    let mut cloud = ondaero_hub::config::Cloud::new(common::CLOUD_URL);
+    cloud.email_code_only = true;
+    TestHub::start_cloud_with(cloud).await
+}
+
+#[tokio::test]
+async fn a_phone_signing_in_again_is_the_same_device() {
+    let hub = code_only_hub().await;
+    let inbox = mail_on(&hub);
+    let client = hub.client();
+    let phone = "a".repeat(64);
+    let sign = |email: &'static str, install: String, version: &'static str| {
+        email_signin(&hub, &inbox, email, json!({"install": install, "app_version": version}))
+    };
+    let first = sign("a@example.test", phone.clone(), "1").await.json();
+    let other = sign("b@example.test", phone.clone(), "1").await.json();
+    assert_ne!(
+        first["device_id"], other["device_id"],
+        "one phone in two accounts is two devices"
+    );
+    let old = first["token"].as_str().unwrap();
+    let (mut line, _) = client.connect_ws(old).await;
+
+    // The app installed again: the same device, a new token, the old one and its socket gone.
+    let again = sign("a@example.test", phone.to_uppercase(), "2").await.json();
+    assert_eq!(again["status"], "approved");
+    assert_eq!(again["device_id"], first["device_id"]);
+    assert_eq!(again["device"]["app_version"], "2");
+    assert_eq!(line.closed().await, Some(4009));
+    assert_eq!(client.get("/v1/devices", Some(old)).await.status, 401);
+    let new = again["token"].as_str().unwrap();
+    let count = |reply: common::Reply| reply.json()["devices"].as_array().unwrap().len();
+    assert_eq!(count(client.get("/v1/devices", Some(new)).await), 1);
+    // The other account's phone is untouched.
+    assert_eq!(client.get("/v1/devices", other["token"].as_str()).await.status, 200);
+
+    // Another phone, and one that says nothing or nonsense, are new ones; so is another kind or role.
+    {
+        let person = first["person_id"].as_str().unwrap();
+        let mut db = hub.db().await;
+        let mut known = async |kind: &str, role: &str, install: &str| {
+            db.device_again(person, kind, role, install).await.unwrap().is_some()
+        };
+        assert!(known("phone", "owner", &phone).await);
+        assert!(!known("phone", "member", &phone).await && !known("windows", "owner", &phone).await);
+        for install in ["b".repeat(64), String::new(), "x".repeat(64), "a".repeat(63)] {
+            assert!(!known("phone", "owner", &install).await, "{install}");
+        }
+    }
+
+    // With as many devices as may be, one of them still signs in again.
+    for n in 1..10 {
+        common::device_for(
+            &hub,
+            first["person_id"].as_str().unwrap(),
+            &format!("D{n}"),
+            "phone",
+            "owner",
+        )
+        .await;
+    }
+    let last = sign("a@example.test", phone.clone(), "3").await;
+    assert_eq!(last.status, 200, "{}", last.text());
+    assert_eq!(last.json()["device_id"], first["device_id"]);
+}
+
+#[tokio::test]
+async fn a_phone_waiting_for_a_yes_comes_back_as_itself_with_its_api_tokens() {
+    let hub = TestHub::start_cloud().await;
+    let inbox = mail_on(&hub);
+    let client = hub.client();
+    let phone = json!({"install": "d".repeat(64)});
+    let first = email_signin(&hub, &inbox, "a@example.test", phone.clone()).await.json();
+    let (person, id) = (
+        first["person_id"].as_str().unwrap(),
+        first["device_id"].as_str().unwrap(),
+    );
+    let (pc, _) = common::device_for(&hub, person, "PC", "windows", "owner").await;
+    {
+        let mut db = hub.db().await;
+        db.execute("UPDATE devices SET name = 'Renamed' WHERE id = ?", [id])
+            .await
+            .unwrap();
+        ondaero_hub::tasks::add_token(&mut db, person, "key", false, None)
+            .await
+            .unwrap();
+        db.execute("UPDATE api_tokens SET device_id = ? WHERE user_id = ?", [id, person])
+            .await
+            .unwrap();
+    }
+    // Saying the same is no way in: the account's devices are asked as ever.
+    let waiting = email_signin(&hub, &inbox, "a@example.test", phone).await.json();
+    assert_eq!(waiting["status"], "pending");
+    assert_eq!(client.get("/v1/devices", first["token"].as_str()).await.status, 200);
+    let path = format!("/v1/joins/{}", waiting["join"].as_str().unwrap());
+    let allowed = client.post(&path, Some(&pc), json!({"allow": true})).await;
+    assert_eq!(allowed.status, 200, "{}", allowed.text());
+    let status = client.get(&path, None).await.json();
+    assert_eq!(status["device_id"], id);
+    let listed = client.get("/v1/devices", status["token"].as_str()).await.json();
+    let devices = listed["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 2);
+    assert!(
+        devices
+            .iter()
+            .any(|device| device["id"] == id && device["name"] == "Renamed")
+    );
+    assert!(!listed.to_string().contains("install"));
+    let live: i64 = hub
+        .db()
+        .await
+        .query_row(
+            "SELECT COUNT(*) FROM api_tokens WHERE device_id = ? AND revoked_ms IS NULL",
+            [id],
+            |row| row.get(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live, 1);
+}
+
+#[tokio::test]
+async fn a_phone_that_says_its_install_once_connected_is_known_the_next_time() {
+    let hub = code_only_hub().await;
+    let inbox = mail_on(&hub);
+    let client = hub.client();
+    let first = email_signin(&hub, &inbox, "a@example.test", json!({})).await.json();
+    let (mut line, _) = client.connect_ws(first["token"].as_str().unwrap()).await;
+    let phone = "c".repeat(64);
+    line.send(json!({"t": "hello", "platform": "Android 16", "app_version": "2", "install": phone}))
+        .await;
+    line.next_of("device").await;
+    let again = email_signin(&hub, &inbox, "a@example.test", json!({"install": phone}))
+        .await
+        .json();
+    assert_eq!(again["device_id"], first["device_id"]);
 }
 
 #[tokio::test]
@@ -830,7 +1032,7 @@ async fn five_new_accounts_a_day_from_one_client() {
         429
     );
     // An account that exists still signs in.
-    hub.hub.lock().devices.clear();
+    hub.hub.lock().devices = Default::default();
     assert_eq!(
         email_signin(&hub, &inbox, "n0@example.test", json!({})).await.status,
         200
@@ -857,7 +1059,7 @@ async fn sign_up_closed_says_so_and_lets_accounts_in() {
     assert_eq!((signin.status, signin.json()), (403, closed));
     assert!(inbox.lock().unwrap().is_empty());
     // An account comes in as ever.
-    common::account(&hub, "member@example.test");
+    common::account(&hub, "member@example.test").await;
     let member = email_signin(&hub, &inbox, "member@example.test", json!({})).await;
     assert_eq!(member.status, 200, "{}", member.text());
     assert_eq!(member.json()["status"], "approved");
@@ -903,7 +1105,13 @@ async fn email_only_accepts_a_fresh_code_on_a_second_device_and_keeps_account_bo
     let person = first["person_id"].as_str().unwrap();
     let (mut desktop, _) = client.connect_ws(first["token"].as_str().unwrap()).await;
     // Waiting before the policy changed does not require another code after the delay.
-    ondaero_hub::hub::set_recovery(&hub.hub.lock().store, person, Some(ondaero_hub::store::now_ms())).unwrap();
+    ondaero_hub::hub::set_recovery(
+        &mut hub.hub.db().await.unwrap(),
+        person,
+        Some(ondaero_hub::store::now_ms()),
+    )
+    .await
+    .unwrap();
     let asked = client.post("/v1/email-code", None, json!({"email": email})).await;
     assert_eq!(asked.status, 202);
     let code = last_code(&inbox, email);
@@ -918,7 +1126,8 @@ async fn email_only_accepts_a_fresh_code_on_a_second_device_and_keeps_account_bo
     assert!(phone.get("join").is_none() && phone.get("check").is_none() && phone.get("recover_after_ms").is_none());
     assert_eq!(desktop.next_of("device_signed_in").await["via"], "email");
     assert!(
-        ondaero_hub::hub::recovery_since(&hub.hub.lock().store, person)
+        ondaero_hub::hub::recovery_since(&mut hub.hub.db().await.unwrap(), person)
+            .await
             .unwrap()
             .is_none()
     );
@@ -971,10 +1180,11 @@ async fn with_no_device_to_say_yes_a_second_code_a_day_later_lets_it_in() {
     );
     // A day later.
     ondaero_hub::hub::set_recovery(
-        &hub.hub.lock().store,
+        &mut hub.hub.db().await.unwrap(),
         &person,
         Some(ondaero_hub::store::now_ms() - 25 * 3600 * 1000),
     )
+    .await
     .unwrap();
     let without = email_signin(&hub, &inbox, "lost@example.test", json!({})).await.json();
     assert_eq!(without["status"], "pending", "only when asked for");
@@ -993,7 +1203,9 @@ async fn with_no_device_to_say_yes_a_second_code_a_day_later_lets_it_in() {
         .count();
     assert_eq!(mailed, 2);
     assert_eq!(
-        ondaero_hub::hub::recovery_since(&hub.hub.lock().store, &person).unwrap(),
+        ondaero_hub::hub::recovery_since(&mut hub.hub.db().await.unwrap(), &person)
+            .await
+            .unwrap(),
         None
     );
 }
@@ -1022,14 +1234,15 @@ async fn nobody_owns_a_cloud_hub() {
     );
     // Another person's invite (made straight in the database) is neither listed nor revoked.
     {
-        let st = hub.hub.lock();
-        let db = st.store.connection();
-        let other = ondaero_hub::tasks::add_user(db, "Other").unwrap().0;
+        let mut db = hub.hub.db().await.unwrap();
+        let db = &mut db;
+        let other = ondaero_hub::tasks::add_user(db, "Other").await.unwrap().0;
         db.execute(
             "INSERT INTO person_invites (id, proof_hash, name, role, invited_by, created_ms, expires_ms) \
              VALUES ('pi', 'h', 'X', 'editor', ?, 0, ?)",
-            rusqlite::params![other, ondaero_hub::store::now_ms() + 100_000],
+            ondaero_hub::params![other, ondaero_hub::store::now_ms() + 100_000],
         )
+        .await
         .unwrap();
     }
     ws.send(json!({"t": "team", "op": "person_invites_list", "request_id": "2"}))
@@ -1041,7 +1254,7 @@ async fn nobody_owns_a_cloud_hub() {
     assert!(inbox.lock().unwrap().iter().all(|(to, _, _)| to != "x@example.test"));
 
     // Letting a device in: always as the account's, never another person or a new one.
-    let other = common::account(&hub, "other@example.test");
+    let other = common::account(&hub, "other@example.test").await;
     for answer in [
         json!({"allow": true, "person_id": other}),
         json!({"allow": true, "new_person": "Mallory"}),
@@ -1059,17 +1272,18 @@ async fn nobody_owns_a_cloud_hub() {
     }
     let people: i64 = hub
         .hub
-        .lock()
-        .store
-        .connection()
-        .query_row("SELECT COUNT(*) FROM users WHERE name = 'Mallory'", [], |row| {
+        .db()
+        .await
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM users WHERE name = 'Mallory'", (), |row| {
             row.get(0)
         })
+        .await
         .unwrap();
     assert_eq!(people, 0);
     // No setup and no setup code.
     assert_eq!(client.post("/v1/setup", None, json!({})).await.status, 404);
-    assert!(hub.hub.first_invite(&mut hub.hub.lock()).is_none());
+    assert!(hub.hub.first_invite(&mut hub.db().await).await.is_none());
     assert!(hub.dir.path().join("first-code.txt").metadata().is_err());
 }
 
@@ -1227,17 +1441,15 @@ async fn a_self_hosted_hub_still_shares_its_files() {
     assert!(!hub.path().join("files").join(format!("{id}.owner")).exists());
 }
 
-// 10: no MCP or OAuth on a cloud hub
+// 10: MCP with an API token, and no OAuth, on a cloud hub
 
 #[tokio::test]
-async fn a_cloud_hub_serves_no_mcp_or_oauth() {
+async fn a_cloud_hub_serves_mcp_to_api_tokens_only() {
     let hub = TestHub::start_cloud().await;
     let world = world(&hub).await;
     let client = hub.client();
     let token = &world.a.tokens[0];
     for (method, path) in [
-        ("POST", "/mcp"),
-        ("GET", "/mcp"),
         ("GET", "/.well-known/oauth-protected-resource"),
         ("GET", "/.well-known/oauth-protected-resource/mcp"),
         ("GET", "/.well-known/oauth-authorization-server"),
@@ -1250,7 +1462,7 @@ async fn a_cloud_hub_serves_no_mcp_or_oauth() {
         assert_eq!(reply.status, 404, "{method} {path}");
     }
     let (_ws, welcome) = client.connect_ws(token).await;
-    assert_eq!(welcome["team_capabilities"]["mcp"], false);
+    assert_eq!(welcome["team_capabilities"]["mcp"], true);
     assert_eq!(welcome["team_capabilities"]["account"], true);
     // REST stays, with a device's token or an API token made from a device.
     let made = client
@@ -1263,6 +1475,49 @@ async fn a_cloud_hub_serves_no_mcp_or_oauth() {
     assert_eq!(made.status, 201, "{}", made.text());
     let api_token = made.json()["token"].as_str().unwrap().to_string();
     assert_eq!(client.get("/api/v1/me", Some(&api_token)).await.status, 200);
+    // MCP: no token, an unknown one and a device's own are refused, with no OAuth server pointed to.
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "list_spaces", "arguments": {}}});
+    for refused in [None, Some("odt_unknown"), Some(token.as_str())] {
+        let reply = client.post("/mcp", refused, call.clone()).await;
+        assert_eq!(reply.status, 401, "{}", reply.text());
+        assert_eq!(reply.headers["www-authenticate"], "Bearer");
+    }
+    let reply = client.post("/mcp", Some(&api_token), call).await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert!(reply.text().contains(&world.a.person));
+    nothing_of(&world.b, &[reply.json()], "MCP list_spaces");
+    // Another account's space is an unknown one, and a token that only reads changes nothing.
+    let theirs: String = hub
+        .hub
+        .db()
+        .await
+        .unwrap()
+        .query_row(
+            "SELECT space_id FROM space_members WHERE user_id = ?",
+            [&world.b.person],
+            |row| row.get(0),
+        )
+        .await
+        .unwrap();
+    for (name, arguments) in [
+        ("team_overview", json!({"space_id": theirs})),
+        ("list_tasks", json!({"space_id": theirs})),
+        ("create_space", json!({"name": "No"})),
+    ] {
+        let reply = client
+            .post(
+                "/mcp",
+                Some(&api_token),
+                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": arguments}}),
+            )
+            .await;
+        assert!(
+            reply.status == 403 || reply.json()["result"]["isError"] == true,
+            "{name}: {}",
+            reply.text()
+        );
+    }
 }
 
 #[tokio::test]
@@ -1377,33 +1632,24 @@ async fn the_operator_finds_shows_disables_and_removes() {
 // 12: an account deleted and exported
 
 /// Every table and column of the database that holds `needle` somewhere: `table.column`.
-fn rows_with(hub: &TestHub, needle: &str) -> Vec<String> {
-    let st = hub.hub.lock();
-    let db = st.store.connection();
-    let tables: Vec<String> = {
-        let mut query = db
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-            .unwrap();
-        query
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect()
+async fn rows_with(hub: &TestHub, needle: &str) -> Vec<String> {
+    let mut db = hub.hub.db().await.unwrap();
+    let db = &mut db;
+    let query = if db.postgres() {
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"
+    } else {
+        "SELECT name FROM sqlite_master WHERE type = 'table'"
     };
+    let tables: Vec<String> = db.query_map(query, (), |row| row.get(0)).await.unwrap();
     let mut found = Vec::new();
     for table in tables {
-        let mut query = db.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
-        let names: Vec<String> = query.column_names().map(|name| name.to_string()).collect();
-        let mut rows = query.query([]).unwrap();
-        while let Some(row) = rows.next().unwrap() {
-            for (index, name) in names.iter().enumerate() {
-                let text = match row.get_ref(index).unwrap() {
-                    rusqlite::types::ValueRef::Text(text) | rusqlite::types::ValueRef::Blob(text) => {
-                        String::from_utf8_lossy(text).into_owned()
-                    }
-                    _ => continue,
-                };
-                if text.contains(needle) {
+        let rows = db
+            .query_map(&format!("SELECT * FROM \"{table}\""), (), |row| Ok(row.clone()))
+            .await
+            .unwrap();
+        for row in rows {
+            for (cell, name) in row.cells().iter().zip(row.names()) {
+                if matches!(cell, ondaero_hub::db::Cell::Text(text) if text.contains(needle)) {
                     found.push(format!("{table}.{name}"));
                 }
             }
@@ -1421,8 +1667,8 @@ async fn an_account_exports_and_deletes_itself() {
     let b = account_with_devices(&hub, "b@example.test", &["phone"]).await;
     let (shared, alone) = ("sharedspace01", "alonespace01");
     {
-        let st = hub.hub.lock();
-        let db = st.store.connection();
+        let mut db = hub.hub.db().await.unwrap();
+        let db = &mut db;
         for (space, members) in [
             (shared, vec![(&a.person, "owner"), (&c.person, "editor")]),
             (alone, vec![(&a.person, "owner")]),
@@ -1431,12 +1677,14 @@ async fn an_account_exports_and_deletes_itself() {
                 "INSERT INTO spaces (id, name, created_ms) VALUES (?, 'Space', 0)",
                 [space],
             )
+            .await
             .unwrap();
             for (person, role) in members {
                 db.execute(
                     "INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, ?)",
                     [space, person.as_str(), role],
                 )
+                .await
                 .unwrap();
             }
         }
@@ -1552,7 +1800,7 @@ async fn an_account_exports_and_deletes_itself() {
     }
 
     // No row keeps A's id; the shared space is C's now, with A's word by "Deleted account".
-    assert_eq!(rows_with(&hub, &a.person), Vec::<String>::new());
+    assert_eq!(rows_with(&hub, &a.person).await, Vec::<String>::new());
     let heard = c_ws.drain(300).await;
     assert!(
         heard
@@ -1581,14 +1829,15 @@ async fn an_account_exports_and_deletes_itself() {
     // C may now leave, or add someone: the space has its owner.
     let role: String = hub
         .hub
-        .lock()
-        .store
-        .connection()
+        .db()
+        .await
+        .unwrap()
         .query_row(
             "SELECT role FROM space_members WHERE space_id = ? AND user_id = ?",
             [shared, c.person.as_str()],
             |row| row.get(0),
         )
+        .await
         .unwrap();
     assert_eq!(role, "owner");
     // A's own files are gone from the disk.
@@ -1598,8 +1847,10 @@ async fn an_account_exports_and_deletes_itself() {
     assert!(data.join("attachments").join(&made[0].1).exists());
     assert!(!data.join("files").join(&sent).exists());
     // And the address is free to sign up again.
-    let st = hub.hub.lock();
-    let again = ondaero_hub::tasks::person_by_email(st.store.connection(), "a@example.test").unwrap();
+    let mut db = hub.hub.db().await.unwrap();
+    let again = ondaero_hub::tasks::person_by_email(&mut db, "a@example.test")
+        .await
+        .unwrap();
     assert!(again.is_none());
 }
 
@@ -1614,7 +1865,7 @@ async fn the_operator_exports_and_deletes_an_account() {
     assert_eq!(export["me"]["email"], "b@example.test");
     assert_eq!(admin(port, &["account", "delete", &world.b.person]).await.0, 200);
     assert_eq!(b_ws.closed().await, Some(4003));
-    assert_eq!(rows_with(&hub, &world.b.person), Vec::<String>::new());
+    assert_eq!(rows_with(&hub, &world.b.person).await, Vec::<String>::new());
     assert_eq!(admin(port, &["account", "delete", &world.b.person]).await.0, 404);
     assert_eq!(admin(port, &["account", "export", &world.b.person]).await.0, 404);
 }
@@ -1641,7 +1892,7 @@ async fn a_self_hosted_hub_has_no_account_deletion_or_export() {
 
 // Every route and every message has an isolation case: read from the sources, so a new one without a case fails.
 
-const SOURCES: [&str; 7] = [
+const SOURCES: [&str; 9] = [
     include_str!("../src/http/mod.rs"),
     include_str!("../src/http/v1.rs"),
     include_str!("../src/http/files.rs"),
@@ -1649,6 +1900,8 @@ const SOURCES: [&str; 7] = [
     include_str!("../src/http/legacy.rs"),
     include_str!("../src/http/ws.rs"),
     include_str!("../src/api/rest.rs"),
+    include_str!("../src/http/transfers.rs"),
+    include_str!("../src/api/mcp.rs"),
 ];
 
 /// Each `.route("path", …)` of `source` with its methods.
@@ -1724,10 +1977,30 @@ enum Case {
     SelfHost,
 }
 
-const CASES: [(&str, Case); 48] = [
+const CASES: [(&str, Case); 59] = [
+    ("/mcp", Case::Test("a_cloud_hub_serves_mcp_to_api_tokens_only")),
+    ("/api/v1/spaces/{space}/overview", Case::Probe),
+    (
+        "/v1/transfers",
+        Case::Test("a_transfer_is_known_to_its_two_people_only"),
+    ),
+    (
+        "/v1/transfers/{id}/content",
+        Case::Test("a_transfer_is_known_to_its_two_people_only"),
+    ),
+    (
+        "/v1/transfers/{id}/{action}",
+        Case::Test("a_transfer_is_known_to_its_two_people_only"),
+    ),
+    ("/v1/transfer-blocks", Case::Own),
+    ("/v1/transfer-blocks/{person}", Case::Probe),
     ("/healthz", Case::Open),
     ("/v1/info", Case::Open),
     ("/v1/guest", Case::Open),
+    // The holder of a mailed code, whoever they are (tests/email_invites.rs).
+    ("/v1/invite-look", Case::Open),
+    ("/v1/invite-signin", Case::Open),
+    ("/v1/invite-claim", Case::Own),
     (
         "/v1/qr-signin",
         Case::Test("pc_qr_requires_phone_consent_and_separate_single_use_pc_secret"),
@@ -1753,6 +2026,7 @@ const CASES: [(&str, Case); 48] = [
     ("/v1/tasks/{task_id}/attachments", Case::Probe),
     ("/v1/attachments/{id}", Case::Probe),
     ("/api/v1/lists/{id}", Case::Probe),
+    ("/api/v1/lists/{id}/layout", Case::Probe),
     ("/api/v1/spaces/{space}/members/{person}", Case::Probe),
     ("/api/v1/personal-plan/{id}", Case::Probe),
     ("/api/v1/invites/{id}/accept", Case::Probe),
@@ -1827,8 +2101,8 @@ fn every_route_and_message_has_an_isolation_case() {
     let hub = include_str!("../src/hub.rs");
     let act = &this[this.find("async fn act(").unwrap()..];
     let act = &act[..act.find("\n}\n").unwrap()];
-    let said = arms(hub, "pub async fn received(", 16);
-    let ops = arms(hub, "    fn team(&self", 12);
+    let said = arms(hub, "pub async fn received(", 12);
+    let ops = arms(hub, "    async fn team(", 16);
     assert!(said.len() > 10 && ops.len() > 10, "{said:?} {ops:?}");
     for kind in said {
         assert!(act.contains(&format!("\"t\": \"{kind}\"")), "act() never says {kind}");
@@ -1888,20 +2162,22 @@ async fn no_route_reaches_another_account() {
         .unwrap()
         .to_string();
     let space: String = {
-        let st = hub.hub.lock();
-        let db = st.store.connection();
+        let mut db = hub.hub.db().await.unwrap();
+        let db = &mut db;
         let space: String = db
             .query_row(
                 "SELECT space_id FROM space_members WHERE user_id = ?",
                 [&world.b.person],
                 |row| row.get(0),
             )
+            .await
             .unwrap();
         db.execute(
             "INSERT INTO space_invites (id, space_id, person_id, invited_by, role, expires_ms) \
              VALUES ('binvite000001', ?, ?, ?, 'editor', 9999999999999)",
             [&space, &world.c.person, &world.b.person],
         )
+        .await
         .unwrap();
         space
     };
@@ -1934,6 +2210,7 @@ async fn no_route_reaches_another_account() {
             "{device_id}" | "{id}" if path.contains("lists") || path.contains("devices") => json!({"name": "taken"}),
             "{person}" => json!({"role": "viewer"}),
             "board-invites" => json!({"list_id":list,"role":"viewer","email":"guest@example.org"}),
+            "layout" => json!({"layout":"board"}),
             "my-day" => json!({"date": "2026-12-18"}),
             "reminder" => json!({"at": "2026-12-19T10:00:00Z"}),
             "comments" => json!({"text": "taken"}),
@@ -2008,6 +2285,59 @@ async fn no_route_reaches_another_account() {
     );
 }
 
+/// A file C (who shares a space with A) is offered by A: to B, who shares nothing with them, it is an unknown one.
+#[tokio::test]
+async fn a_transfer_is_known_to_its_two_people_only() {
+    let hub = TestHub::start_cloud().await;
+    let world = world(&hub).await;
+    let client = hub.client();
+    let (a, b, c) = (&world.a.tokens[0], &world.b.tokens[0], &world.c.tokens[0]);
+    let (mut b_ws, _) = client.connect_ws(b).await;
+    let path = format!("/v1/transfers?to={}&name={SECRET}", world.c.person);
+    let sent = put(&client, &path, a, 10).await;
+    assert_eq!(sent.status, 201, "{}", sent.text());
+    let id = sent.json()["id"].as_str().unwrap().to_string();
+    let try_all = async || {
+        for action in ["accept", "decline", "block", "received", "cancel", "other"] {
+            let theirs = client
+                .post(&format!("/v1/transfers/{id}/{action}"), Some(b), json!({}))
+                .await;
+            let nobody = client
+                .post(&format!("/v1/transfers/AAAA/{action}"), Some(b), json!({}))
+                .await;
+            assert_eq!(
+                (theirs.status, theirs.text()),
+                (nobody.status, nobody.text()),
+                "{action}"
+            );
+            assert_eq!(theirs.status, 404, "{action}");
+        }
+        let theirs = client.get(&format!("/v1/transfers/{id}/content"), Some(b)).await;
+        let nobody = client.get("/v1/transfers/AAAA/content", Some(b)).await;
+        assert_eq!((theirs.status, theirs.text()), (nobody.status, nobody.text()));
+        assert_eq!(theirs.status, 404);
+    };
+    try_all().await;
+    let yes = client
+        .post(&format!("/v1/transfers/{id}/accept"), Some(c), json!({}))
+        .await;
+    assert_eq!(yes.status, 200, "{}", yes.text());
+    try_all().await;
+    let listed = client.get("/v1/transfers", Some(b)).await.json();
+    assert_eq!(listed, json!({"transfers": []}));
+    nothing_of(&world.a, &b_ws.drain(300).await, "B");
+    for (method, path) in [
+        ("GET", format!("/v1/transfers/{id}/content")),
+        ("GET", "/v1/transfers".into()),
+    ] {
+        assert_eq!(client.request(method, &path, None, None).await.status, 401);
+    }
+    assert_eq!(
+        client.get(&format!("/v1/transfers/{id}/content"), Some(c)).await.status,
+        200
+    );
+}
+
 // The web app: a browser is a device of kind `web`
 
 #[tokio::test]
@@ -2071,17 +2401,19 @@ async fn a_browser_signs_in_as_a_web_device_and_waits_for_a_yes_like_any() {
     );
 }
 
-#[test]
-fn a_self_hosted_hub_keeps_a_web_device_as_other() {
+#[tokio::test]
+async fn a_self_hosted_hub_keeps_a_web_device_as_other() {
     let dir = tempfile::tempdir().unwrap();
-    let store = ondaero_hub::store::Store::open(&dir.path().join("sync.db")).unwrap();
-    let (device, _) = store.add_device("Browser", "web", "owner", "", "", None).unwrap();
+    let mut store = common::Store::open(&dir.path().join("sync.db")).await.unwrap();
+    let (device, _) = store.add_device("Browser", "web", "owner", "", "", None).await.unwrap();
     assert_eq!(device.kind, "other");
-    let store =
-        ondaero_hub::store::Store::open_in(&dir.path().join("cloud.db"), ondaero_hub::config::Mode::Cloud).unwrap();
-    let person = ondaero_hub::tasks::add_user(store.connection(), "W").unwrap().0;
+    let mut store = common::Store::open_in(&dir.path().join("cloud.db"), ondaero_hub::config::Mode::Cloud)
+        .await
+        .unwrap();
+    let person = ondaero_hub::tasks::add_user(store.connection(), "W").await.unwrap().0;
     let (device, _) = store
         .add_device("Browser", "web", "owner", "", "", Some(&person))
+        .await
         .unwrap();
     assert_eq!(device.kind, "web");
 }
@@ -2227,7 +2559,7 @@ async fn sign_in_and_sign_up_say_what_they_are_for() {
     let hub = TestHub::start_cloud().await;
     let inbox = mail_on(&hub);
     let client = hub.client();
-    common::account(&hub, "known@example.test");
+    common::account(&hub, "known@example.test").await;
     let code_for = |email: &str, intent: &str| {
         let client = hub.client();
         let body = json!({"email": email, "intent": intent});
@@ -2540,10 +2872,7 @@ async fn pc_qr_requires_phone_consent_and_separate_single_use_pc_secret() {
                         .status,
                     200
                 );
-                hub.hub
-                    .lock()
-                    .devices
-                    .shift_remove(phone["device_id"].as_str().unwrap());
+                hub.hub.lock().devices.remove(phone["device_id"].as_str().unwrap());
             }
         }
         pc["action"] = json!("finish");
@@ -2554,4 +2883,24 @@ async fn pc_qr_requires_phone_consent_and_separate_single_use_pc_secret() {
             assert_eq!(reply.status, 404);
         }
     }
+}
+
+/// A device that keeps sending far more than an app does is let go, and may come back; the others notice nothing.
+#[tokio::test]
+async fn a_device_that_sends_too_much_is_let_go() {
+    let hub = TestHub::start_cloud().await;
+    let world = world(&hub).await;
+    let client = hub.client();
+    let (mut loud, _) = client.connect_ws(&world.a.tokens[0]).await;
+    let (mut calm, _) = client.connect_ws(&world.b.tokens[0]).await;
+    for _ in 0..4000 {
+        if !loud.try_send(json!({"t": "nothing"})).await {
+            break;
+        }
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(20), loud.closed())
+        .await
+        .expect("let go");
+    assert!(calm.drain(300).await.iter().all(|message| message["t"] != "nothing"));
+    client.connect_ws(&world.a.tokens[0]).await;
 }

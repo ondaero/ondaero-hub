@@ -13,6 +13,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::db::{Db, OptionalExtension};
+use crate::params;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -22,7 +24,6 @@ use axum::routing::{get, post};
 use base64::Engine;
 use indexmap::IndexMap;
 use ring::digest::{SHA256, digest as sha256};
-use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use super::{Api, reply};
@@ -112,6 +113,14 @@ fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
     reply(status, &json!({"error": error, "error_description": description}))
 }
 
+fn unavailable() -> Response {
+    oauth_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+        "try again in a moment",
+    )
+}
+
 /// A redirect address a client may use: https, or http to this computer (a desktop app's loopback).
 fn redirect_allowed(uri: &str) -> bool {
     match url::Url::parse(uri) {
@@ -187,10 +196,12 @@ async fn register(State(api): State<Arc<Api>>, bytes: Bytes) -> Response {
     let id = format!("odc_{}", crate::random::token_urlsafe(16));
     let now = now_ms();
     {
-        let st = api.hub.lock();
-        let db = st.store.connection();
+        let Ok(mut db) = api.hub.db().await else {
+            return unavailable();
+        };
         let count: i64 = db
-            .query_row("SELECT COUNT(*) FROM oauth_clients", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM oauth_clients", (), |row| row.get(0))
+            .await
             .unwrap_or(CLIENTS_MAX);
         if count >= CLIENTS_MAX {
             return oauth_error(
@@ -199,10 +210,12 @@ async fn register(State(api): State<Arc<Api>>, bytes: Bytes) -> Response {
                 "too many clients registered",
             );
         }
-        let stored = db.execute(
-            "INSERT INTO oauth_clients (client_id, name, redirect_uris, created_ms) VALUES (?, ?, ?, ?)",
-            params![id, name, serde_json::to_string(&uris).unwrap_or_default(), now],
-        );
+        let stored = db
+            .execute(
+                "INSERT INTO oauth_clients (client_id, name, redirect_uris, created_ms) VALUES (?, ?, ?, ?)",
+                params![id, name, serde_json::to_string(&uris).unwrap_or_default(), now],
+            )
+            .await;
         if stored.is_err() {
             return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "not stored");
         }
@@ -261,15 +274,14 @@ async fn client(api: &Api, client_id: &str) -> Result<Client, String> {
             .insert(client_id.into(), (Instant::now(), client.clone()));
         return Ok(client);
     }
-    let st = api.hub.lock();
-    let found: Option<(String, String)> = st
-        .store
-        .connection()
+    let mut db = api.hub.db().await.map_err(|_| "the database".to_string())?;
+    let found: Option<(String, String)> = db
         .query_row(
             "SELECT name, redirect_uris FROM oauth_clients WHERE client_id = ?",
             [client_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
+        .await
         .optional()
         .map_err(|_| "the database".to_string())?;
     let (name, uris) = found.ok_or("this client is not registered")?;
@@ -472,10 +484,11 @@ async fn authorize(State(api): State<Arc<Api>>, uri: Uri) -> Response {
 }
 
 /// The person who signs in with `credential`, and whether it lets them allow changes.
-fn credential_user(db: &Connection, credential: &str) -> rusqlite::Result<Option<(String, bool)>> {
+async fn credential_user(db: &mut Db, credential: &str) -> crate::db::Result<Option<(String, bool)>> {
     let credential = credential.trim();
     if credential.starts_with("odt_") {
         return Ok(tasks::token_user(db, credential)
+            .await
             .map_err(super::super::hub::db_error)?
             .map(|(_, user, write)| (user, write)));
     }
@@ -486,22 +499,21 @@ fn credential_user(db: &Connection, credential: &str) -> rusqlite::Result<Option
         .collect();
     let found: Option<(String, String, i64)> = db
         .query_row(
-            "SELECT user_id, scopes, expires_ms FROM signin_codes WHERE code_hash = ?",
+            "DELETE FROM signin_codes WHERE code_hash = ? RETURNING user_id, scopes, expires_ms",
             [digest(&normal)],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
+        .await
         .optional()?;
-    db.execute(
-        "DELETE FROM signin_codes WHERE code_hash = ? OR expires_ms < ?",
-        params![digest(&normal), now_ms()],
-    )?;
+    db.execute("DELETE FROM signin_codes WHERE expires_ms < ?", params![now_ms()])
+        .await?;
     Ok(found
         .filter(|(_, _, until)| *until > now_ms())
         .map(|(user, scopes, _)| (user, scopes.split(' ').any(|scope| scope == tasks::WRITE))))
 }
 
 /// A one-time sign-in code for the authorize page (`ondaero-hub signin-code`).
-pub fn signin_code(db: &Connection, user: &str, write: bool) -> rusqlite::Result<String> {
+pub async fn signin_code(db: &mut Db, user: &str, write: bool) -> crate::db::Result<String> {
     const LETTERS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     let code: String = (0..10)
         .map(|_| LETTERS[crate::random::below(32) as usize] as char)
@@ -514,7 +526,8 @@ pub fn signin_code(db: &Connection, user: &str, write: bool) -> rusqlite::Result
     db.execute(
         "INSERT INTO signin_codes (code_hash, user_id, scopes, expires_ms) VALUES (?, ?, ?, ?)",
         params![digest(&code), user, scopes, now_ms() + SIGNIN_LIFE_MS],
-    )?;
+    )
+    .await?;
     Ok(format!("{}-{}", &code[..5], &code[5..]))
 }
 
@@ -548,8 +561,11 @@ async fn decide(State(api): State<Arc<Api>>, bytes: Bytes) -> Response {
         }
     }
     let signed = {
-        let st = api.hub.lock();
-        credential_user(st.store.connection(), param(&params, "credential"))
+        let mut db = match api.hub.db().await {
+            Ok(db) => db,
+            Err(_) => return unavailable(),
+        };
+        credential_user(&mut db, param(&params, "credential")).await
     };
     let Ok(Some((user, may_write))) = signed else {
         api.memory().failures.push_back(Instant::now());
@@ -594,9 +610,10 @@ async fn decide(State(api): State<Arc<Api>>, bytes: Bytes) -> Response {
     to_client(&asked.redirect_uri, &[("code", &code), ("state", &asked.state)], &api)
 }
 
-fn issue(db: &Connection, user: &str, client: &str, scopes: &str, resource: &str) -> rusqlite::Result<Value> {
+async fn issue(db: &mut Db, user: &str, client: &str, scopes: &str, resource: &str) -> crate::db::Result<Value> {
     let now = now_ms();
-    db.execute("DELETE FROM oauth_tokens WHERE expires_ms < ?", [now])?;
+    db.execute("DELETE FROM oauth_tokens WHERE expires_ms < ?", [now])
+        .await?;
     let access = format!("oda_{}", crate::random::token_urlsafe(32));
     let refresh = format!("odr_{}", crate::random::token_urlsafe(32));
     for (token, kind, life) in [
@@ -607,7 +624,8 @@ fn issue(db: &Connection, user: &str, client: &str, scopes: &str, resource: &str
             "INSERT INTO oauth_tokens (token_hash, kind, user_id, client_id, scopes, resource, expires_ms) \
              VALUES (?, ?, ?, ?, ?, ?, ?)",
             params![digest(token), kind, user, client, scopes, resource, now + life],
-        )?;
+        )
+        .await?;
     }
     Ok(json!({
         "access_token": access,
@@ -667,21 +685,18 @@ async fn token(State(api): State<Arc<Api>>, headers: HeaderMap, bytes: Bytes) ->
                     "another resource than authorized",
                 );
             }
-            let st = api.hub.lock();
-            match issue(
-                st.store.connection(),
-                &grant.user,
-                &grant.client_id,
-                &grant.scopes,
-                &grant.resource,
-            ) {
+            let Ok(mut db) = api.hub.db().await else {
+                return unavailable();
+            };
+            match issue(&mut db, &grant.user, &grant.client_id, &grant.scopes, &grant.resource).await {
                 Ok(tokens) => reply(StatusCode::OK, &tokens),
                 Err(_) => oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "not stored"),
             }
         }
         "refresh_token" => {
-            let st = api.hub.lock();
-            let db = st.store.connection();
+            let Ok(mut db) = api.hub.db().await else {
+                return unavailable();
+            };
             let hash = digest(param(&params, "refresh_token"));
             let found: Option<(String, String, String, String, i64)> = db
                 .query_row(
@@ -690,6 +705,7 @@ async fn token(State(api): State<Arc<Api>>, headers: HeaderMap, bytes: Bytes) ->
                     [&hash],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
                 )
+                .await
                 .optional()
                 .unwrap_or(None);
             let Some((user, client, scopes, resource, until)) = found.filter(|found| found.4 > now_ms()) else {
@@ -716,8 +732,16 @@ async fn token(State(api): State<Arc<Api>>, headers: HeaderMap, bytes: Bytes) ->
                     asked.split_whitespace().collect::<Vec<_>>().join(" ")
                 }
             };
-            let _ = db.execute("DELETE FROM oauth_tokens WHERE token_hash = ?", [&hash]);
-            match issue(db, &user, &client, &scopes, &resource) {
+            // Used once: of two requests with it at once, one gets the new pair.
+            if db
+                .execute("DELETE FROM oauth_tokens WHERE token_hash = ?", [&hash])
+                .await
+                .ok()
+                != Some(1)
+            {
+                return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "the refresh token was used");
+            }
+            match issue(&mut db, &user, &client, &scopes, &resource).await {
                 Ok(tokens) => reply(StatusCode::OK, &tokens),
                 Err(_) => oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "not stored"),
             }
@@ -733,22 +757,26 @@ async fn token(State(api): State<Arc<Api>>, headers: HeaderMap, bytes: Bytes) ->
 /// RFC 7009: the token is forgotten (an unknown one too: the answer does not tell).
 async fn revoke(State(api): State<Arc<Api>>, bytes: Bytes) -> Response {
     let params = form(&bytes);
-    let st = api.hub.lock();
-    let _ = st.store.connection().execute(
-        "DELETE FROM oauth_tokens WHERE token_hash = ?",
-        [digest(param(&params, "token"))],
-    );
+    let Ok(mut db) = api.hub.db().await else {
+        return unavailable();
+    };
+    let _ = db
+        .execute(
+            "DELETE FROM oauth_tokens WHERE token_hash = ?",
+            [digest(param(&params, "token"))],
+        )
+        .await;
     StatusCode::OK.into_response()
 }
 
 /// Whose an MCP client's access token is, if it is valid and was issued for `resource`.
-pub fn access(db: &Connection, token: &str, resource: &str) -> rusqlite::Result<Option<Actor>> {
+pub async fn access(db: &mut Db, token: &str, resource: &str) -> crate::db::Result<Option<Actor>> {
     let found: Option<(String, String, String, String, i64)> = db
         .query_row(
             "SELECT user_id, client_id, scopes, resource, expires_ms FROM oauth_tokens WHERE token_hash = ? AND kind = 'access'",
             [digest(token)],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-        )
+        ).await
         .optional()?;
     Ok(found
         .filter(|(_, _, _, audience, until)| audience == resource && *until > now_ms())

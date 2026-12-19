@@ -31,8 +31,9 @@ front (Caddy, nginx, a Cloudflare Tunnel), keep `API_BIND=127.0.0.1`, and set `P
 ### On a cloud hub
 
 A cloud hub (`ONDAERO_HUB_MODE=cloud`, see `docs/protocol.md`) serves REST on its one public port, next to the
-devices' requests, at `ONDAERO_HUB_PUBLIC_URL`; there is no separate API listener. It serves **no MCP and no
-OAuth** for now: `/mcp`, `/oauth/*` and `/.well-known/oauth-*` are 404 there, and `ondaero-hub signin-code`
+devices' requests, at `ONDAERO_HUB_PUBLIC_URL`; there is no separate API listener. MCP is at `/mcp` there
+too, with an API token (`odt_…`) the person made on a device; it reaches what the person does. There is **no OAuth**
+for now: `/oauth/*` and `/.well-known/oauth-*` are 404, so assistants that only sign in with OAuth cannot connect, and `ondaero-hub signin-code`
 refuses a cloud database. API tokens made on a device (`POST /api/v1/tokens`) work as anywhere.
 
 What an account reaches is its own: `GET /api/v1/people` lists only the caller and the people they share a space
@@ -255,8 +256,10 @@ Take the export first if wanted: `GET /api/v1/me/export` (above).
 - `POST /spaces` makes a space to share: the caller owns it, and it gets a first list.
 - `PUT /spaces/{space}/members/{person}` with `{"role"}` puts a person in, or changes their role. Only owners do
   this, and only for someone who already shares a space with them (a member of this one included): anyone else
-  is `404`, the same as an id of no one. Others are invited by email from a device.
-- `DELETE` on the same path takes a person out: an owner does it, or the person leaves. A space always keeps an
+  is `404`, the same as an id of no one. Others are invited by email from a device. On a cloud hub it only changes the
+  role of someone already in: anyone else joins by accepting an invitation (`422`). With `board:<list_id>` as the
+  space it changes a board guest's role (`editor` or `viewer`).
+- `DELETE` on the same path takes a person out (with `board:<list_id>`, a board's guest): an owner does it, or the person leaves. A space always keeps an
   owner, and a person keeps their own space.
 - `GET /spaces` lists the caller, their spaces and the people in them. `GET /people` lists everyone on the hub.
 - `GET /me` tells who the caller is (`user: {id, name, email}`), the token's scopes and spaces. `PATCH /me` with
@@ -299,7 +302,10 @@ ondaero-hub users                                     # people; ondaero-hub user
 ondaero-hub user rename <id> NAME                     # a person's name; user email <id> EMAIL ('' removes it)
 ```
 
-A device can also make a token for its own person with `POST /api/v1/tokens`.
+A device can also make a token for its own person with `POST /api/v1/tokens`: the website's Settings and the Windows
+app's Devices page do. It ends when that device is removed or signs out. A person has at most 50 working tokens. `GET
+/api/v1/tokens` lists them with the `device` each was made on; `DELETE /api/v1/tokens/{id}` revokes one, with a
+device's token (an API token may revoke only itself).
 
 ## REST in short
 
@@ -344,8 +350,8 @@ curl -s -X PATCH -H "$T" -H "$J" -H 'If-Match: "4"' $H/tasks/<id> -d '{"assignee
 ```
 
 Dates accept `today` and `tomorrow`. Times are `HH:MM` on the 24-hour clock. A reminder is
-`2026-12-23T10:00` in the hub's time zone, or RFC 3339 with an offset, and must be in the future. A task has no
-delete in this version.
+`2026-12-23T10:00` in the hub's time zone, or RFC 3339 with an offset, and must be in the future.
+`DELETE /tasks/<id>` deletes a task for everyone who sees it and cannot be undone (REST only; assistants have no such tool).
 
 ## MCP
 
@@ -441,6 +447,8 @@ Not checked:
 ### Team operations and task views
 
 - MCP `list_spaces`, `create_space(name)` and `create_list(name, space_id?)` use the same operations as REST. Creating a space makes the caller its owner. Use `list_people` to resolve visible assignees.
+- How a team is doing: `GET /api/v1/spaces/{space}/overview?days=7` or MCP `team_overview(space_id, days?)`. It gives each person's and each list's count of open, overdue, due in 7 days and lately done tasks, those tasks and the newest comments (at most 20 of each; the counts count all). Any member sees it, a viewer too; a board's guest asks for `board:<list_id>`; a space the caller is not in is 404. A task counts for each person assigned to it: the hub does not record who ticked it off.
+- `list_tasks` and `GET /api/v1/tasks` also take `space_id`, `assignee=none` (nobody's), and `done_from` / `done_to` (days in the hub's time zone; done tasks only).
 - Read task comments using REST `GET /api/v1/tasks/{id}/comments` or MCP `list_comments(task_id)`. To add one, POST `{"text":"..."}` to that path, or call MCP `add_comment(task_id,text)`. A write needs token write scope and task edit permission: a viewer of the space gets 403, and a task the caller does not see is 404. A successful reply includes the comment ID. If a request times out, read the comments before retrying.
 - For a person's own My Day use the personal plan below (`list_personal_plan()`, then those tasks): in a shared space each member plans their own day. `list_tasks(my_day=date)`, with the Hub's date from `list_lists`, matches the older shared task plan date instead, which every member of the space sees alike. For Next Seven Days, filter `due_from=today` through `due_to=today+6 calendar days`, inclusive, and set `sort=due`. For All Tasks use `status=all` without date filters. Follow `next_cursor`. REST uses those same filters on `GET /api/v1/tasks`.
 - Codex and Claude Code should connect to the same privately reachable Hub. Start with a personal read credential; grant write scope only when needed. The Hub continues to enforce space membership. Do not put live credentials in prompts, repository files or checked-in MCP configuration. The Hub tests exercise the transport; they do not configure either assistant.

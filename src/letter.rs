@@ -244,25 +244,71 @@ pub fn person_invite(lang: Lang, inviter: &str, hub: &str, shown: &str, link: &s
     }
 }
 
-/// An invitation into a workspace, its one-time `code`.
-pub fn workspace_invite(lang: Lang, code: &str) -> Letter {
-    match lang {
-        Lang::En => letter(
-            "Ondaero workspace invitation",
-            format!(
-                "Open Team in your paired Ondaero app and enter the one-time workspace invitation code:\n\n{code}\n\n\
-                 It expires in 7 days. Do not forward it. If unexpected, ignore this email."
-            ),
-        ),
-        Lang::Ru => letter(
-            "Приглашение в пространство Ondaero",
-            format!(
-                "Откройте «Команда» в своём приложении Ondaero и введите одноразовый код приглашения в \
-                 пространство:\n\n{code}\n\n\
-                 Он действует 7 дней. Никому его не пересылайте. Если вы не ждали приглашения, просто не обращайте \
-                 внимания на это письмо."
-            ),
-        ),
+/// An invitation into a space or a list: the link that joins at once (a cloud hub's), and the code for typing.
+pub fn workspace_invite(invite: &crate::tasks::InviteMail) -> Letter {
+    let code = invite.code;
+    match invite.lang {
+        Lang::En => {
+            let inviter = if invite.inviter.is_empty() {
+                "Someone"
+            } else {
+                invite.inviter
+            };
+            let what = match (invite.list, invite.place) {
+                (true, "") => "a list".to_string(),
+                (false, "") => "a shared space".to_string(),
+                (true, place) => format!("the list \"{place}\""),
+                (false, place) => format!("the space \"{place}\""),
+            };
+            let how = match invite.link {
+                Some(link) => format!(
+                    "Press the button to join. If you have no account yet, it is made for this address.\n{link}\n\n\
+                     Or enter this code in Ondaero, under Enter invitation code:\n\n{code}\n\n\
+                     The link and the code work once, for 7 days."
+                ),
+                None => format!(
+                    "Open Team in your Ondaero app and enter this code:\n\n{code}\n\nIt works once, for 7 days."
+                ),
+            };
+            letter(
+                format!("{inviter} invited you to {what} in Ondaero"),
+                format!(
+                    "{inviter} invited you to {what} in Ondaero.\n\n{how} Do not forward this e-mail: it is only for \
+                     you.\n\nIf you did not expect it, ignore this e-mail.\n"
+                ),
+            )
+        }
+        Lang::Ru => {
+            let what = match (invite.list, invite.place) {
+                (true, "") => "в список".to_string(),
+                (false, "") => "в общее пространство".to_string(),
+                (true, place) => format!("в список «{place}»"),
+                (false, place) => format!("в пространство «{place}»"),
+            };
+            let lead = if invite.inviter.is_empty() {
+                format!("Вас приглашают {what} в Ondaero")
+            } else {
+                format!("{} приглашает вас {what} в Ondaero", invite.inviter)
+            };
+            let how = match invite.link {
+                Some(link) => format!(
+                    "Нажмите кнопку, чтобы присоединиться. Если аккаунта ещё нет, он создастся на этот адрес.\n{link}\n\n\
+                     Или введите этот код в Ondaero, в разделе «Ввести код приглашения»:\n\n{code}\n\n\
+                     Ссылка и код действуют один раз, 7 дней."
+                ),
+                None => format!(
+                    "Откройте «Команда» в своём приложении Ondaero и введите этот код:\n\n{code}\n\n\
+                     Он действует один раз, 7 дней."
+                ),
+            };
+            letter(
+                lead.clone(),
+                format!(
+                    "{lead}.\n\n{how} Не пересылайте это письмо: оно только для вас.\n\n\
+                     Если вы не ждали приглашения, просто не обращайте внимания на это письмо.\n"
+                ),
+            )
+        }
     }
 }
 
@@ -548,7 +594,15 @@ mod previews {
     #[ignore = "writes files to look at"]
     fn write_previews() {
         let link = "ondaero://join?v=2&h=studio.local&c=ABCDEFGHJKLM";
-        let token = "q2kD_8-xY0pLm4TzvS9aBcD1eF2gH3iJ4kL5mN6oP7q";
+        let web = "https://app.ondaero.com/join#ABCDEFGHJKLMNPQR";
+        let invited = |lang, link, list| crate::tasks::InviteMail {
+            code: "ABCD-EFGH-JKLM-NPQR",
+            link,
+            inviter: "Anna",
+            place: if list { "Launch" } else { "Studio" },
+            list,
+            lang,
+        };
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/mail-previews");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("logo.png"), LOGO).unwrap();
@@ -565,7 +619,9 @@ mod previews {
                 ("change-email", email_change(lang, "639204")),
                 ("delete", delete(lang, "815370")),
                 ("invite", person_invite(lang, "Anna", "Studio", "ABCD-EFGH-JKLM", link)),
-                ("workspace", workspace_invite(lang, token)),
+                ("workspace", workspace_invite(&invited(lang, None, false))),
+                ("workspace-link", workspace_invite(&invited(lang, Some(web), false))),
+                ("list-link", workspace_invite(&invited(lang, Some(web), true))),
             ];
             for (name, mail) in letters {
                 let file = format!("{name}-{}.html", lang.code());

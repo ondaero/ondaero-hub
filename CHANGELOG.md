@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- PostgreSQL 17 for a cloud hub (`ONDAERO_HUB_DATABASE_BACKEND=postgres`, `ONDAERO_HUB_DATABASE_URL`); a self-hosted
+  hub keeps SQLite and needs no new setting. `ondaero-hub import-sqlite` moves everything, compared table by table;
+  devices keep their tokens. `export-sqlite` is the way back. Schema 18.
+- **Before updating a cloud hub that has a SQLite file, set `ONDAERO_HUB_DATABASE_BACKEND=sqlite`**: a cloud hub no
+  longer picks a database by itself and does not start without it.
+- Files in an S3-compatible bucket (`ONDAERO_HUB_FILES=s3`, `ondaero-hub files move`).
+- `/metrics`, `/livez`, `/readyz` on a port of their own (`ONDAERO_HUB_METRICS_PORT`), `ondaero-hub healthcheck`.
+- A second hub on the same PostgreSQL database waits and takes over.
+- A device that reads too slowly or sends too much is let go; it connects again by itself.
+- While the database is away the hub answers 503 and goes on when it is back.
+- Fixed: the answer to a refused upload could be lost; a device let in could see its request as still waiting; an open
+  socket used 256 KiB of buffers.
+- A device that signs in again (its app installed anew) is the same device with a new token, not a second one, when it
+  says the same `install` (`/v1/email-signin`, `/v1/join`, `hello`). Migration 18.
+- `DELETE /api/v1/tasks/{id}`. API tokens: at most 50 working ones per person, listed with the device they were made
+  on; an API token may revoke only itself.
+- For assistants: how a team is doing in one answer (MCP `team_overview`, REST `GET /spaces/{space}/overview`), and
+  tasks by `space_id`, by `done_from` / `done_to` and of nobody (`assignee=none`).
+- A cloud hub serves MCP at `/mcp`, with an API token made on a device (no OAuth yet); `team_capabilities.mcp` is true.
+- Files to other people (`/v1/transfers`): offered to someone who shares a space or a board, and fetched only after
+  they accept, by the device that did. Decline, take back, block; 24 hours to answer. Migration 15.
+- Board guests can be given another role or taken off, and can leave (`board:<list_id>`); `member_role` and
+  `member_remove` on the device socket.
+- API tokens made on a device stop working when that device is removed. Tokens made before this are not tied to one.
+- Uploads take their room before they start, so several at once cannot pass the limits. On a cloud hub a guest account
+  keeps at most 50 MB, an account's files in transit at most 256 MB, and 1 GB of the disk stays free. An upload
+  silent for a minute is dropped.
+- On a cloud hub `PUT /spaces/{space}/members/{person}` no longer puts in people who did not accept an invitation.
 - Cloud mode (`ONDAERO_HUB_MODE=cloud`), a hub run as a public service: accounts by six-digit e-mail codes (sign-up
   closed unless `ONDAERO_HUB_SIGNUP=open`); a new device of an account needs the code and a yes from one of the
   account's devices (or a second code a day later); every sign-in is mailed. Each account sees only its own

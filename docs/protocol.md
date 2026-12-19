@@ -139,8 +139,12 @@ On a cloud hub the errors of these requests (and of `/v1/account/*`) are JSON wi
 `device_limit`, `no_email`. Other errors (a body that is not JSON, 401, 404) are plain text, as everywhere.
 
 `POST /v1/email-signin` `{"email", "proof", "name", "kind", "platform", "app_version", "tz"?, "person_name"?,
-"recover"?}`: `proof` is `joining::proof` of the code (as for `/v1/join`), `name` the device's name, `tz` its IANA
-time zone, `person_name` the name of a new account. While sign-up is closed, an address with no account is
+"recover"?, "install"?}`: `proof` is `joining::proof` of the code (as for `/v1/join`), `name` the device's name, `tz` its IANA
+time zone, `person_name` the name of a new account. `install` (here, in `/v1/join` and in `hello`) is 64 hex digits
+the device makes of its system's id for the app, the same once the app is installed again: a device that signs in with
+the `install`, kind and role of one the person already has is that one, with a new token (the old one stops working,
+its sockets close with code 4009), not another in the list. It proves nothing by itself: the code or the yes is asked
+as ever. The hub keeps only a digest of it, bound to the person. While sign-up is closed, an address with no account is
 **403** `signup_closed` whatever the proof. A wrong or expired proof is **403** `wrong_code`; twenty of these
 from a client in 10 minutes and it gets 429 `rate_limited`. A disabled account is 403 `account_disabled`. Then:
 
@@ -167,11 +171,12 @@ kind and platform).
   new address; `profile {email_code}` (the code as typed) makes it the account's e-mail. An address someone else
   has is `invalid` only then. An account's e-mail is never removed.
 - `person_invite_create` is `forbidden` (people sign up themselves), `welcome.team_capabilities` has
-  `person_invites: false`, `mcp: false` and `account: true`. `account: true` (absent on a self-hosted hub) tells an app
+  `person_invites: false`, `mcp: true` (at `/mcp`, with an API token) and `account: true`. `account: true` (absent on a self-hosted hub) tells an app
   it is on an account hub: a device is its account's, signs in by e-mail code, and may delete the account; `/v1/info`
   says the same with `"cloud": true`.
 - Sent files (`/v1/files`) are only the account's devices' to fetch; another account's id is 404. A file is at
-  most 25 MB, and an account's files and attachments at most 1 GB in all (413).
+  most 25 MB, and an account's files, offered files and attachments at most 1 GB in all, of which files in transit
+  256 MB; a guest account (no e-mail) keeps at most 50 MB (413).
 - A device of an account the operator disabled is closed with 4003 `disabled`, and its token answers 401.
 
 ### Leaving
@@ -182,6 +187,27 @@ kind and platform).
 tasks, comments and files. In a space shared with others its comments, tasks and attachments stay, by "Deleted
 account"; if it was the space's last owner, the member longest in the space becomes its owner. `GET
 /api/v1/me/export` (a device's token, see `docs/api.md`) gives everything the account can read first.
+
+### Coming in by a mailed invitation
+
+`invite_email` (a space) and `board_invite_create` / `POST /api/v1/board-invites` with an `email` (one list) mail the
+address an invitation: a code `ABCD-EFGH-JKLM-NPQR` and a link `<ONDAERO_HUB_APP_URL>/join#<code>`. Both are the same
+secret, good once, for 7 days; a newer invitation of that address to the same place replaces it, and taking the
+person out of the place ends it. The answer does not tell whether the address has an account. For a list this is
+only on a cloud hub, and only asked from a device: an API token shares as before, with no letter.
+
+- `POST /v1/invite-look` `{"code"}` → `{"kind": "space"|"list", "place", "role", "inviter", "email", "account",
+  "signup"}`. It uses nothing up. `email` is null for an invitation from before addresses were kept.
+- `POST /v1/invite-signin` `{"code", "person_name"?, "name", "kind", "platform", "app_version", "tz"?, "lang"?}`, for an
+  `email` with no account: makes it, with this device its first, in the space or list at once. The answer is that of
+  `/v1/email-signin` with `space_id` (`board:<list>` for a list) and `joined`. An address that has an account is 409
+  `account_exists`, and the code stays good: a letter that lasts days and may be forwarded never opens an existing
+  account. 403 `signup_closed` while sign-up is closed.
+- Someone signed in claims the code with `invite_email_claim` `{"code"}`, or on a cloud hub `POST /v1/invite-claim`
+  `{"code"}` with the device's token → `{"space_id", "joined"}`, whatever their address.
+
+A wrong, used or expired code is 403 `wrong_code`, counted with wrong sign-in codes (20 from one client in ten
+minutes: 429). Send the code only in a body: the page reads it from after `#`, which browsers send to no server.
 
 ## Inviting a new person
 
@@ -242,6 +268,36 @@ Files on a task (with the device's token; kept with the task):
 
 After each, the task's devices get it again with its `attachments`.
 
+### Files to other people
+
+`/v1/files` is for a person's own devices. Someone else gets a file only after they say yes
+(`welcome.team_capabilities.people_transfers`). Only people who share a space, or a board as a guest, may offer each
+other files; that is asked again at the yes and at the download. Everything about another's transfer is 404.
+
+| Request | Answer |
+|---|---|
+| `POST /v1/transfers?to=<person>&name=<name>` (body: the file; the limits of `/v1/files`) | 201, the transfer. 404 `not_found`: no one you share with; 403 `blocked`; 429 `too_many`: 20 of yours or 100 in all wait for this person, or over 60 offered in an hour; 413 if it does not fit |
+| `GET /v1/transfers` | `{"transfers": […]}`: to and from this person, those ended in the last 7 days included |
+| `POST /v1/transfers/<id>/accept` | the recipient says yes: only the device that asked fetches it, for 24 hours from then. 409 `taken` if another device was first or it is over |
+| `GET /v1/transfers/<id>/content` | the file, to that device only, until it says `received` |
+| `POST /v1/transfers/<id>/received` | it is kept: the transfer is `done` and the hub drops the file |
+| `POST /v1/transfers/<id>/decline` | the recipient says no |
+| `POST /v1/transfers/<id>/block` | declines this and all else from the sender, and takes no more from them |
+| `POST /v1/transfers/<id>/cancel` | the sender takes it back, even after a yes |
+| `GET /v1/transfer-blocks`, `DELETE /v1/transfer-blocks/<person>` | `{"people": [{person_id, name}]}`; 204, they may offer again |
+
+Errors are `{"error": {"code", "message"}}`, but for 401 and 413 (plain text).
+
+A transfer: `{id, incoming, from: {person_id, name}, to: {person_id, name}, place, name, size, sha256, executable,
+status, created_ms, expires_ms}`, and for the recipient `device_id`, the device that said yes. `place` is a space or
+board they share, or `null`. `status` is `offered`, `accepted`, then `done`, `declined`, `cancelled` (also when they
+no longer share anything, or an account goes) or `expired` (no answer in 24 hours). Each change is told to both
+people's devices as `people_transfer` `{transfer}`, and `welcome.transfers` is the list of `GET /v1/transfers`.
+
+An app asks with the sender's name, `place`, the file's name and size, warns when `executable` is true, never says yes
+by itself, and checks `sha256` before it says `received`. `name` and `place` are other people's words: text only. If
+the accepting device is removed before it fetched the file, the file is `offered` again to the person's others.
+
 ## The Android app's own updates (outside Google Play)
 
 `GET /v1/app` → `{"version_code", "version_name"}`; `GET /v1/app/apk` → the APK (`<data>/app/ondaero.apk`).
@@ -291,7 +347,7 @@ token from the header only.
 
 | `t` | Fields | What the hub does |
 |---|---|---|
-| `hello` | `platform`, `app_version`, `accepts: [command names]` | keeps them; commands outside `accepts` are not sent to this device |
+| `hello` | `platform`, `app_version`, `accepts: [command names]`, `install`? (below) | keeps them; commands outside `accepts` are not sent to this device |
 | `event` | `kind: "note"`, `data: {app,title,text,key,reply}` | to the others |
 | `event` | `kind: "call"`, `data: {state,app,name,number}` | to the others; `state`: `ringing`, `missed`, `end` |
 | `event` | `kind: "battery"`, `data: {level,charging}` | keeps it; tells the others when a threshold is crossed |
@@ -429,6 +485,8 @@ this, so a device keeps these features off:
 | `space_create` | `name` | `{space_id, list}`: the person owns the new space; `space` and `member` follow |
 | `invite_create` | `space_id`, `person_id`, `role` (`editor` or `viewer`) | the invite `{id, space_id, person_id, invited_by, role, expires_ms, space_name}`; the invitee's devices get `team_invites_changed`. Only space owners, and only people who already share a space with the inviter; anyone else, or no such person, is `not_found` |
 | `board_invite_create` | `list_id`, `email` or known contact `person_id`, `role` (`editor` or `viewer`) | Requires `team_capabilities.board_invites` and workspace ownership. Returns `{"status":"processed"}`. Matching accounts receive `team_invites_changed`. Never substitute `invite_create`. |
+| `member_role` | `space_id` (or `board:<list_id>`), `person_id`, `role` | Requires `team_capabilities.member_manage`. `{space_id, person_id}`; a space owner gives a member, or a board's guest (`editor` or `viewer`), another role; `member` follows. It never puts anyone in |
+| `member_remove` | `space_id` (or `board:<list_id>`), `person_id` | `{space_id, person_id}`; a space owner takes a member or a board's guest out, or the person leaves; `member` `op: "delete"` follows |
 | `invites_list` | — | the person's pending invites. Board invitations have a `list_id` and the board title in `space_name`. Accept with `invite_accept` to receive a group scoped to one board (`board:<list_id>`) |
 | `invite_accept` | `invite_id` | `{space_id, joined}` |
 | `invite_revoke` | `invite_id` | `{}` (the space's owners) |

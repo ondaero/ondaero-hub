@@ -1,26 +1,35 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The hub itself: the devices, their connections, and what they share (docs/protocol.md).
 //!
-//! Everything a request or a socket changes goes through one lock, held only for plain work (memory and the
-//! database), never across waiting: messages to a socket are queued to that socket's own writer. What waits (the
-//! timer, reminders, asking the first hub's phone) runs in its own task. The HTTP side (`http`) only reads requests
-//! and calls in here, so a dashboard can call the same methods.
+//! What is kept is in the database (`db`); what is only of now (sockets, codes, limits) is in memory, behind one lock
+//! that is held for plain work in memory alone, never across waiting: the compiler refuses a guard held over an
+//! `await` in a request. Messages to a socket are queued to that socket's own writer (`live`).
+//!
+//! The order things are taken in, so that nothing waits in a circle: a database connection (`db()`, one at a time),
+//! then a turn (`turn`, `mesh_turn`), then the lock. A method that gets `db` may take the other two; one that gets
+//! `st` has the lock already and waits for nothing.
+//!
+//! The HTTP side (`http`) only reads requests and calls in here, so a dashboard can call the same methods.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
 
+use crate::db::{Database, Db, OptionalExtension};
 use crate::joining::{Grant, Invite, Join, Status, Tries, Window};
+use crate::live::{Devices, Peer, Turn, Turns};
+use crate::metrics::metrics;
 use crate::pomodoro::{Phase, Pomodoro, Transition};
 use crate::py::{self, Object};
-use crate::store::{Device, Store, now_ms};
+use crate::storage::{Bucket, Kind, S3Config, Storage};
+use crate::store::{Device, now_ms};
 use crate::{PROTOCOL, VERSION, joining, tasks};
 
 pub const KEEPALIVE: Duration = Duration::from_secs(25);
@@ -38,6 +47,8 @@ pub enum EmailChange {
 
 /// What a device may tell the others (the battery is the hub's own business).
 pub const FORWARDED: [&str; 3] = ["note", "call", "mixer"];
+/// How long a device waits its turn when very many want the database at once.
+const PATIENCE: Duration = Duration::from_secs(60);
 pub const SETTINGS_MAX: usize = 32 * 1024;
 /// Finished focus sessions kept for the statistics.
 pub const FOCUS_DAYS: i64 = 60;
@@ -63,6 +74,10 @@ pub struct HubConfig {
     pub fingerprint: String,
     /// Where files and the Android app's builds are kept.
     pub data_dir: Option<PathBuf>,
+    /// The bucket files are kept in; none: the data folder.
+    pub s3: Option<S3Config>,
+    /// The most bytes of files on their way (between devices, offered to people) at once.
+    pub files_total: u64,
     /// The old shared token of protocol 1, while devices still move over.
     pub setup_token: Option<String>,
     /// The first hub's phone (MacroDroid), asked to reject a call when no phone app listens.
@@ -73,18 +88,17 @@ pub struct HubConfig {
     pub cloud: Option<crate::config::Cloud>,
 }
 
-/// What a socket's writer is told to do.
-#[derive(Debug)]
-pub enum Outgoing {
-    Text(String),
-    Close(u16, &'static str),
-}
+pub use crate::live::Outgoing;
 
-pub type Peer = mpsc::UnboundedSender<Outgoing>;
+/// How often the hub does its regular work (`Hub::tidy`).
+const TIDY: Duration = Duration::from_secs(30);
 
 /// Hands an e-mail (to, subject, text) to a private, non-blocking delivery queue: whether it was taken (not that it
 /// was delivered). The text may hold a code: never log it.
 pub type MailSink = dyn Fn(&str, &str, &str) -> bool + Send + Sync;
+
+/// Contact mail can carry one reply address, separate from the SMTP recipient.
+pub type ReplyMailSink = dyn Fn(&str, &str, &str, Option<lettre::Address>) -> bool + Send + Sync;
 
 pub struct LegacyListener {
     pub id: u64,
@@ -110,6 +124,7 @@ pub enum Mesh {
 }
 
 /// What the devices of one mesh share.
+#[derive(Default)]
 pub struct MeshState {
     pub settings: Object,
     pub focus_log: Vec<Value>,
@@ -119,32 +134,34 @@ pub struct MeshState {
 
 impl MeshState {
     /// As kept: the hub's mesh in the kv table (as always), a person's in `person_state`.
-    fn load(store: &Store, mesh: &Mesh) -> MeshState {
-        let get = |key: &str| logged(mesh_get(store, mesh, key));
+    async fn load(db: &mut Db, mesh: &Mesh) -> crate::db::Result<MeshState> {
         let mut settings = default_settings();
-        settings.extend(object(get("settings")));
-        let focus_log = match get("focus_log") {
+        settings.extend(object(mesh_get(db, mesh, "settings").await?));
+        let focus_log = match mesh_get(db, mesh, "focus_log").await? {
             Value::Array(entries) => entries,
             _ => Vec::new(),
         };
-        MeshState {
+        Ok(MeshState {
             settings,
             focus_log,
-            timer: Pomodoro::load(&object(get("timer"))),
+            timer: Pomodoro::load(&object(mesh_get(db, mesh, "timer").await?)),
             timer_task: None,
-        }
+        })
     }
 }
 
-fn mesh_get(store: &Store, mesh: &Mesh, key: &str) -> rusqlite::Result<Value> {
+async fn mesh_get(db: &mut Db, mesh: &Mesh, key: &str) -> crate::db::Result<Value> {
     match mesh {
-        Mesh::Hub => store.get(key),
+        Mesh::Hub => db.get(key).await,
         Mesh::Person(person) => {
-            let text: Option<String> = rusqlite::OptionalExtension::optional(store.connection().query_row(
-                "SELECT value FROM person_state WHERE person_id = ? AND key = ?",
-                [person, key],
-                |row| row.get(0),
-            ))?;
+            let text: Option<String> = db
+                .query_row(
+                    "SELECT value FROM person_state WHERE person_id = ? AND key = ?",
+                    [person.as_str(), key],
+                    |row| row.get(0),
+                )
+                .await
+                .optional()?;
             Ok(text
                 .and_then(|text| serde_json::from_str(&text).ok())
                 .unwrap_or(Value::Null))
@@ -152,46 +169,53 @@ fn mesh_get(store: &Store, mesh: &Mesh, key: &str) -> rusqlite::Result<Value> {
     }
 }
 
-fn mesh_put(store: &Store, mesh: &Mesh, key: &str, value: &Value) -> rusqlite::Result<()> {
+async fn mesh_put(db: &mut Db, mesh: &Mesh, key: &str, value: &Value) -> crate::db::Result<()> {
     match mesh {
-        Mesh::Hub => store.put(key, value),
+        Mesh::Hub => db.put(key, value).await,
         Mesh::Person(person) => {
-            store.connection().execute(
+            db.execute(
                 "INSERT INTO person_state (person_id, key, value) VALUES (?, ?, ?) \
                  ON CONFLICT(person_id, key) DO UPDATE SET value = excluded.value",
-                rusqlite::params![person, key, py::dumps(value, true)],
-            )?;
+                crate::params![person, key, py::dumps(value, true)],
+            )
+            .await?;
             Ok(())
         }
     }
 }
 
 /// When a cloud account's new device first waited for a yes from its devices (`person_state` `recovery_ms`).
-pub fn recovery_since(store: &Store, person: &str) -> rusqlite::Result<Option<i64>> {
-    Ok(mesh_get(store, &Mesh::Person(person.to_string()), "recovery_ms")?.as_i64())
+pub async fn recovery_since(db: &mut Db, person: &str) -> crate::db::Result<Option<i64>> {
+    let kept = mesh_get(db, &Mesh::Person(person.to_string()), "recovery_ms").await?;
+    Ok(kept.as_i64())
 }
 
 /// Starts (`Some`) or ends (`None`) a cloud account's wait for recovery.
-pub fn set_recovery(store: &Store, person: &str, since: Option<i64>) -> rusqlite::Result<()> {
+pub async fn set_recovery(db: &mut Db, person: &str, since: Option<i64>) -> crate::db::Result<()> {
     match since {
-        Some(since) => mesh_put(store, &Mesh::Person(person.to_string()), "recovery_ms", &json!(since)),
+        Some(since) => {
+            let mesh = Mesh::Person(person.to_string());
+            mesh_put(db, &mesh, "recovery_ms", &json!(since)).await
+        }
         None => {
-            store.connection().execute(
+            db.execute(
                 "DELETE FROM person_state WHERE person_id = ? AND key = 'recovery_ms'",
                 [person],
-            )?;
+            )
+            .await?;
             Ok(())
         }
     }
 }
 
 pub struct State {
-    pub store: Store,
-    /// Each mesh's shared state, loaded as it is first needed.
+    /// Each mesh's shared state, loaded as it is first needed (`Hub::mesh_turn`).
     pub meshes: HashMap<Mesh, MeshState>,
     /// Each device's open sockets, by connection.
-    pub sockets: IndexMap<String, IndexMap<u64, Peer>>,
-    pub devices: IndexMap<String, Device>,
+    pub sockets: HashMap<String, IndexMap<u64, Peer>>,
+    pub devices: Devices,
+    /// Devices whose battery or last-seen time is not in the database yet (`Hub::save_devices`).
+    pub unsaved: HashSet<String>,
     /// Devices with an `assistant_chat` request still with the hosted assistant: one at a time each.
     assistant_busy: HashSet<String>,
     pub media: IndexMap<String, Value>,
@@ -204,6 +228,8 @@ pub struct State {
     pub pc_ips: Window,
     pub guest_ips: Window,
     pub guest_total: Window,
+    /// Files offered to other people, per person.
+    pub transfers: Window,
     pub email_ips: Window,
     /// A cloud hub's mailed codes (six digits) and their limits.
     pub mailed: joining::MailedCodes,
@@ -211,7 +237,6 @@ pub struct State {
     pub hub_name: Option<String>,
     /// The host each device last reached the hub at (its socket's `Host`), for the links of its invites.
     pub hosts: HashMap<String, String>,
-    remind_task: Option<AbortHandle>,
     // The first hub's listeners, its devices, and what is replayed to a listener as it comes.
     pub legacy: Vec<LegacyListener>,
     pub legacy_phones: Vec<LegacyListener>,
@@ -224,21 +249,46 @@ pub struct State {
 }
 
 impl State {
-    /// A mesh's shared state, read from the database the first time.
+    /// The devices of a mesh: a person's, or on a self-hosted hub all of them.
+    pub fn devices_in<'a>(&'a self, mesh: &'a Mesh) -> Box<dyn Iterator<Item = &'a Device> + 'a> {
+        match mesh {
+            Mesh::Hub => Box::new(self.devices.values()),
+            Mesh::Person(person) => Box::new(self.devices.of(person)),
+        }
+    }
+
+    /// Notes that a device is here now.
+    pub fn seen(&mut self, device_id: &str) {
+        if let Some(device) = self.devices.get_mut(device_id) {
+            device.last_seen_ms = now_ms();
+            self.unsaved.insert(device_id.to_string());
+        }
+    }
+
+    /// A mesh's shared state, for whoever has its turn.
     pub fn mesh(&mut self, mesh: &Mesh) -> &mut MeshState {
-        let State { store, meshes, .. } = self;
-        meshes
-            .entry(mesh.clone())
-            .or_insert_with(|| MeshState::load(store, mesh))
+        self.meshes.entry(mesh.clone()).or_default()
     }
 }
 
 pub struct Hub {
     pub config: HubConfig,
+    pub database: Database,
+    /// The files; none without a data folder.
+    pub storage: Option<Storage>,
     state: Mutex<State>,
+    turns: Turns,
+    door: tokio::sync::Semaphore,
+    /// Rung when the next reminder may be another one.
+    reminders: Notify,
+    /// Devices were not told something they should have been (`told`).
+    behind: AtomicBool,
+    stopping: AtomicBool,
     ids: AtomicU64,
+    /// Room taken by uploads under way.
+    pub uploads: crate::http::room::Uploads,
     invite_mail: std::sync::OnceLock<Arc<tasks::InviteMailSink>>,
-    mail: std::sync::OnceLock<Arc<MailSink>>,
+    mail: std::sync::OnceLock<Arc<ReplyMailSink>>,
     /// Mails handed to the queue and mails it refused (full, or no mail set up), for the operator.
     pub mails_queued: AtomicU64,
     pub mails_refused: AtomicU64,
@@ -248,14 +298,14 @@ pub struct Hub {
 /// A database error is logged and the work goes on, as far as it can.
 /// A tasks error where only the database can fail (the device sync): as a database error, to be logged. Its
 /// text says nothing of the task.
-pub fn db_error(error: tasks::Error) -> rusqlite::Error {
+pub fn db_error(error: tasks::Error) -> crate::db::Error {
     match error {
         tasks::Error::Db(error) => error,
-        _ => rusqlite::Error::InvalidParameterName("tasks".into()),
+        _ => crate::db::Error::Shape("a task refused what only the database may".into()),
     }
 }
 
-pub fn logged<T: Default>(result: rusqlite::Result<T>) -> T {
+pub fn logged<T: Default>(result: crate::db::Result<T>) -> T {
     result.unwrap_or_else(|error| {
         tracing::error!("database: {error}");
         T::default()
@@ -281,6 +331,11 @@ fn assistant_refusal(message: &Object) -> Option<Value> {
     Some(json!({"t": "assistant_chat_result", "request_id": request_id, "ok": false, "error": error}))
 }
 
+/// A message as sockets get it.
+fn text(message: &Value) -> Outgoing {
+    Outgoing::Text(py::dumps(message, false).into())
+}
+
 fn object(value: Value) -> Object {
     match value {
         Value::Object(object) => object,
@@ -289,36 +344,46 @@ fn object(value: Value) -> Object {
 }
 
 impl Hub {
-    pub fn new(store: Store, config: HubConfig) -> rusqlite::Result<Arc<Hub>> {
-        tasks::backfill_due(store.connection(), &config.clock).map_err(db_error)?;
+    pub async fn new(database: Database, config: HubConfig) -> crate::db::Result<Arc<Hub>> {
+        let storage = match (&config.data_dir, &config.s3) {
+            (Some(data), None) => Some(Storage::new(data.clone(), None)),
+            (Some(data), Some(s3)) => {
+                let bucket = Bucket::new(s3.clone()).map_err(crate::db::Error::Shape)?;
+                Some(Storage::new(data.clone(), Some(bucket)))
+            }
+            (None, _) => None,
+        };
+        let door = tokio::sync::Semaphore::new((database.connections().2 as usize / 2).max(1));
+        let mut db = database.acquire().await?;
+        crate::store::first_person(&mut db).await?;
+        tasks::backfill_due(&mut db, &config.clock).await.map_err(db_error)?;
         let mut meshes = HashMap::new();
         if config.cloud.is_none() {
-            meshes.insert(Mesh::Hub, MeshState::load(&store, &Mesh::Hub));
+            meshes.insert(Mesh::Hub, MeshState::load(&mut db, &Mesh::Hub).await?);
         }
         let disabled: HashSet<String> = if config.cloud.is_some() {
-            let mut query = store
-                .connection()
-                .prepare("SELECT id FROM users WHERE disabled_ms IS NOT NULL")?;
-            query
-                .query_map([], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?
+            db.query_map("SELECT id FROM users WHERE disabled_ms IS NOT NULL", (), |row| {
+                row.get(0)
+            })
+            .await?
+            .into_iter()
+            .collect()
         } else {
             HashSet::new()
         };
-        let devices = store
-            .devices()?
-            .into_iter()
-            .map(|device| (device.id.clone(), device))
-            .collect();
-        let hub_name = match store.get("hub_name")? {
+        let mut devices = Devices::default();
+        for device in db.devices().await? {
+            devices.insert(device);
+        }
+        let hub_name = match db.get("hub_name").await? {
             Value::String(name) if !name.trim().is_empty() => Some(name),
             _ => None,
         };
         let state = State {
-            store,
             meshes,
-            sockets: IndexMap::new(),
+            sockets: HashMap::new(),
             devices,
+            unsaved: HashSet::new(),
             assistant_busy: HashSet::new(),
             media: IndexMap::new(),
             invites: IndexMap::new(),
@@ -329,11 +394,11 @@ impl Hub {
             pc_ips: Window::new(20, 300),
             guest_ips: Window::new(5, 3600),
             guest_total: Window::new(120, 3600),
+            transfers: Window::new(60, 3600),
             email_ips: Window::new(joining::EMAIL_CODES_PER_IP, joining::EMAIL_CODES_SECONDS),
             mailed: joining::MailedCodes::default(),
             hub_name,
             hosts: HashMap::new(),
-            remind_task: None,
             legacy: Vec::new(),
             legacy_phones: Vec::new(),
             legacy_devices: IndexMap::new(),
@@ -344,20 +409,82 @@ impl Hub {
         };
         let hub = Arc::new(Hub {
             config,
+            database,
+            storage,
+            turns: Turns::default(),
+            door,
+            reminders: Notify::new(),
+            behind: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
             state: Mutex::new(state),
             ids: AtomicU64::new(1),
+            uploads: Default::default(),
             invite_mail: std::sync::OnceLock::new(),
             mail: std::sync::OnceLock::new(),
             mails_queued: AtomicU64::new(0),
             mails_refused: AtomicU64::new(0),
             hosted_assistant: Default::default(),
         });
-        hub.first_invite(&mut hub.lock());
+        hub.first_invite(&mut db).await;
         Ok(hub)
     }
 
     pub fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        let from = Instant::now();
+        let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        metrics().lock_wait.observe(from.elapsed());
+        state
+    }
+
+    /// A connection to the database. One at a time (see `db`): what needs it gets it from its caller.
+    pub async fn db(&self) -> crate::db::Result<Db> {
+        self.database.acquire().await
+    }
+
+    /// As `db`, for a device's message: it waits for longer. Its socket is read no further meanwhile, so the device
+    /// waits too; letting it go would only bring it back at once, with more to ask than its message.
+    async fn db_patiently(&self) -> crate::db::Result<Db> {
+        let until = Instant::now() + PATIENCE;
+        loop {
+            match self.db().await {
+                Err(error) if error.is_busy() && Instant::now() < until && !self.stopping() => {}
+                got => return got,
+            }
+        }
+    }
+
+    /// The way in for devices that connect: some at a time, so that thousands that come back at once leave database
+    /// connections to those who are in. `None`: it took too long, or the hub stops.
+    pub async fn way_in(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        tokio::time::timeout(PATIENCE, self.door.acquire()).await.ok()?.ok()
+    }
+
+    /// The turn to change `key` (see `live::Turns`).
+    pub async fn turn(&self, key: &str) -> Turn {
+        self.turns.take(key).await
+    }
+
+    /// The turn to change what a mesh shares, which is in memory from then on.
+    pub async fn mesh_turn(&self, db: &mut Db, mesh: &Mesh) -> crate::db::Result<Turn> {
+        let turn = match mesh {
+            Mesh::Hub => self.turn("mesh").await,
+            Mesh::Person(person) => self.turn(&format!("mesh:{person}")).await,
+        };
+        if !self.lock().meshes.contains_key(mesh) {
+            let loaded = MeshState::load(db, mesh).await?;
+            self.lock().meshes.insert(mesh.clone(), loaded);
+        }
+        Ok(turn)
+    }
+
+    /// What the devices should have been told and were not, as the database did not answer: they are let go once it
+    /// does (`tidy`), connect again and get everything as it is.
+    fn told<T: Default>(&self, result: crate::db::Result<T>) -> T {
+        result.unwrap_or_else(|error| {
+            tracing::error!("database: {error}");
+            self.behind.store(true, Ordering::Relaxed);
+            T::default()
+        })
     }
 
     /// Installs a trusted non-blocking delivery adapter once. Production defaults to disabled.
@@ -371,6 +498,10 @@ impl Hub {
 
     /// Installs the hub's own mail (person invites, sign-in codes) once. Without it there is no sign-in by e-mail.
     pub fn set_mail_sink(&self, sink: Arc<MailSink>) -> bool {
+        self.set_mail_sink_with_reply_to(Arc::new(move |to, subject, text, _| sink(to, subject, text)))
+    }
+
+    pub fn set_mail_sink_with_reply_to(&self, sink: Arc<ReplyMailSink>) -> bool {
         self.mail.set(sink).is_ok()
     }
 
@@ -381,10 +512,50 @@ impl Hub {
 
     /// Hands an e-mail to the queue: whether it was taken.
     pub fn send_mail(&self, to: &str, subject: &str, text: &str) -> bool {
-        let taken = self.mail.get().is_some_and(|mail| mail(to, subject, text));
+        self.send_mail_with_reply_to(to, subject, text, None)
+    }
+
+    pub(crate) fn send_mail_with_reply_to(
+        &self,
+        to: &str,
+        subject: &str,
+        text: &str,
+        reply_to: Option<lettre::Address>,
+    ) -> bool {
+        let taken = self.mail.get().is_some_and(|mail| mail(to, subject, text, reply_to));
         let counter = if taken { &self.mails_queued } else { &self.mails_refused };
         counter.fetch_add(1, Ordering::Relaxed);
         taken
+    }
+
+    async fn mail_invite(
+        &self,
+        db: &mut Db,
+        actor: &tasks::Actor,
+        shared: tasks::Shared<'_>,
+        email: &str,
+        role: &str,
+    ) -> tasks::Result<()> {
+        let app_url = self.cloud().map(|cloud| cloud.app_url.as_str());
+        let queue = self.invite_mail.get().map(|queue| queue.as_ref());
+        tasks::queue_email_invite(db, actor, shared, email, role, app_url, queue).await
+    }
+
+    /// An invitation to a list goes by e-mail too, so it reaches someone with no account yet: on a cloud hub with
+    /// mail, from a person's own device (an API key or an assistant mails nobody).
+    pub async fn mail_board_invite(
+        &self,
+        db: &mut Db,
+        actor: &tasks::Actor,
+        list: &str,
+        email: &str,
+        role: &str,
+    ) -> tasks::Result<()> {
+        if !self.is_cloud() || !self.invite_email_available() || !actor.principal.starts_with("device:") {
+            return Ok(());
+        }
+        self.mail_invite(db, actor, tasks::Shared::List(list), email, role)
+            .await
     }
 
     /// Cloud mode's settings, if the hub runs in it.
@@ -406,27 +577,38 @@ impl Hub {
     }
 
     /// The timer's wake-up and the reminders, as the hub starts.
-    pub fn start(self: &Arc<Self>) {
-        let mut st = self.lock();
+    pub async fn start(self: &Arc<Self>) -> crate::db::Result<()> {
+        let mut db = self.db().await?;
+        let pending = db
+            .query_map("SELECT id FROM pending_file_removal", (), |row| row.get(0))
+            .await?;
+        self.remove_files(pending);
+        // On a new database: from now on, not from when the first reminder is looked for.
+        self.reminded_ms(&mut db).await?;
         if self.is_cloud() {
             // Each person's running timer, so it moves on while none of their devices is connected.
-            let running: Vec<String> = logged((|| {
-                let mut query = st
-                    .store
-                    .connection()
-                    .prepare("SELECT person_id FROM person_state WHERE key = 'timer'")?;
-                query.query_map([], |row| row.get(0))?.collect()
-            })());
-            for person in running {
-                let mesh = Mesh::Person(person);
-                if st.mesh(&mesh).timer.ends_at_ms.is_some() {
-                    self.schedule_timer(&mut st, &mesh);
+            let running: Vec<(String, String)> = db
+                .query_map(
+                    "SELECT person_id, value FROM person_state WHERE key = 'timer'",
+                    (),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .await?;
+            for (person, timer) in running {
+                let kept = serde_json::from_str(&timer).unwrap_or(Value::Null);
+                if Pomodoro::load(&object(kept)).ends_at_ms.is_some() {
+                    let mesh = Mesh::Person(person);
+                    let _turn = self.mesh_turn(&mut db, &mesh).await?;
+                    self.schedule_timer(&mut self.lock(), &mesh);
                 }
             }
         } else {
-            self.schedule_timer(&mut st, &Mesh::Hub);
+            self.schedule_timer(&mut self.lock(), &Mesh::Hub);
         }
-        self.schedule_reminders(&mut st);
+        drop(db);
+        tokio::spawn(Arc::clone(self).remind());
+        tokio::spawn(Arc::clone(self).tidy_often());
+        Ok(())
     }
 
     // Who
@@ -463,15 +645,18 @@ impl Hub {
     }
 
     /// The device a token belongs to.
-    pub fn device_of(&self, st: &State, token: &str) -> Option<Device> {
+    pub async fn device_of(&self, db: &mut Db, token: &str) -> crate::db::Result<Option<Device>> {
         if token.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let device = logged(st.store.device_by_token(token))?;
+        let Some(device) = db.device_by_token(token).await? else {
+            return Ok(None);
+        };
+        let st = self.lock();
         if st.disabled.contains(&device.user_id) {
-            return None;
+            return Ok(None);
         }
-        Some(st.devices.get(&device.id).cloned().unwrap_or(device))
+        Ok(Some(st.devices.get(&device.id).cloned().unwrap_or(device)))
     }
 
     pub fn is_setup(&self, token: &str) -> bool {
@@ -516,22 +701,22 @@ impl Hub {
     /// The setup code of a hub with no devices (the first device's): kept across restarts, good once and for 24
     /// hours from when it was made, and made again when that has passed while the hub still has no devices. `None`
     /// once a device is in.
-    pub fn first_invite(&self, st: &mut State) -> Option<String> {
+    pub async fn first_invite(&self, db: &mut Db) -> Option<String> {
         if self.is_cloud() {
             // A cloud hub is never set up from a device: nobody is its owner.
             return None;
         }
-        if !st.devices.is_empty() {
-            if !logged(st.store.get("first_code")).is_null() {
-                logged(st.store.put("first_code", &Value::Null));
-                logged(st.store.put("first_code_ms", &Value::Null));
+        if !self.lock().devices.is_empty() {
+            if !logged(db.get("first_code").await).is_null() {
+                logged(db.put("first_code", &Value::Null).await);
+                logged(db.put("first_code_ms", &Value::Null).await);
             }
-            st.invites.retain(|_, invite| invite.grant != Grant::Setup);
+            self.lock().invites.retain(|_, invite| invite.grant != Grant::Setup);
             return None;
         }
         let now = now_ms();
-        let made = py::int(Some(&logged(st.store.get("first_code_ms"))));
-        let (code, made) = match (logged(st.store.get("first_code")), made) {
+        let made = py::int(Some(&logged(db.get("first_code_ms").await)));
+        let (code, made) = match (logged(db.get("first_code").await), made) {
             (Value::String(code), Some(made))
                 if !code.is_empty()
                     && made <= now + crate::store::CLOCK_AHEAD_MS
@@ -542,11 +727,12 @@ impl Hub {
             // None yet, run out, or one of a hub from before the 24 hours (when it was made is not known).
             _ => {
                 let code = joining::new_code();
-                logged(st.store.put("first_code", &json!(code)));
-                logged(st.store.put("first_code_ms", &json!(now)));
+                logged(db.put("first_code", &json!(code)).await);
+                logged(db.put("first_code_ms", &json!(now)).await);
                 (code, now)
             }
         };
+        let mut st = self.lock();
         st.invites
             .retain(|kept, invite| invite.grant != Grant::Setup || *kept == code);
         let left = (made + joining::SETUP_CODE_MS - now).clamp(0, joining::SETUP_CODE_MS) as u64;
@@ -563,25 +749,28 @@ impl Hub {
     }
 
     /// The codes that still work. A hub with no devices whose setup code ran out gets a new one.
-    pub fn live_invites(&self, st: &mut State) -> Vec<Invite> {
+    pub async fn live_invites(&self, db: &mut Db) -> Vec<Invite> {
         let now = Instant::now();
-        st.invites.retain(|_, invite| invite.live(now));
-        if st.devices.is_empty() && !st.invites.values().any(|invite| invite.grant == Grant::Setup) {
-            self.first_invite(st);
+        let setup = {
+            let mut st = self.lock();
+            st.invites.retain(|_, invite| invite.live(now));
+            st.devices.is_empty() && !st.invites.values().any(|invite| invite.grant == Grant::Setup)
+        };
+        if setup {
+            self.first_invite(db).await;
         }
-        st.invites.values().cloned().collect()
+        self.lock().invites.values().cloned().collect()
     }
 
     /// The owner devices of a mesh.
     pub fn owners(&self, st: &State, mesh: &Mesh) -> Vec<String> {
-        st.devices
-            .values()
-            .filter(|device| device.is_owner() && self.mesh_of(device) == *mesh)
+        st.devices_in(mesh)
+            .filter(|device| device.is_owner())
             .map(|device| device.id.clone())
             .collect()
     }
 
-    pub fn to_owners(&self, st: &mut State, mesh: &Mesh, message: &Value) -> usize {
+    pub fn to_owners(&self, st: &State, mesh: &Mesh, message: &Value) -> usize {
         self.owners(st, mesh)
             .iter()
             .map(|owner| self.send(st, mesh, message, owner, None, None))
@@ -591,9 +780,7 @@ impl Hub {
     /// The devices of a mesh, as devices list them (the first hub's are the hub's mesh's).
     pub fn device_list(&self, st: &State, mesh: &Mesh) -> Vec<Value> {
         let mut listed: Vec<Value> = st
-            .devices
-            .values()
-            .filter(|device| self.mesh_of(device) == *mesh)
+            .devices_in(mesh)
             .map(|device| device.public(st.sockets.contains_key(&device.id)))
             .collect();
         if *mesh != Mesh::Hub {
@@ -616,9 +803,14 @@ impl Hub {
 
     /// What is playing on the devices of a mesh, by device.
     pub fn media_of(&self, st: &State, mesh: &Mesh) -> Object {
+        if *mesh != Mesh::Hub {
+            return st
+                .devices_in(mesh)
+                .filter_map(|device| Some((device.id.clone(), st.media.get(&device.id)?.clone())))
+                .collect();
+        }
         st.media
             .iter()
-            .filter(|(device_id, _)| self.mesh_of_id(st, device_id) == *mesh)
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect()
     }
@@ -637,10 +829,10 @@ impl Hub {
         sender: Option<&str>,
         command: Option<&str>,
     ) -> usize {
-        let data = py::dumps(message, false);
+        let data = text(message);
         let mut count = 0;
-        for (device_id, peers) in &st.sockets {
-            let Some(device) = st.devices.get(device_id) else {
+        for device in st.devices_in(mesh) {
+            let Some(peers) = st.sockets.get(&device.id) else {
                 continue;
             };
             if !addressed(mesh, &self.mesh_of(device), device, to, sender) {
@@ -651,11 +843,7 @@ impl Hub {
             {
                 continue;
             }
-            for peer in peers.values() {
-                if peer.send(Outgoing::Text(data.clone())).is_ok() {
-                    count += 1;
-                }
-            }
+            count += peers.values().filter(|peer| peer.send(data.clone())).count();
         }
         count
     }
@@ -672,29 +860,33 @@ impl Hub {
 
     /// A device's presence, battery or name changed: the devices of its mesh hear of it.
     pub fn device_changed(&self, st: &State, device_id: &str) {
-        let mesh = self.mesh_of_id(st, device_id);
-        if let Some(listed) = self
-            .device_list(st, &mesh)
-            .into_iter()
-            .find(|item| item["id"] == device_id)
-        {
-            self.send(st, &mesh, &json!({"t": "device", "device": listed}), "all", None, None);
-        }
+        let Some(device) = st.devices.get(device_id) else {
+            return;
+        };
+        let listed = device.public(st.sockets.contains_key(device_id));
+        self.send(
+            st,
+            &self.mesh_of(device),
+            &json!({"t": "device", "device": listed}),
+            "all",
+            None,
+            None,
+        );
     }
 
     // The timer: one for each mesh
 
-    pub fn timer_changed(self: &Arc<Self>, st: &mut State, mesh: &Mesh, transition: Option<Transition>) {
-        let state = st.mesh(mesh);
-        let (dump, now_state) = (state.timer.dump(), state.timer.state(now_ms()));
-        logged(mesh_put(&st.store, mesh, "timer", &dump));
-        let mut message = json!({"t": "timer", "state": now_state});
+    pub async fn timer_changed(self: &Arc<Self>, db: &mut Db, mesh: &Mesh, transition: Option<Transition>) {
+        let dump = self.lock().mesh(mesh).timer.dump();
+        logged(mesh_put(db, mesh, "timer", &dump).await);
+        let mut st = self.lock();
+        let mut message = json!({"t": "timer", "state": st.mesh(mesh).timer.state(now_ms())});
         if let Some((finished, next)) = transition {
             message["finished"] = json!(finished.as_str());
             message["next"] = json!(next.as_str());
         }
-        self.send(st, mesh, &message, "all", None, None);
-        self.schedule_timer(st, mesh);
+        self.send(&st, mesh, &message, "all", None, None);
+        self.schedule_timer(&mut st, mesh);
     }
 
     fn schedule_timer(self: &Arc<Self>, st: &mut State, mesh: &Mesh) {
@@ -705,53 +897,83 @@ impl Hub {
         if let Some(at) = state.timer.ends_at_ms {
             let hub = Arc::clone(self);
             let woken = mesh.clone();
-            state.timer_task = Some(tokio::spawn(async move { hub.timer_wake(woken, at).await }).abort_handle());
+            state.timer_task = Some(
+                tokio::spawn(async move {
+                    sleep_until_ms(at).await;
+                    // On its own: scheduling the next one ends this task, not the change it makes.
+                    tokio::spawn(hub.timer_wake(woken));
+                })
+                .abort_handle(),
+            );
         }
     }
 
-    async fn timer_wake(self: Arc<Self>, mesh: Mesh, at: i64) {
-        sleep_until_ms(at).await;
-        let mut st = self.lock();
-        let state = st.mesh(&mesh);
-        let lasted = state.timer.duration_ms;
-        if let Some(transition) = state.timer.tick(now_ms()) {
-            state.timer_task = None;
-            if transition.0 == Phase::Focus {
-                self.focus_done(&mut st, &mesh, lasted);
+    async fn timer_wake(self: Arc<Self>, mesh: Mesh) {
+        let mut tries = 0;
+        let mut db = loop {
+            match self.db().await {
+                Ok(db) => break db,
+                Err(error) if tries < 60 => {
+                    tries += 1;
+                    tracing::warn!("a timer waits for the database: {error}");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                Err(_) => return,
             }
-            self.timer_changed(&mut st, &mesh, Some(transition));
+        };
+        let Ok(_turn) = self.mesh_turn(&mut db, &mesh).await else {
+            return;
+        };
+        let (lasted, transition) = {
+            let mut st = self.lock();
+            let state = st.mesh(&mesh);
+            (state.timer.duration_ms, state.timer.tick(now_ms()))
+        };
+        if let Some(transition) = transition {
+            if transition.0 == Phase::Focus {
+                self.focus_done(&mut db, &mesh, lasted).await;
+            }
+            self.timer_changed(&mut db, &mesh, Some(transition)).await;
         }
     }
 
     /// A focus session ran to its end: kept for the statistics, and told.
-    pub fn focus_done(&self, st: &mut State, mesh: &Mesh, lasted_ms: i64) {
+    pub async fn focus_done(&self, db: &mut Db, mesh: &Mesh, lasted_ms: i64) {
         let now = now_ms();
         let entry = json!({"end_ms": now, "minutes": py::round(lasted_ms as f64 / 60_000.0).max(1)});
         let since = now - FOCUS_DAYS * 24 * 3600 * 1000;
-        let state = st.mesh(mesh);
-        state.focus_log.retain(|kept| {
-            kept.get("end_ms")
-                .and_then(Value::as_i64)
-                .is_some_and(|end| end >= since)
-        });
-        state.focus_log.push(entry.clone());
-        let log = Value::Array(state.focus_log.clone());
-        logged(mesh_put(&st.store, mesh, "focus_log", &log));
-        self.send(st, mesh, &json!({"t": "focus_log", "entry": entry}), "all", None, None);
+        let log = {
+            let mut st = self.lock();
+            let state = st.mesh(mesh);
+            state.focus_log.retain(|kept| {
+                kept.get("end_ms")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|end| end >= since)
+            });
+            state.focus_log.push(entry.clone());
+            Value::Array(state.focus_log.clone())
+        };
+        logged(mesh_put(db, mesh, "focus_log", &log).await);
+        let told = json!({"t": "focus_log", "entry": entry});
+        self.send(&self.lock(), mesh, &told, "all", None, None);
     }
 
     // Shared settings: each key's last word wins.
 
-    pub fn settings_changed(&self, st: &mut State, mesh: &Mesh, data: &Object) {
-        let mut merged = st.mesh(mesh).settings.clone();
+    pub async fn settings_changed(&self, db: &mut Db, mesh: &Mesh, data: &Object) -> crate::db::Result<()> {
+        let _turn = self.mesh_turn(db, mesh).await?;
+        let mut merged = self.lock().mesh(mesh).settings.clone();
         merged.extend(data.clone());
         let merged = Value::Object(merged);
         if py::dumps(&merged, true).len() > SETTINGS_MAX {
-            return;
+            return Ok(());
         }
-        logged(mesh_put(&st.store, mesh, "settings", &merged));
-        self.send(st, mesh, &json!({"t": "settings", "data": merged}), "all", None, None);
+        mesh_put(db, mesh, "settings", &merged).await?;
+        let mut st = self.lock();
+        let told = json!({"t": "settings", "data": merged});
+        self.send(&st, mesh, &told, "all", None, None);
         st.mesh(mesh).settings = object(merged);
+        Ok(())
     }
 
     // What the hub itself tells: a low battery, a task's reminder.
@@ -814,86 +1036,220 @@ impl Hub {
         }
     }
 
-    pub fn schedule_reminders(self: &Arc<Self>, st: &mut State) {
-        if let Some(task) = st.remind_task.take() {
-            task.abort();
-        }
-        let hub = Arc::clone(self);
-        st.remind_task = Some(tokio::spawn(async move { hub.remind().await }).abort_handle());
+    /// A task changed: the next reminder may be another one.
+    pub fn reminders_changed(&self) {
+        self.reminders.notify_one();
     }
 
     /// Waits for the next reminder (a task's own, else its due time) and sends each as it comes. What came due
     /// while the hub was off is sent as it starts.
     async fn remind(self: Arc<Self>) {
-        let mut last = {
-            let st = self.lock();
-            match py::int(Some(&logged(st.store.get("reminded_ms")))) {
-                Some(last) => last,
-                None => {
-                    let now = now_ms();
-                    logged(st.store.put("reminded_ms", &json!(now)));
-                    now
-                }
-            }
-        };
         loop {
-            let first = {
-                let st = self.lock();
-                logged(tasks::reminders_after(st.store.connection(), last).map_err(db_error))
-                    .first()
-                    .map(|(at, _)| *at)
-            };
-            let Some(at) = first else { return };
-            sleep_until_ms(at).await;
-            let st = self.lock();
-            let now = now_ms();
-            let clock = self.config.clock.clone();
-            for (at, task) in logged(tasks::reminders_after(st.store.connection(), last).map_err(db_error)) {
-                if at > now {
-                    break;
+            match self.next_reminder().await {
+                Ok(None) => self.reminders.notified().await,
+                Ok(Some(at)) => {
+                    tokio::select! {
+                        () = sleep_until_ms(at) => {}
+                        () = self.reminders.notified() => continue,
+                    }
+                    if let Err(error) = self.remind_due().await {
+                        tracing::error!("reminders wait for the database: {error}");
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
                 }
-                let count = self.remind_of(&st, &task);
-                let reminded = tasks::reminded(st.store.connection(), &clock, &task, at, now, count);
-                if let Some(moved) = logged(reminded.map_err(db_error)) {
-                    // A repeating reminder moved on: the devices learn its next time (it is after `now`, so this
-                    // loop finds it next round).
-                    self.send_space(
-                        &st,
-                        &moved.space_id,
-                        &json!({"t": "task", "op": "put", "task": moved.wire()}),
-                    );
+                Err(error) => {
+                    tracing::error!("reminders wait for the database: {error}");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
                 }
             }
-            last = now;
-            logged(st.store.put("reminded_ms", &json!(last)));
         }
+    }
+
+    /// Up to when reminders went out (kv `reminded_ms`): those after it are still to come.
+    async fn reminded_ms(&self, db: &mut Db) -> crate::db::Result<i64> {
+        if let Some(last) = py::int(Some(&db.get("reminded_ms").await?)) {
+            return Ok(last);
+        }
+        let now = now_ms();
+        db.put("reminded_ms", &json!(now)).await?;
+        Ok(now)
+    }
+
+    async fn next_reminder(&self) -> crate::db::Result<Option<i64>> {
+        let mut db = self.db().await?;
+        let last = self.reminded_ms(&mut db).await?;
+        tasks::next_reminder(&mut db, last).await
+    }
+
+    /// Sends what came due. It is noted as sent before it goes out, in one transaction that only one hub at a time
+    /// has: a reminder never goes out twice, whatever stops in between.
+    pub async fn remind_due(&self) -> crate::db::Result<()> {
+        let mut db = self.db().await?;
+        let mut tx = db.begin().await?;
+        tx.exclusive("ondaero-hub-reminders").await?;
+        let last = self.reminded_ms(&mut tx).await?;
+        let now = now_ms();
+        let (upto, due) = tasks::reminders_between(&mut tx, last, now).await?;
+        let (mut notes, mut moved) = (Vec::new(), Vec::new());
+        for (at, task) in due {
+            let (people, first) = self.reminded_people(&mut tx, &task).await?;
+            let devices = self.reached(&people, first);
+            let clock = &self.config.clock;
+            // A repeating reminder moved on: the devices learn its next time.
+            moved.extend(
+                tasks::reminded(&mut tx, clock, &task, at, now, devices)
+                    .await
+                    .map_err(db_error)?,
+            );
+            notes.push((task, people, first));
+        }
+        tx.put("reminded_ms", &json!(upto)).await?;
+        tx.commit().await?;
+        for (task, people, first) in &notes {
+            self.remind_of(task, people, *first);
+        }
+        for task in &moved {
+            let told = json!({"t": "task", "op": "put", "task": task.wire()});
+            self.send_space(&mut db, &task.space_id, &told).await;
+        }
+        Ok(())
+    }
+
+    /// Whom a reminder rings for, and whether the hub's first person (whose the first hub's listeners are) is one.
+    async fn reminded_people(&self, db: &mut Db, task: &tasks::Task) -> crate::db::Result<(Vec<String>, bool)> {
+        let people = tasks::reminded_people(db, task).await.map_err(db_error)?;
+        let listening = !self.lock().legacy.is_empty();
+        let first = listening && people.contains(&db.first_user().await?);
+        Ok((people, first))
+    }
+
+    /// How many sockets and listeners a reminder for them goes to.
+    fn reached(&self, people: &[String], first: bool) -> usize {
+        let st = self.lock();
+        let sockets: usize = people
+            .iter()
+            .flat_map(|person| st.devices.of(person))
+            .filter_map(|device| st.sockets.get(&device.id))
+            .map(IndexMap::len)
+            .sum();
+        sockets + if first { st.legacy.len() } else { 0 }
     }
 
     /// A reminder to the devices of the people it rings for (`tasks::reminded_people`; and the first hub's listeners, if the hub's
     /// first person is one of them): to how many it went.
-    fn remind_of(&self, st: &State, task: &tasks::Task) -> usize {
+    fn remind_of(&self, task: &tasks::Task, people: &[String], first: bool) {
         let title = task.title.as_str();
         let data = json!({"app": "Ondaero", "title": "Reminder", "text": title, "code": "reminder",
                           "args": {"title": title, "task_id": task.id}});
-        let users = logged(tasks::reminded_people(st.store.connection(), task).map_err(db_error));
-        let mut count = self.send_users(
-            st,
-            &users,
-            &json!({"t": "event", "from": "hub", "kind": "note", "data": data}),
-        );
-        let first = logged(st.store.first_user());
-        if users.contains(&first) {
+        let st = self.lock();
+        let told = json!({"t": "event", "from": "hub", "kind": "note", "data": data});
+        self.send_users(&st, people, &told);
+        metrics().reminders.fetch_add(1, Ordering::Relaxed);
+        if first {
             let line = format!(
                 "/note?{}",
                 py::urlencode([("app", "Ondaero"), ("title", "Reminder"), ("text", title)])
             );
             for listener in &st.legacy {
-                if listener.queue.try_send(Some(line.clone())).is_ok() {
-                    count += 1;
+                let _ = listener.queue.try_send(Some(line.clone()));
+            }
+        }
+    }
+
+    // Cleaning, and what is written now and then
+
+    async fn tidy_often(self: Arc<Self>) {
+        let mut every = tokio::time::interval(TIDY);
+        let mut round: u32 = 0;
+        every.tick().await;
+        loop {
+            every.tick().await;
+            if let Err(error) = self.tidy().await {
+                tracing::warn!("the regular work waits for the database: {error}");
+            }
+            // Every ten minutes or so.
+            if round.is_multiple_of(20) {
+                let forgotten = async { tasks::forget_old(&mut self.db().await?).await.map_err(db_error) };
+                if let Err(error) = forgotten.await {
+                    tracing::warn!("old rows wait for the database: {error}");
+                }
+            }
+            round = round.wrapping_add(1);
+        }
+    }
+
+    /// What the hub does every half a minute: keeps the devices' battery and when they were last seen, lets go of those
+    /// that missed something while the database did not answer, forgets the shared state of people who are away.
+    pub async fn tidy(&self) -> crate::db::Result<()> {
+        let mut db = self.db().await?;
+        self.save_devices(&mut db).await?;
+        db.query_row("SELECT 1", (), |_| Ok(())).await?;
+        if self.behind.swap(false, Ordering::Relaxed) {
+            tracing::warn!("devices missed something while the database was away: they connect again");
+            self.close_all(1012, "resync");
+        }
+        let away: Vec<String> = {
+            let st = self.lock();
+            let here = |person: &String| st.devices.of(person).any(|device| st.sockets.contains_key(&device.id));
+            st.meshes
+                .iter()
+                .filter_map(|(mesh, state)| match mesh {
+                    Mesh::Person(person) if state.timer.ends_at_ms.is_none() && !here(person) => Some(person.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        for person in away {
+            if let Some(_turn) = self.turns.try_take(&format!("mesh:{person}")) {
+                let mut st = self.lock();
+                let mesh = Mesh::Person(person);
+                if st.mesh(&mesh).timer.ends_at_ms.is_none() {
+                    st.meshes.remove(&mesh);
                 }
             }
         }
-        count
+        Ok(())
+    }
+
+    /// Writes the battery and last-seen times that changed since the last time.
+    pub async fn save_devices(&self, db: &mut Db) -> crate::db::Result<()> {
+        let mut unsaved: Vec<String> = std::mem::take(&mut self.lock().unsaved).into_iter().collect();
+        // Always in the same order: two that write at once never wait for each other in a circle.
+        unsaved.sort();
+        for part in unsaved.chunks(200) {
+            let saved = async {
+                let mut tx = db.begin().await?;
+                for id in part {
+                    let Some(device) = self.lock().devices.get(id).cloned() else {
+                        continue;
+                    };
+                    tx.save_device(&device).await?;
+                }
+                tx.commit().await
+            }
+            .await;
+            if let Err(error) = saved {
+                self.lock().unsaved.extend(unsaved);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Closes every socket.
+    fn close_all(&self, code: u16, reason: &'static str) {
+        let st = self.lock();
+        for peer in st.sockets.values().flat_map(|peers| peers.values()) {
+            peer.send(Outgoing::Close(code, reason));
+        }
+    }
+
+    /// Lets one device go: it connects again and gets everything as it is.
+    fn close_device(&self, device_id: &str, code: u16, reason: &'static str) {
+        let st = self.lock();
+        for peer in st.sockets.get(device_id).into_iter().flat_map(|peers| peers.values()) {
+            peer.send(Outgoing::Close(code, reason));
+        }
     }
 
     // What a device says over its socket
@@ -971,168 +1327,192 @@ impl Hub {
     }
 
     pub async fn received(self: &Arc<Self>, device_id: &str, message: Object) {
+        metrics().received.fetch_add(1, Ordering::Relaxed);
         let Some(Value::String(kind)) = message.get("t") else {
             return;
         };
         if kind == "assistant_chat" && self.ask_hosted_assistant(device_id, &message) {
             return;
         }
-        // Asking the first hub's phone waits on the network: done outside the lock.
-        let ask_phone = {
-            let mut st = self.lock();
-            let Some(device) = st.devices.get(device_id).cloned() else {
-                return;
-            };
-            let mesh = self.mesh_of(&device);
-            match kind.as_str() {
-                "event" => {
-                    let data = match message.get("data") {
-                        Some(Value::Object(data)) => data.clone(),
-                        Some(data) if py::truthy(data) => return,
-                        _ => Object::new(),
-                    };
-                    self.event(&mut st, &device, &py::text_of(&message, "kind", ""), &data);
-                    None
-                }
-                "settings" => {
-                    if let Some(Value::Object(data)) = message.get("data") {
-                        self.settings_changed(&mut st, &mesh, data);
-                    }
-                    None
-                }
-                "hello" => {
-                    // What the device is and which commands it runs (devices show them; others are not sent to it).
-                    let platform = py::text_of(&message, "platform", "");
-                    let app_version = py::text_of(&message, "app_version", "");
-                    if self.is_cloud()
-                        && let Some(zone) = message.get("tz").and_then(Value::as_str)
-                        && tasks::valid_time_zone(zone)
-                    {
-                        logged(tasks::set_time_zone(st.store.connection(), &device.user_id, zone).map_err(db_error));
-                    }
-                    let State { store, devices, .. } = &mut *st;
-                    if let Some(kept) = devices.get_mut(device_id) {
-                        logged(store.describe(kept, &platform, &app_version));
-                        if let Some(Value::Array(accepts)) = message.get("accepts") {
-                            kept.accepts = Some(
-                                accepts
-                                    .iter()
-                                    .take(50)
-                                    .map(|name| py::cut(&py::text(name), 20))
-                                    .collect(),
-                            );
-                        }
-                    }
-                    self.device_changed(&st, device_id);
-                    None
-                }
-                "command" => self.command(&mut st, &device, &message),
-                "media" => {
-                    let data = match message.get("data") {
-                        Some(Value::Object(data)) if py::truthy_of(data, "title") => {
-                            let mut data = data.clone();
-                            let at = py::int_or(&data, "at_ms", now_ms());
-                            data.insert("at_ms".into(), json!(at));
-                            let data = Value::Object(data);
-                            st.media.insert(device.id.clone(), data.clone());
-                            data
-                        }
-                        _ => {
-                            st.media.shift_remove(&device.id);
-                            Value::Null
-                        }
-                    };
-                    let told = json!({"t": "media", "device": device.id, "data": data});
-                    self.send(&st, &mesh, &told, "others", Some(&device.id), None);
-                    None
-                }
-                "timer" => {
-                    let args = match message.get("args") {
-                        Some(Value::Object(args)) => args.clone(),
-                        _ => Object::new(),
-                    };
-                    let action = py::text_of(&message, "action", "");
-                    let transition = st.mesh(&mesh).timer.apply(&action, &args, now_ms());
-                    self.timer_changed(&mut st, &mesh, transition);
-                    None
-                }
-                "task" => {
-                    self.task(&mut st, &device, &message);
-                    None
-                }
-                "assistant_chat" => {
-                    // Not the person the hosted assistant is set up for (or none is): refused, and nothing kept.
-                    if let Some(refusal) = assistant_refusal(&message) {
-                        self.send_device(&st, &device.id, &refusal);
-                    }
-                    None
-                }
-                "team" => {
-                    self.team(&st, &device, &message);
-                    None
-                }
-                "profile" => {
-                    self.profile(&mut st, &device, &message);
-                    None
-                }
-                "comment" => {
-                    self.comment(&st, &device, &message);
-                    None
-                }
-                "comments" => {
-                    let task_id = py::text_of(&message, "task_id", "");
-                    let items = tasks::comments_of(st.store.connection(), &device.user_id, &task_id);
-                    let reply = match logged(items.map_err(db_error)) {
-                        Some(items) => json!({"t": "comments", "task_id": task_id, "items": items}),
-                        None => json!({"t": "comments", "task_id": task_id, "items": [], "error": "not_found"}),
-                    };
-                    self.send_device(&st, device_id, &reply);
-                    None
-                }
-                "list" => {
-                    let put = match message.get("list") {
-                        Some(Value::Object(list)) => list.clone(),
-                        _ => Object::new(),
-                    };
-                    match message.get("op").and_then(Value::as_str) {
-                        Some("put") => {
-                            let kept = tasks::device_list_put(st.store.connection(), &device.user_id, &put);
-                            if let Some(list) = logged(kept.map_err(db_error)) {
-                                self.list_put(&st, &list);
-                            }
-                        }
-                        Some("delete") => self.device_list_delete(&mut st, &device, &message),
-                        _ => {}
-                    }
-                    None
-                }
-                "rename" => {
-                    let name = py::clean(&py::text_of(&message, "name", ""), 40);
-                    if !name.is_empty() {
-                        logged(st.store.rename_device(device_id, &name));
-                        if let Some(kept) = st.devices.get_mut(device_id) {
-                            kept.name = name;
-                        }
-                    }
-                    self.device_changed(&st, device_id);
-                    None
-                }
-                _ => None,
-            }
+        let Some(device) = self.lock().devices.get(device_id).cloned() else {
+            return;
         };
-        if let Some((name, sent)) = ask_phone {
-            let reached = self.tell_phone().await;
-            let mut st = self.lock();
-            if name == "reject" {
-                let mesh = self.mesh_of_id(&st, device_id);
-                self.call_ended(&mut st, &mesh);
+        let mesh = self.mesh_of(&device);
+        match kind.as_str() {
+            // What only passes through memory.
+            "command" => {
+                let ask_phone = self.command(&mut self.lock(), &device, &message);
+                // Asking the first hub's phone waits on the network.
+                if let Some((name, sent)) = ask_phone {
+                    let reached = self.tell_phone().await;
+                    if name == "reject" {
+                        self.call_ended(&mut self.lock(), &mesh);
+                    }
+                    tracing::info!("a device asks {name} ({} sent)", sent + usize::from(reached));
+                }
             }
-            tracing::info!("{} asks {name} ({} sent)", device_id, sent + usize::from(reached));
+            "media" => {
+                let mut st = self.lock();
+                let data = match message.get("data") {
+                    Some(Value::Object(data)) if py::truthy_of(data, "title") => {
+                        let mut data = data.clone();
+                        let at = py::int_or(&data, "at_ms", now_ms());
+                        data.insert("at_ms".into(), json!(at));
+                        let data = Value::Object(data);
+                        st.media.insert(device.id.clone(), data.clone());
+                        data
+                    }
+                    _ => {
+                        st.media.shift_remove(&device.id);
+                        Value::Null
+                    }
+                };
+                let told = json!({"t": "media", "device": device.id, "data": data});
+                self.send(&st, &mesh, &told, "others", Some(&device.id), None);
+            }
+            "assistant_chat" => {
+                // Not the person the hosted assistant is set up for (or none is): refused, and nothing kept.
+                if let Some(refusal) = assistant_refusal(&message) {
+                    self.send_device(&self.lock(), &device.id, &refusal);
+                }
+            }
+            kind => {
+                if let Err(error) = self.received_to_keep(kind, &device, &mesh, &message).await {
+                    // It was not kept: the device connects again, sees that, and sends it again.
+                    tracing::error!("database: {error}");
+                    self.close_device(device_id, 1013, "try again");
+                }
+            }
         }
     }
 
+    /// The messages that read or change the database.
+    async fn received_to_keep(
+        self: &Arc<Self>,
+        kind: &str,
+        device: &Device,
+        mesh: &Mesh,
+        message: &Object,
+    ) -> crate::db::Result<()> {
+        let mut db = self.db_patiently().await?;
+        let db = &mut db;
+        match kind {
+            "event" => {
+                let data = match message.get("data") {
+                    Some(Value::Object(data)) => data.clone(),
+                    Some(data) if py::truthy(data) => return Ok(()),
+                    _ => Object::new(),
+                };
+                let kind = py::text_of(message, "kind", "");
+                if kind == "battery" {
+                    // Its news depend on the shared settings.
+                    let _turn = self.mesh_turn(db, mesh).await?;
+                    self.event(&mut self.lock(), device, &kind, &data);
+                } else {
+                    self.event(&mut self.lock(), device, &kind, &data);
+                }
+            }
+            "settings" => {
+                if let Some(Value::Object(data)) = message.get("data") {
+                    self.settings_changed(db, mesh, data).await?;
+                }
+            }
+            "hello" => {
+                // What the device is and which commands it runs (devices show them; others are not sent to it).
+                let platform = py::clean(&py::text_of(message, "platform", ""), 60);
+                let app_version = py::clean(&py::text_of(message, "app_version", ""), 20);
+                if self.is_cloud()
+                    && let Some(zone) = message.get("tz").and_then(Value::as_str)
+                    && tasks::valid_time_zone(zone)
+                {
+                    tasks::set_time_zone(db, &device.user_id, zone)
+                        .await
+                        .map_err(db_error)?;
+                }
+                if (&platform, &app_version) != (&device.platform, &device.app_version) {
+                    db.describe(&device.id, &platform, &app_version).await?;
+                }
+                // One signed in before it said so: known again the next time.
+                db.note_install(device, &py::text_of(message, "install", "")).await?;
+                let mut st = self.lock();
+                if let Some(kept) = st.devices.get_mut(&device.id) {
+                    (kept.platform, kept.app_version) = (platform, app_version);
+                    if let Some(Value::Array(accepts)) = message.get("accepts") {
+                        kept.accepts = Some(
+                            accepts
+                                .iter()
+                                .take(50)
+                                .map(|name| py::cut(&py::text(name), 20))
+                                .collect(),
+                        );
+                    }
+                }
+                self.device_changed(&st, &device.id);
+            }
+            "timer" => {
+                let args = match message.get("args") {
+                    Some(Value::Object(args)) => args.clone(),
+                    _ => Object::new(),
+                };
+                let action = py::text_of(message, "action", "");
+                let _turn = self.mesh_turn(db, mesh).await?;
+                let transition = self.lock().mesh(mesh).timer.apply(&action, &args, now_ms());
+                self.timer_changed(db, mesh, transition).await;
+            }
+            "task" => self.task(db, device, message).await?,
+            "team" => {
+                self.team(db, device, message).await;
+                if matches!(
+                    message.get("op").and_then(Value::as_str),
+                    Some("space_delete" | "member_remove")
+                ) {
+                    self.reminders_changed();
+                }
+            }
+            "profile" => self.profile(db, device, message).await,
+            "comment" => self.comment(db, device, message).await?,
+            "comments" => {
+                let task_id = py::text_of(message, "task_id", "");
+                let items = tasks::comments_of(db, &device.user_id, &task_id).await;
+                let reply = match items.map_err(db_error)? {
+                    Some(items) => json!({"t": "comments", "task_id": task_id, "items": items}),
+                    None => json!({"t": "comments", "task_id": task_id, "items": [], "error": "not_found"}),
+                };
+                self.send_device(&self.lock(), &device.id, &reply);
+            }
+            "list" => {
+                let put = match message.get("list") {
+                    Some(Value::Object(list)) => list.clone(),
+                    _ => Object::new(),
+                };
+                match message.get("op").and_then(Value::as_str) {
+                    Some("put") => {
+                        let kept = tasks::device_list_put(db, &device.user_id, &put).await;
+                        if let Some(list) = kept.map_err(db_error)? {
+                            self.list_put(db, &list).await;
+                        }
+                    }
+                    Some("delete") => self.device_list_delete(db, device, message).await,
+                    _ => {}
+                }
+            }
+            "rename" => {
+                let name = py::clean(&py::text_of(message, "name", ""), 40);
+                if !name.is_empty() {
+                    db.rename_device(&device.id, &name).await?;
+                    if let Some(kept) = self.lock().devices.get_mut(&device.id) {
+                        kept.name = name;
+                    }
+                }
+                self.device_changed(&self.lock(), &device.id);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// A command from `device` to others; `Some((name, sent))` when the first hub's phone is still to be asked.
-    fn team(&self, st: &State, device: &Device, message: &Object) {
+    async fn team(self: &Arc<Self>, db: &mut Db, device: &Device, message: &Object) {
         let Some(request_id) = message
             .get("request_id")
             .and_then(Value::as_str)
@@ -1142,7 +1522,6 @@ impl Hub {
         };
         let op = message.get("op").and_then(Value::as_str).unwrap_or("");
         let actor = tasks::device_actor(&device.user_id);
-        let db = st.store.connection();
         let field = |key| {
             message
                 .get(key)
@@ -1150,108 +1529,182 @@ impl Hub {
                 .filter(|id| !id.is_empty() && id.len() <= 400)
                 .ok_or_else(|| tasks::invalid(key, "a non-empty string is needed"))
         };
-        let result: tasks::Result<Value> = (|| match op {
-            "plan_list" => {
-                let plan: Vec<Value> = tasks::personal_plan(db, &actor)?
-                    .into_iter()
-                    .map(|(task_id, day)| json!({"task_id":task_id,"day":day}))
-                    .collect();
-                Ok(json!(plan))
-            }
-            "plan_set" => {
-                let task_id = field("task_id")?;
-                let day = match message.get("day") {
-                    Some(Value::Null) => None,
-                    Some(Value::String(day)) => Some(day.as_str()),
-                    _ => return Err(tasks::invalid("day", "provide a date or null")),
-                };
-                tasks::set_personal_plan(db, &actor, task_id, day)?;
-                self.send_users(
-                    st,
-                    std::slice::from_ref(&actor.user_id),
-                    &json!({"t":"team_plan_changed","task_id":task_id,"day":day}),
-                );
-                Ok(json!({"task_id":task_id,"day":day}))
-            }
+        let result: tasks::Result<Value> = async {
+            match op {
+                "plan_list" => {
+                    let plan: Vec<Value> = tasks::personal_plan(db, &actor)
+                        .await?
+                        .into_iter()
+                        .map(|(task_id, day)| json!({"task_id":task_id,"day":day}))
+                        .collect();
+                    Ok(json!(plan))
+                }
+                "layout_set" => {
+                    let event = tasks::set_layout(db, &actor, field("list_id")?, field("layout")?).await?;
+                    self.send_users(&self.lock(), std::slice::from_ref(&actor.user_id), &event);
+                    Ok(event)
+                }
+                "plan_set" => {
+                    let task_id = field("task_id")?;
+                    let day = match message.get("day") {
+                        Some(Value::Null) => None,
+                        Some(Value::String(day)) => Some(day.as_str()),
+                        _ => return Err(tasks::invalid("day", "provide a date or null")),
+                    };
+                    tasks::set_personal_plan(db, &actor, task_id, day).await?;
+                    self.send_users(
+                        &self.lock(),
+                        std::slice::from_ref(&actor.user_id),
+                        &json!({"t":"team_plan_changed","task_id":task_id,"day":day}),
+                    );
+                    Ok(json!({"task_id":task_id,"day":day}))
+                }
 
-            "space_create" => {
-                let (space, list) = tasks::create_space(db, &actor, field("name")?)?;
-                self.member_put(st, &space, &actor.user_id, true);
-                Ok(json!({"space_id": space, "list": list.wire()}))
-            }
-            "invite_email" => {
-                tasks::queue_email_invite(
-                    db,
-                    &actor,
-                    field("space_id")?,
-                    field("email")?,
-                    field("role")?,
-                    self.invite_mail.get().map(|queue| queue.as_ref()),
-                )?;
-                Ok(json!({"status":"queued"}))
-            }
-            "invite_email_claim" => {
-                let (space, joined) = tasks::claim_email_invite(db, &actor, field("code")?)?;
-                if joined {
-                    self.member_put(st, &space, &actor.user_id, true);
+                "space_preview" => tasks::space_preview(db, &actor, field("space_id")?).await,
+                "space_rename" => {
+                    let space = field("space_id")?;
+                    let name = tasks::rename_space(db, &actor, space, field("name")?).await?;
+                    for person in tasks::members(db, space).await? {
+                        if let Some(member) = tasks::member_wire(db, space, &person).await? {
+                            self.send_users(
+                                &self.lock(),
+                                &[person],
+                                &json!({"t":"space","op":"put","space":{"id":space,"name":name,"role":member["role"]}}),
+                            );
+                        }
+                    }
+                    Ok(json!({"space_id":space}))
                 }
-                Ok(json!({"space_id":space,"joined":joined}))
-            }
+                "space_delete" => {
+                    let space = field("space_id")?;
+                    let removed = tasks::delete_space(db, &actor, space, field("name")?, field("revision")?).await?;
+                    let owners: Vec<_> = removed
+                        .recipients
+                        .iter()
+                        .filter(|(_, scope)| scope == space)
+                        .map(|(p, _)| p.clone())
+                        .collect();
+                    for list in &removed.lists {
+                        self.notify_removed_list(&self.lock(), list, &owners);
+                        self.remove_files(list.attachments.clone());
+                    }
+                    for (person, scope) in removed.recipients {
+                        if scope != space {
+                            continue;
+                        }
+                        self.send_users(
+                            &self.lock(),
+                            std::slice::from_ref(&person),
+                            &json!({"t":"member","op":"delete","space_id":scope,"person_id":person}),
+                        );
+                    }
+                    self.transfers_check(db).await;
+                    Ok(json!({"space_id":space}))
+                }
+                "space_create" => {
+                    let mut caller = tasks::device_actor(&device.user_id);
+                    caller.principal = format!("device:{}", device.id);
+                    let (space, list, replayed) =
+                        tasks::create_space_once(db, &caller, field("name")?, Some(request_id)).await?;
+                    if !replayed {
+                        self.member_put(db, &space, &actor.user_id, true).await;
+                    }
+                    Ok(json!({"space_id": space, "list": list.wire()}))
+                }
+                "invite_email" => {
+                    let space = tasks::Shared::Space(field("space_id")?);
+                    self.mail_invite(db, &actor, space, field("email")?, field("role")?)
+                        .await?;
+                    Ok(json!({"status":"queued"}))
+                }
+                "invite_email_claim" => {
+                    let (space, joined) = tasks::claim_email_invite(db, &actor, field("code")?).await?;
+                    if joined {
+                        self.member_put(db, &space, &actor.user_id, true).await;
+                    }
+                    Ok(json!({"space_id":space,"joined":joined}))
+                }
 
-            "board_invite_create" => {
-                if let Some(user) = tasks::board_invite(
-                    db,
-                    &actor,
-                    field("list_id")?,
-                    message.get("person_id").and_then(Value::as_str),
-                    message.get("email").and_then(Value::as_str),
-                    field("role")?,
-                )? {
-                    self.send_users(st, &[user], &json!({"t":"team_invites_changed"}));
+                "board_invite_create" => {
+                    if let Some(user) = tasks::board_invite(
+                        db,
+                        &actor,
+                        field("list_id")?,
+                        message.get("person_id").and_then(Value::as_str),
+                        message.get("email").and_then(Value::as_str),
+                        field("role")?,
+                    )
+                    .await?
+                    {
+                        self.send_users(&self.lock(), &[user], &json!({"t":"team_invites_changed"}));
+                    }
+                    if let Some(email) = message.get("email").and_then(Value::as_str) {
+                        self.mail_board_invite(db, &actor, field("list_id")?, email, field("role")?)
+                            .await?;
+                    }
+                    Ok(json!({"status":"processed"}))
                 }
-                Ok(json!({"status":"processed"}))
-            }
-            "invite_create" => {
-                let person = field("person_id")?;
-                let invite = tasks::create_space_invite(db, &actor, field("space_id")?, person, field("role")?)?;
-                self.send_users(st, &[person.to_string()], &json!({"t":"team_invites_changed"}));
-                Ok(invite)
-            }
-            "invites_list" => Ok(json!(tasks::space_invites(db, &actor)?)),
-            "invite_accept" => {
-                let (space, joined) = tasks::accept_space_invite(db, &actor, field("invite_id")?)?;
-                if joined {
-                    self.member_put(st, &space, &actor.user_id, true);
+                "invite_create" => {
+                    let person = field("person_id")?;
+                    let invite =
+                        tasks::create_space_invite(db, &actor, field("space_id")?, person, field("role")?).await?;
+                    self.send_users(
+                        &self.lock(),
+                        &[person.to_string()],
+                        &json!({"t":"team_invites_changed"}),
+                    );
+                    Ok(invite)
                 }
-                self.send_users(
-                    st,
-                    std::slice::from_ref(&actor.user_id),
-                    &json!({"t":"team_invites_changed"}),
-                );
-                Ok(json!({"space_id": space, "joined": joined}))
+                "member_role" => {
+                    let (space, person) = (field("space_id")?, field("person_id")?);
+                    tasks::change_role(db, &actor, space, person, field("role")?).await?;
+                    self.member_put(db, space, person, false).await;
+                    Ok(json!({"space_id":space,"person_id":person}))
+                }
+                "member_remove" => {
+                    let (space, person) = (field("space_id")?, field("person_id")?);
+                    let changed = tasks::remove_member(db, &actor, space, person).await?;
+                    self.member_gone(db, space, person, &changed).await;
+                    Ok(json!({"space_id":space,"person_id":person}))
+                }
+                "invites_list" => Ok(json!(tasks::space_invites(db, &actor).await?)),
+                "invite_accept" => {
+                    let (space, joined) = tasks::accept_space_invite(db, &actor, field("invite_id")?).await?;
+                    if joined {
+                        self.member_put(db, &space, &actor.user_id, true).await;
+                    }
+                    self.send_users(
+                        &self.lock(),
+                        std::slice::from_ref(&actor.user_id),
+                        &json!({"t":"team_invites_changed"}),
+                    );
+                    Ok(json!({"space_id": space, "joined": joined}))
+                }
+                "invite_revoke" => {
+                    tasks::revoke_space_invite(db, &actor, field("invite_id")?).await?;
+                    Ok(json!({}))
+                }
+                "person_invite_create" if self.is_cloud() => {
+                    // People join a cloud hub by signing up; they share through workspace invitations.
+                    Err(tasks::Error::Forbidden("people sign up themselves".into()))
+                }
+                "person_invite_create" => self.person_invite(db, device, &actor, message).await,
+                "person_invites_list" => Ok(json!(tasks::person_invites(db, &actor, self.hub_owner(device)).await?)),
+                "person_invite_revoke" => {
+                    tasks::revoke_person_invite(db, &actor, self.hub_owner(device), field("invite_id")?).await?;
+                    Ok(json!({}))
+                }
+                _ => Err(tasks::invalid("op", "unsupported team operation")),
             }
-            "invite_revoke" => {
-                tasks::revoke_space_invite(db, &actor, field("invite_id")?)?;
-                Ok(json!({}))
-            }
-            "person_invite_create" if self.is_cloud() => {
-                // People join a cloud hub by signing up; they share through workspace invitations.
-                Err(tasks::Error::Forbidden("people sign up themselves".into()))
-            }
-            "person_invite_create" => self.person_invite(st, device, &actor, message),
-            "person_invites_list" => Ok(json!(tasks::person_invites(db, &actor, self.hub_owner(device))?)),
-            "person_invite_revoke" => {
-                tasks::revoke_person_invite(db, &actor, self.hub_owner(device), field("invite_id")?)?;
-                Ok(json!({}))
-            }
-            _ => Err(tasks::invalid("op", "unsupported team operation")),
-        })();
+        }
+        .await;
         let reply = match result {
             Ok(result) => json!({"t":"team_result","request_id":request_id,"op":op,"ok":true,"result":result}),
             Err(error) => {
                 let code = match error {
                     tasks::Error::NotFound(_) => "not_found",
                     tasks::Error::Scope | tasks::Error::Forbidden(_) => "forbidden",
+                    tasks::Error::KeyReused => "invalid",
                     tasks::Error::EmailTaken => "email_taken",
                     tasks::Error::Invalid { field, .. } => match field.as_str() {
                         "mail_unavailable" => "mail_unavailable",
@@ -1264,30 +1717,30 @@ impl Hub {
                 json!({"t":"team_result","request_id":request_id,"op":op,"ok":false,"error":code})
             }
         };
-        self.send_device(st, &device.id, &reply);
+        self.send_device(&self.lock(), &device.id, &reply);
     }
 
     /// `person_invite_create`: an invitation of someone new, `{id, code, link, expires_ms, emailed}`. The code is
     /// kept only as the hash of the proof it makes, and goes only to the asking device (and to the invitee's
     /// e-mail, if given and mail is set up).
-    fn person_invite(
+    async fn person_invite(
         &self,
-        st: &State,
+        db: &mut Db,
         device: &Device,
         actor: &tasks::Actor,
         message: &Object,
     ) -> tasks::Result<Value> {
-        let db = st.store.connection();
-        let new = tasks::new_person(db, actor, self.hub_owner(device), message)?;
+        let new = tasks::new_person(db, actor, self.hub_owner(device), message).await?;
         let code = joining::new_code();
         let proof = joining::proof(&code, &self.config.fingerprint);
-        let mut made = tasks::add_person_invite(db, actor, &new, &crate::store::digest(&proof))?;
-        let (shown, link) = (joining::shown(&code), self.join_link(st, &device.id, &code));
+        let mut made = tasks::add_person_invite(db, actor, &new, &crate::store::digest(&proof)).await?;
+        let (shown, link) = (joining::shown(&code), self.join_link(&self.lock(), &device.id, &code));
         let emailed = match &new.email {
             Some(email) if self.mail_available() => {
-                let inviter = one_line(&tasks::user_name(db, &actor.user_id)?.unwrap_or_default());
-                let lang = tasks::person_lang(db, &actor.user_id)?.unwrap_or_default();
-                let mail = crate::letter::person_invite(lang, &inviter, &one_line(&self.name(st)), &shown, &link);
+                let inviter = one_line(&tasks::user_name(db, &actor.user_id).await?.unwrap_or_default());
+                let lang = tasks::person_lang(db, &actor.user_id).await?.unwrap_or_default();
+                let mail =
+                    crate::letter::person_invite(lang, &inviter, &one_line(&self.name(&self.lock())), &shown, &link);
                 let sent = self.send_mail(email, &mail.subject, &mail.text);
                 if !sent {
                     tracing::warn!("a person invite e-mail could not be queued");
@@ -1326,22 +1779,24 @@ impl Hub {
     }
 
     /// `{"t":"profile"}`: the device's person changes their own name or e-mail; answered with `profile_result`.
-    fn profile(&self, st: &mut State, device: &Device, message: &Object) {
+    async fn profile(&self, db: &mut Db, device: &Device, message: &Object) {
         let text = |key: &str| match message.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(text)) => Ok(Some(text.as_str())),
             Some(_) => Err(tasks::invalid(key, "a string")),
         };
         let mut pending = false;
-        let result = text("name").and_then(|name| {
-            let email = text("email")?;
+        let person = device.user_id.as_str();
+        let result = async {
+            let (name, email) = (text("name")?, text("email")?);
             if self.is_cloud() {
-                let change = self.email_change(st, &device.user_id, email, text("email_code")?)?;
+                let change = self.email_change(db, person, email, text("email_code")?).await?;
                 pending = change == EmailChange::Pending;
-                return tasks::set_profile(st.store.connection(), &device.user_id, name, None);
+                return tasks::set_profile(db, person, name, None).await;
             }
-            tasks::set_profile(st.store.connection(), &device.user_id, name, email)
-        });
+            tasks::set_profile(db, person, name, email).await
+        }
+        .await;
         let changed = result.is_ok();
         let mut reply = match result {
             Ok(me) => json!({"t": "profile_result", "ok": true, "me": me}),
@@ -1365,10 +1820,10 @@ impl Hub {
         if let Some(request_id) = message.get("request_id").and_then(Value::as_str) {
             reply["request_id"] = json!(py::cut(request_id, 128));
         }
-        self.send_device(st, &device.id, &reply);
+        self.send_device(&self.lock(), &device.id, &reply);
         // The answer first, then what every device of the person (this one too) and the spaces hear.
         if changed {
-            self.profile_changed(st, &device.user_id);
+            self.profile_changed(db, person).await;
         }
     }
 
@@ -1376,9 +1831,9 @@ impl Hub {
     /// has the address or not, the answer is the same), `code` (as typed) confirms it. An address someone else has
     /// is refused as `invalid` only once the code is proven, so only the mailbox's owner may learn it. The address
     /// is the account's: it is never removed.
-    pub fn email_change(
+    pub async fn email_change(
         &self,
-        st: &mut State,
+        db: &mut Db,
         person: &str,
         email: Option<&str>,
         code: Option<&str>,
@@ -1386,12 +1841,14 @@ impl Hub {
         let key = format!("email:{person}");
         if let Some(code) = code.map(str::trim).filter(|code| !code.is_empty()) {
             let binding = self.binding();
-            let Some(joining::Purpose::Email(address)) =
-                st.mailed.prove(&key, &joining::proof(code, &binding), &binding)
-            else {
+            let proven = self
+                .lock()
+                .mailed
+                .prove(&key, &joining::proof(code, &binding), &binding);
+            let Some(joining::Purpose::Email(address)) = proven else {
                 return Err(tasks::invalid("email_code", "wrong or expired code"));
             };
-            return match tasks::set_profile(st.store.connection(), person, None, Some(&address)) {
+            return match tasks::set_profile(db, person, None, Some(&address)).await {
                 Ok(_) => Ok(EmailChange::Changed),
                 Err(tasks::Error::EmailTaken) => Err(tasks::invalid("email", "this address cannot be used")),
                 Err(error) => Err(error),
@@ -1401,12 +1858,11 @@ impl Hub {
             return Ok(EmailChange::None);
         };
         let address = tasks::clean_email(email).ok_or_else(|| tasks::invalid("email", "not an e-mail address"))?;
-        let current = tasks::me_wire(st.store.connection(), person)?["email"]
-            .as_str()
-            .map(str::to_string);
-        if current.as_deref() == Some(address.as_str()) {
+        if tasks::me_wire(db, person).await?["email"] == address.as_str() {
             return Ok(EmailChange::None);
         }
+        let lang = tasks::person_lang(db, person).await?.unwrap_or_default();
+        let mut st = self.lock();
         if !st.email_codes.take(&address) || !st.mailed.mails.take("hub") {
             return Err(tasks::invalid(
                 "mail_rate_limit",
@@ -1414,7 +1870,6 @@ impl Hub {
             ));
         }
         let code = st.mailed.issue(&key, joining::Purpose::Email(address.clone()));
-        let lang = tasks::person_lang(st.store.connection(), person)?.unwrap_or_default();
         let mail = crate::letter::email_change(lang, &code);
         if !self.send_mail(&address, &mail.subject, &mail.text) {
             st.mailed.forget(&key);
@@ -1425,39 +1880,39 @@ impl Hub {
     }
 
     /// A person's name or e-mail changed: their devices get `me`, and the spaces they are in a `member` put.
-    pub fn profile_changed(&self, st: &State, person: &str) {
-        let db = st.store.connection();
-        let mut me = logged(tasks::me_wire(db, person).map_err(db_error));
+    pub async fn profile_changed(&self, db: &mut Db, person: &str) {
+        let mut me = logged(tasks::me_wire(db, person).await.map_err(db_error));
         if !me.is_object() {
             return;
         }
         me["t"] = json!("me");
-        self.send_users(st, &[person.to_string()], &me);
-        for (space, _, _) in logged(tasks::spaces(db, person).map_err(db_error)) {
-            if let Some(member) = logged(tasks::member_wire(db, &space, person).map_err(db_error)) {
-                self.send_space(st, &space, &json!({"t": "member", "op": "put", "member": member}));
+        self.send_users(&self.lock(), &[person.to_string()], &me);
+        for (space, _, _) in logged(tasks::spaces(db, person).await.map_err(db_error)) {
+            if let Some(member) = logged(tasks::member_wire(db, &space, person).await.map_err(db_error)) {
+                self.send_space(db, &space, &json!({"t": "member", "op": "put", "member": member}))
+                    .await;
             }
         }
     }
 
     /// A device came in at once with a person's code (`via`: `email` or `invite`): every owner device is told.
-    pub fn signed_in(&self, st: &mut State, device: &Device, via: &str) {
-        let name = logged(tasks::user_name(st.store.connection(), &device.user_id).map_err(db_error));
+    pub async fn signed_in(&self, db: &mut Db, device: &Device, via: &str) {
+        let name = logged(tasks::user_name(db, &device.user_id).await.map_err(db_error));
         let told = json!({"t": "device_signed_in", "device": device.public(false), "person_id": device.user_id,
                           "person_name": name, "via": via});
         let mesh = self.mesh_of(device);
         if self.is_cloud() {
             // Every other device of the account, and its mailbox.
-            self.send(st, &mesh, &told, "others", Some(&device.id), None);
-            self.mail_signed_in(st, device);
+            self.send(&self.lock(), &mesh, &told, "others", Some(&device.id), None);
+            self.mail_signed_in(db, device).await;
             return;
         }
-        self.to_owners(st, &mesh, &told);
+        self.to_owners(&self.lock(), &mesh, &told);
     }
 
     /// A cloud account's mailbox hears of each new sign-in (nothing of the device but its kind and system).
-    pub fn mail_signed_in(&self, st: &State, device: &Device) {
-        let email = logged(tasks::me_wire(st.store.connection(), &device.user_id).map_err(db_error))["email"]
+    pub async fn mail_signed_in(&self, db: &mut Db, device: &Device) {
+        let email = logged(tasks::me_wire(db, &device.user_id).await.map_err(db_error))["email"]
             .as_str()
             .map(str::to_string);
         let Some(email) = email else { return };
@@ -1467,8 +1922,7 @@ impl Hub {
         } else {
             format!("{}, {platform}", device.kind)
         };
-        let lang =
-            logged(tasks::person_lang(st.store.connection(), &device.user_id).map_err(db_error)).unwrap_or_default();
+        let lang = logged(tasks::person_lang(db, &device.user_id).await.map_err(db_error)).unwrap_or_default();
         let mail = crate::letter::signed_in(lang, &what);
         if !self.send_mail(&email, &mail.subject, &mail.text) {
             tracing::warn!("a sign-in notice could not be queued");
@@ -1486,7 +1940,7 @@ impl Hub {
 
     /// How many devices a person has.
     pub fn devices_of(&self, st: &State, person: &str) -> usize {
-        st.devices.values().filter(|device| device.user_id == person).count()
+        st.devices.count(person)
     }
 
     fn command(self: &Arc<Self>, st: &mut State, device: &Device, message: &Object) -> Option<(String, usize)> {
@@ -1532,37 +1986,10 @@ impl Hub {
             let Some(level) = values.get("level").and_then(|level| py::parse_int(level)) else {
                 return;
             };
-            let level = level.clamp(0, 100);
             let charging = values
                 .get("charging")
                 .is_some_and(|value| ["1", "true", "True"].contains(&value.as_str()));
-            let before = device.battery;
-            let State { store, devices, .. } = &mut *st;
-            let Some(kept) = devices.get_mut(&device.id) else {
-                return;
-            };
-            logged(store.set_battery(kept, level, charging));
-            let kept = kept.clone();
-            self.battery_news(st, &kept, before, level, charging);
-            self.device_changed(st, &kept.id);
-            if kept.kind == "phone" {
-                self.legacy_send(
-                    st,
-                    &format!("/battery?{}", py::urlencode([("level", level.to_string())])),
-                    Some("battery"),
-                );
-            } else {
-                let line = format!(
-                    "/device?{}",
-                    py::urlencode([
-                        ("id", kept.id.clone()),
-                        ("name", kept.name.clone()),
-                        ("level", level.to_string()),
-                        ("charging", i64::from(charging).to_string()),
-                    ])
-                );
-                self.legacy_send(st, &line, Some(&format!("device:{}", kept.id)));
-            }
+            self.battery(st, &device.id, level.clamp(0, 100), charging);
             return;
         }
         if !FORWARDED.contains(&kind) {
@@ -1581,6 +2008,37 @@ impl Hub {
         self.legacy_send(st, &line, None);
     }
 
+    /// A device's battery, as it says. One that is as it was is not news: nobody is told and nothing is written.
+    fn battery(&self, st: &mut State, device_id: &str, level: i64, charging: bool) {
+        let Some(kept) = st.devices.get_mut(device_id) else {
+            return;
+        };
+        let before = kept.battery;
+        if (before, kept.charging) == (Some(level), charging) {
+            return;
+        }
+        (kept.battery, kept.charging) = (Some(level), charging);
+        let kept = kept.clone();
+        st.unsaved.insert(kept.id.clone());
+        self.battery_news(st, &kept, before, level, charging);
+        self.device_changed(st, &kept.id);
+        if kept.kind == "phone" {
+            let line = format!("/battery?{}", py::urlencode([("level", level.to_string())]));
+            self.legacy_send(st, &line, Some("battery"));
+        } else {
+            let line = format!(
+                "/device?{}",
+                py::urlencode([
+                    ("id", kept.id.clone()),
+                    ("name", kept.name.clone()),
+                    ("level", level.to_string()),
+                    ("charging", i64::from(charging).to_string()),
+                ])
+            );
+            self.legacy_send(st, &line, Some(&format!("device:{}", kept.id)));
+        }
+    }
+
     pub fn call_ended(&self, st: &mut State, mesh: &Mesh) {
         st.ringing = None;
         self.legacy_send(st, "/call?state=end", None);
@@ -1588,166 +2046,217 @@ impl Hub {
         self.send(st, mesh, &ended, "all", None, None);
     }
 
-    fn task(self: &Arc<Self>, st: &mut State, device: &Device, message: &Object) {
+    async fn task(self: &Arc<Self>, db: &mut Db, device: &Device, message: &Object) -> crate::db::Result<()> {
         let clock = self.config.clock.clone();
         if message.get("op").and_then(Value::as_str) == Some("delete") {
             let task_id = py::text_of(message, "id", "");
             let updated = py::int_or(message, "updated_ms", now_ms());
-            let deleted = tasks::device_delete(st.store.connection(), &device.user_id, &task_id, updated);
-            if let Some(space) = logged(deleted.map_err(db_error)) {
-                let told = json!({"t": "task", "op": "delete", "id": task_id, "updated_ms": updated});
-                self.send_space(st, &space, &told);
-                self.schedule_reminders(st);
+            let deleted = tasks::device_delete(db, &device.user_id, &task_id, updated).await;
+            if let Some(space) = deleted.map_err(db_error)? {
+                self.task_deleted(db, &space, &task_id, updated).await;
             }
-            return;
+            return Ok(());
         }
         let put = match message.get("task") {
             Some(Value::Object(task)) => task.clone(),
-            Some(task) if py::truthy(task) => return,
+            Some(task) if py::truthy(task) => return Ok(()),
             _ => Object::new(),
         };
-        let kept = tasks::device_put(st.store.connection(), &device.user_id, &clock, &put);
-        if let Some(changed) = logged(kept.map_err(db_error)) {
-            self.task_changed(st, &changed);
+        let kept = tasks::device_put(db, &device.user_id, &clock, &put).await;
+        if let Some(changed) = kept.map_err(db_error)? {
+            self.task_changed(db, &changed).await;
         }
+        Ok(())
     }
 
     // Tasks changed through the API, MCP or a device
 
     /// Tells the devices of the task's space (and of the space it left) and moves the reminders.
-    pub fn task_changed(self: &Arc<Self>, st: &mut State, changed: &tasks::Changed) {
-        let (task, left) = (&changed.task, changed.left_space.as_deref());
-        self.send_space(
-            st,
-            &task.space_id,
-            &json!({"t": "task", "op": "put", "task": task.wire()}),
-        );
-        if let Some(left) = left {
-            let gone = json!({"t": "task", "op": "delete", "id": task.id, "updated_ms": task.updated_ms});
-            let staying = logged(tasks::members(st.store.connection(), &task.space_id).map_err(db_error));
-            let users: Vec<String> = logged(tasks::members(st.store.connection(), left).map_err(db_error))
-                .into_iter()
-                .filter(|user| !staying.contains(user))
-                .collect();
-            self.send_users(st, &users, &gone);
+    /// A task deleted (on a device or over the API): told to everyone who saw it.
+    pub async fn task_deleted(self: &Arc<Self>, db: &mut Db, space: &str, id: &str, updated: i64) {
+        let _turn = self.turn(&format!("task:{id}")).await;
+        let told = json!({"t": "task", "op": "delete", "id": id, "updated_ms": updated});
+        self.send_space(db, space, &told).await;
+        self.reminders_changed();
+    }
+
+    pub async fn task_changed(self: &Arc<Self>, db: &mut Db, changed: &tasks::Changed) {
+        let task = &changed.task;
+        let _turn = self.turn(&format!("task:{}", task.id)).await;
+        // Another change of it may have been kept and told since this one was: the last thing told is how it is now.
+        let now = self.told(tasks::newer(db, task).await.map_err(db_error));
+        match &now {
+            Some((_, true)) => return,
+            Some((newer, false)) => {
+                let told = json!({"t": "task", "op": "put", "task": newer.wire()});
+                self.send_space(db, &newer.space_id, &told).await;
+            }
+            None => {
+                let told = json!({"t": "task", "op": "put", "task": task.wire()});
+                self.send_space(db, &task.space_id, &told).await;
+            }
+        }
+        let gone = json!({"t": "task", "op": "delete", "id": task.id, "updated_ms": task.updated_ms});
+        if let Some(left) = changed.left_space.as_deref() {
+            let staying = self.told(tasks::members(db, &task.space_id).await.map_err(db_error));
+            let mut users = self.told(tasks::members(db, left).await.map_err(db_error));
+            users.retain(|user| !staying.contains(user));
+            self.send_users(&self.lock(), &users, &gone);
         }
         if let Some(old) = &changed.left_list {
-            let db = st.store.connection();
-            let current = logged(tasks::members(db, &format!("board:{}", task.list_id)).map_err(db_error));
-            let lost: Vec<_> = logged(tasks::guests(db, old).map_err(db_error))
-                .into_iter()
-                .filter(|p| !current.contains(p))
-                .collect();
-            self.send_users(
-                st,
-                &lost,
-                &json!({"t":"task","op":"delete","id":task.id,"updated_ms":task.updated_ms}),
-            );
+            let board = format!("board:{}", task.list_id);
+            let current = self.told(tasks::members(db, &board).await.map_err(db_error));
+            let mut lost = self.told(tasks::guests(db, old).await.map_err(db_error));
+            lost.retain(|person| !current.contains(person));
+            self.send_users(&self.lock(), &lost, &gone);
         }
         if !changed.assigned.is_empty() {
-            let db = st.store.connection();
-            let by = logged(tasks::user_name(db, &changed.by).map_err(db_error)).unwrap_or_default();
+            let by = self.told(tasks::user_name(db, &changed.by).await.map_err(db_error));
             let data = json!({"app": "Ondaero", "title": "Assigned to you", "text": task.title, "code": "assigned",
-                              "args": {"title": task.title, "task_id": task.id, "by": by}});
-            self.send_users(
-                st,
-                &changed.assigned,
-                &json!({"t": "event", "from": "hub", "kind": "note", "data": data}),
-            );
+                              "args": {"title": task.title, "task_id": task.id, "by": by.unwrap_or_default()}});
+            let told = json!({"t": "event", "from": "hub", "kind": "note", "data": data});
+            self.send_users(&self.lock(), &changed.assigned, &told);
         }
-        self.schedule_reminders(st);
+        self.reminders_changed();
     }
 
     /// A person was put in a space or given another role there. Everyone there hears of it; someone new to it also
     /// gets the space, its people, lists and tasks.
-    pub fn member_put(&self, st: &State, space: &str, person: &str, new: bool) {
-        let db = st.store.connection();
-        let Some(member) = logged(tasks::member_wire(db, space, person).map_err(db_error)) else {
+    pub async fn member_put(&self, db: &mut Db, space: &str, person: &str, new: bool) {
+        let Some(member) = logged(tasks::member_wire(db, space, person).await.map_err(db_error)) else {
             return;
         };
-        self.send_space(st, space, &json!({"t": "member", "op": "put", "member": member}));
+        self.send_space(db, space, &json!({"t": "member", "op": "put", "member": member}))
+            .await;
         if !new {
             return;
         }
         let people = [person.to_string()];
-        let team = logged(tasks::team_of(db, person).map_err(db_error));
+        let team = logged(tasks::team_of(db, person).await.map_err(db_error));
         if let Some(info) = team["spaces"]
             .as_array()
             .and_then(|spaces| spaces.iter().find(|info| info["id"] == space))
         {
-            self.send_users(st, &people, &json!({"t": "space", "op": "put", "space": info}));
+            self.send_users(
+                &self.lock(),
+                &people,
+                &json!({"t": "space", "op": "put", "space": info}),
+            );
         }
-        for other in logged(tasks::members(db, space).map_err(db_error)) {
-            if let Some(member) = logged(tasks::member_wire(db, space, &other).map_err(db_error)) {
-                self.send_users(st, &people, &json!({"t": "member", "op": "put", "member": member}));
+        for other in logged(tasks::members(db, space).await.map_err(db_error)) {
+            if let Some(member) = logged(tasks::member_wire(db, space, &other).await.map_err(db_error)) {
+                self.send_users(
+                    &self.lock(),
+                    &people,
+                    &json!({"t": "member", "op": "put", "member": member}),
+                );
             }
         }
-        for list in logged(tasks::lists_of(db, person).map_err(db_error)) {
+        for list in logged(tasks::lists_of(db, person).await.map_err(db_error)) {
             if list.space_id == space {
-                self.send_users(st, &people, &json!({"t": "list", "op": "put", "list": list.wire()}));
+                self.send_users(
+                    &self.lock(),
+                    &people,
+                    &json!({"t": "list", "op": "put", "list": list.wire()}),
+                );
             }
         }
-        for task in logged(tasks::tasks_of(db, person).map_err(db_error)) {
+        for task in logged(tasks::tasks_of(db, person).await.map_err(db_error)) {
             if task.space_id == space {
-                self.send_users(st, &people, &json!({"t": "task", "op": "put", "task": task.wire()}));
+                self.send_users(
+                    &self.lock(),
+                    &people,
+                    &json!({"t": "task", "op": "put", "task": task.wire()}),
+                );
             }
         }
     }
 
     /// A person left a space: they and everyone there hear of it, and the tasks they were assigned to are sent again.
-    pub fn member_removed(self: &Arc<Self>, st: &mut State, space: &str, person: &str, changed: &[tasks::Task]) {
+    pub async fn member_removed(self: &Arc<Self>, db: &mut Db, space: &str, person: &str, changed: &[tasks::Task]) {
+        self.member_gone(db, space, person, changed).await;
+        self.reminders_changed();
+    }
+
+    /// `member_removed` but for the reminders (the caller moves them).
+    async fn member_gone(&self, db: &mut Db, space: &str, person: &str, changed: &[tasks::Task]) {
         let gone = json!({"t": "member", "op": "delete", "space_id": space, "person_id": person});
-        self.send_space(st, space, &gone);
-        self.send_users(st, &[person.to_string()], &gone);
+        self.send_space(db, space, &gone).await;
+        self.send_users(&self.lock(), &[person.to_string()], &gone);
         for task in changed {
-            self.send_space(st, space, &json!({"t": "task", "op": "put", "task": task.wire()}));
+            // The task's own space: `space` may be a board of it (`board:<list>`).
+            let told = json!({"t": "task", "op": "put", "task": task.wire()});
+            self.send_space(db, &task.space_id, &told).await;
         }
-        self.schedule_reminders(st);
+        self.transfers_check(db).await;
     }
 
     /// A list (and its tasks) deleted: the space's devices hear of each task and then the list, the reminders move,
     /// and the files of its tasks' attachments are removed.
-    pub fn list_deleted(self: &Arc<Self>, st: &mut State, gone: &tasks::DeletedList) {
+    pub async fn list_deleted(self: &Arc<Self>, db: &mut Db, gone: &tasks::DeletedList) {
+        let members = logged(tasks::members(db, &gone.space_id).await.map_err(db_error));
+        self.notify_removed_list(&self.lock(), gone, &members);
+        self.transfers_check(db).await;
+        self.reminders_changed();
+        self.remove_files(gone.attachments.clone());
+    }
+
+    fn notify_removed_list(&self, st: &State, gone: &tasks::DeletedList, members: &[String]) {
         for (task, updated) in &gone.tasks {
-            let told = json!({"t": "task", "op": "delete", "id": task, "updated_ms": updated});
-            self.send_space(st, &gone.space_id, &told);
+            let told = json!({"t":"task","op":"delete","id":task,"updated_ms":updated});
+            self.send_users(st, members, &told);
+            self.send_users(st, &gone.board_guests, &told);
         }
-        let told = json!({"t": "list", "op": "delete", "id": gone.id, "updated_ms": gone.updated_ms});
-        self.send_space(st, &gone.space_id, &told);
-        self.schedule_reminders(st);
-        if let (false, Some(data)) = (gone.attachments.is_empty(), self.config.data_dir.clone()) {
-            let ids = gone.attachments.clone();
-            tokio::task::spawn_blocking(move || {
-                for id in ids {
-                    let _ = std::fs::remove_file(data.join("attachments").join(id));
-                }
-            });
+        let told = json!({"t":"list","op":"delete","id":gone.id,"updated_ms":gone.updated_ms});
+        self.send_users(st, members, &told);
+        self.send_users(st, &gone.board_guests, &told);
+        for person in &gone.board_guests {
+            self.send_users(
+                st,
+                std::slice::from_ref(person),
+                &json!({"t":"member","op":"delete","space_id":format!("board:{}",gone.id),"person_id":person}),
+            );
         }
     }
 
-    /// `{"t":"list","op":"delete"}` from a device. It always hears back with `list_result`. A delete that did not
+    fn remove_files(self: &Arc<Self>, ids: Vec<String>) {
+        if ids.is_empty() || self.storage.is_none() {
+            return;
+        }
+        let hub = self.clone();
+        tokio::spawn(async move {
+            let Some(storage) = &hub.storage else { return };
+            for id in ids {
+                if let Err(error) = storage.remove(Kind::Attachment, &id).await {
+                    // Its row stays: it is tried again as the hub starts.
+                    tracing::warn!("a file stays a little longer: {error}");
+                    continue;
+                }
+                if let Ok(mut db) = hub.db().await {
+                    logged(db.execute("DELETE FROM pending_file_removal WHERE id=?", [id]).await);
+                }
+            }
+        });
+    }
+
+    /// A list deletion from a device. It always hears back with `list_result`. A delete that did not
     /// take (refused, or older than the list's last change) while the list is still there sends the device the
     /// list and its tasks again, so a device that deleted them at once gets them back.
-    fn device_list_delete(self: &Arc<Self>, st: &mut State, device: &Device, message: &Object) {
+    async fn device_list_delete(self: &Arc<Self>, db: &mut Db, device: &Device, message: &Object) {
         let id = py::cut(&py::text_of(message, "id", ""), 64);
         let updated = py::int_or(message, "updated_ms", now_ms());
-        let result = tasks::delete_list(
-            st.store.connection(),
-            &tasks::device_actor(&device.user_id),
-            &id,
-            updated,
-        );
+        let result = tasks::delete_list(db, &tasks::device_actor(&device.user_id), &id, updated).await;
         let error = match result {
             Ok(Some(gone)) => {
-                self.list_deleted(st, &gone);
+                self.list_deleted(db, &gone).await;
                 None
             }
             Ok(None) => {
-                self.list_restored(st, device, &id);
+                self.list_restored(db, device, &id).await;
                 None
             }
             Err(error) => {
-                self.list_restored(st, device, &id);
+                self.list_restored(db, device, &id).await;
                 Some(match error {
                     tasks::Error::DefaultList => "default_list",
                     tasks::Error::Scope | tasks::Error::Forbidden(_) => "forbidden",
@@ -1768,81 +2277,91 @@ impl Hub {
         if let Some(request_id) = message.get("request_id").and_then(Value::as_str) {
             reply["request_id"] = json!(py::cut(request_id, 128));
         }
-        self.send_device(st, &device.id, &reply);
+        self.send_device(&self.lock(), &device.id, &reply);
     }
 
     /// The list `id` and its tasks, to one device, if its person still sees the list.
-    fn list_restored(&self, st: &State, device: &Device, id: &str) {
-        let db = st.store.connection();
-        let lists = logged(tasks::lists_of(db, &device.user_id).map_err(db_error));
+    async fn list_restored(&self, db: &mut Db, device: &Device, id: &str) {
+        let lists = logged(tasks::lists_of(db, &device.user_id).await.map_err(db_error));
         let Some(list) = lists.iter().find(|list| list.id == id) else {
             return;
         };
-        self.send_device(st, &device.id, &json!({"t": "list", "op": "put", "list": list.wire()}));
-        for task in logged(tasks::tasks_of(db, &device.user_id).map_err(db_error)) {
+        self.send_device(
+            &self.lock(),
+            &device.id,
+            &json!({"t": "list", "op": "put", "list": list.wire()}),
+        );
+        for task in logged(tasks::tasks_of(db, &device.user_id).await.map_err(db_error)) {
             if task.list_id == id {
-                self.send_device(st, &device.id, &json!({"t": "task", "op": "put", "task": task.wire()}));
+                self.send_device(
+                    &self.lock(),
+                    &device.id,
+                    &json!({"t": "task", "op": "put", "task": task.wire()}),
+                );
             }
         }
     }
 
     /// A list changed: first the tasks its change of columns moved (each a `task` put), then the list.
-    pub fn list_put(&self, st: &State, changed: &tasks::ListChanged) {
+    pub async fn list_put(&self, db: &mut Db, changed: &tasks::ListChanged) {
         for task in &changed.moved {
             self.send_space(
-                st,
+                db,
                 &task.space_id,
                 &json!({"t": "task", "op": "put", "task": task.wire()}),
-            );
+            )
+            .await;
         }
-        self.list_changed(st, &changed.list);
+        self.list_changed(db, &changed.list).await;
     }
 
-    pub fn list_changed(&self, st: &State, list: &tasks::List) {
+    pub async fn list_changed(&self, db: &mut Db, list: &tasks::List) {
         self.send_space(
-            st,
+            db,
             &list.space_id,
             &json!({"t": "list", "op": "put", "list": list.wire()}),
-        );
+        )
+        .await;
     }
 
     /// A comment put or deleted on a device: everyone in the task's space hears of it.
-    fn comment(&self, st: &State, device: &Device, message: &Object) {
-        let db = st.store.connection();
+    async fn comment(&self, db: &mut Db, device: &Device, message: &Object) -> crate::db::Result<()> {
         if message.get("op").and_then(Value::as_str) == Some("delete") {
             let id = py::text_of(message, "id", "");
-            if let Some((task_id, space)) = logged(tasks::comment_delete(db, &device.user_id, &id).map_err(db_error)) {
+            let deleted = tasks::comment_delete(db, &device.user_id, &id).await;
+            if let Some((task_id, space)) = deleted.map_err(db_error)? {
                 let told = json!({"t": "comment", "op": "delete", "id": id, "task_id": task_id});
-                self.send_space(st, &space, &told);
+                self.send_space(db, &space, &told).await;
             }
-            return;
+            return Ok(());
         }
-        let put = match message.get("comment") {
-            Some(Value::Object(comment)) => comment.clone(),
-            _ => return,
+        let Some(Value::Object(put)) = message.get("comment") else {
+            return Ok(());
         };
-        if let Some((comment, space)) = logged(tasks::comment_put(db, &device.user_id, &put).map_err(db_error)) {
-            self.send_space(st, &space, &json!({"t": "comment", "op": "put", "comment": comment}));
+        let kept = tasks::comment_put(db, &device.user_id, put).await;
+        if let Some((comment, space)) = kept.map_err(db_error)? {
+            let told = json!({"t": "comment", "op": "put", "comment": comment});
+            self.send_space(db, &space, &told).await;
         }
+        Ok(())
     }
 
     /// `message` to every socket of one device.
     pub fn send_device(&self, st: &State, device_id: &str, message: &Value) {
-        let data = py::dumps(message, false);
+        let data = text(message);
         for peer in st.sockets.get(device_id).into_iter().flat_map(|peers| peers.values()) {
-            let _ = peer.send(Outgoing::Text(data.clone()));
+            peer.send(data.clone());
         }
     }
 
     /// `message` to the devices of the people in `space`: how many sockets it went to.
-    pub fn send_space(&self, st: &State, space: &str, message: &Value) -> usize {
-        let db = st.store.connection();
-        let users = logged(tasks::members(db, space).map_err(db_error));
-        let sent = self.send_users(st, &users, message);
-        let Some(list) = logged(tasks::board_for_event(db, message).map_err(db_error)) else {
+    pub async fn send_space(&self, db: &mut Db, space: &str, message: &Value) -> usize {
+        let users = logged(tasks::members(db, space).await.map_err(db_error));
+        let sent = self.send_users(&self.lock(), &users, message);
+        let Some(list) = logged(tasks::board_for_event(db, message).await.map_err(db_error)) else {
             return sent;
         };
-        let guests = logged(tasks::guests(db, &list).map_err(db_error));
+        let guests = logged(tasks::guests(db, &list).await.map_err(db_error));
         if guests.is_empty() {
             return sent;
         }
@@ -1852,24 +2371,20 @@ impl Hub {
                 scoped[field]["space_id"] = json!(format!("board:{list}"))
             }
         }
-        sent + self.send_users(st, &guests, &scoped)
+        sent + self.send_users(&self.lock(), &guests, &scoped)
     }
 
     pub fn send_users(&self, st: &State, users: &[String], message: &Value) -> usize {
-        let data = py::dumps(message, false);
+        let data = text(message);
         let mut count = 0;
-        for (device_id, peers) in &st.sockets {
-            if !st
-                .devices
-                .get(device_id)
-                .is_some_and(|device| users.contains(&device.user_id))
-            {
+        for (at, user) in users.iter().enumerate() {
+            // A person named twice hears once.
+            if users[..at].contains(user) {
                 continue;
             }
-            for peer in peers.values() {
-                if peer.send(Outgoing::Text(data.clone())).is_ok() {
-                    count += 1;
-                }
+            for device in st.devices.of(user) {
+                let peers = st.sockets.get(&device.id).into_iter().flat_map(|peers| peers.values());
+                count += peers.filter(|peer| peer.send(data.clone())).count();
             }
         }
         count
@@ -1897,160 +2412,222 @@ impl Hub {
 
     // Joining
 
+    /// `coming` signed in as `person`'s (none: the hub's first person): `Db::sign_in_device`, one at a time for a person.
+    async fn let_in(
+        &self,
+        db: &mut Db,
+        coming: &crate::joining::Coming,
+        person: Option<&str>,
+    ) -> crate::db::Result<(Device, String)> {
+        let mut tx = db.begin().await?;
+        let person = match person {
+            Some(person) => person.to_string(),
+            None => tx.first_user().await?,
+        };
+        tasks::lock_person(&mut tx, &person).await?;
+        let (device, token, again) = tx.sign_in_device(coming, &person).await?;
+        tx.commit().await?;
+        self.device_in(db, &device, again).await;
+        Ok((device, token))
+    }
+
+    /// A device that signed in, in memory. If it was there before (`again`), what still speaks with its old token is
+    /// gone. Not 4001: the app would take it for its new sign-in being removed.
+    pub async fn device_in(&self, db: &mut Db, device: &Device, again: bool) {
+        {
+            let mut st = self.lock();
+            if again {
+                self.forget_device(&mut st, &device.id, 4009, "signed_in_again");
+            }
+            st.devices.insert(device.clone());
+        }
+        if again {
+            self.transfers_released(db, &device.id).await;
+        }
+    }
+
     /// The device asking to join comes in: a device of its own, and its token kept for it to fetch once.
     /// Lets the asking device in, as `person`'s (none: the hub's first person).
-    pub fn admit(&self, st: &mut State, join_id: &str, person: Option<&str>) -> rusqlite::Result<()> {
-        let Some(pending) = st.joins.get(join_id) else {
-            return Ok(());
+    /// The device let in, if it was let in by this call. (The answer that waits for it may have been taken by then.)
+    pub async fn admit(&self, db: &mut Db, join_id: &str, person: Option<&str>) -> crate::db::Result<Option<Device>> {
+        // Taken out of what waits first, so two devices that say yes at once let it in once.
+        let pending = {
+            let mut st = self.lock();
+            let Some(pending) = st.joins.get_mut(join_id) else {
+                return Ok(None);
+            };
+            if pending.device.is_some() || std::mem::replace(&mut pending.admitting, true) {
+                return Ok(None);
+            }
+            crate::joining::Coming {
+                name: pending.name.clone(),
+                kind: pending.kind.clone(),
+                role: pending.role.clone(),
+                platform: pending.platform.clone(),
+                app_version: pending.app_version.clone(),
+                install: pending.install.clone(),
+            }
         };
-        let (device, token) = st.store.add_device(
-            &pending.name,
-            &pending.kind,
-            &pending.role,
-            &pending.platform,
-            &pending.app_version,
-            person,
-        )?;
-        st.devices.insert(device.id.clone(), device.clone());
-        if let Some(pending) = st.joins.get_mut(join_id) {
-            pending.device = Some(device);
-            pending.token = Some(token);
-            pending.status = Status::Approved;
-            pending.changed.send_replace(true);
+        let added = self.let_in(db, &pending, person).await;
+        {
+            let mut st = self.lock();
+            if let Some(pending) = st.joins.get_mut(join_id) {
+                pending.admitting = false;
+                if let Ok((device, token)) = &added {
+                    pending.device = Some(device.clone());
+                    pending.token = Some(token.clone());
+                    pending.status = Status::Approved;
+                    pending.changed.send_replace(true);
+                }
+            }
         }
-        self.first_invite(st);
-        Ok(())
+        let (device, _) = added?;
+        self.first_invite(db).await;
+        Ok(Some(device))
     }
 
     /// A request to join, as owners get it: with the people on the hub, one of whom the device will be.
-    pub fn join_request(&self, st: &State, pending: &crate::joining::Join) -> Value {
-        let mut request = pending.request();
-        if let Mesh::Person(person) = &pending.mesh {
+    pub async fn join_request(&self, db: &mut Db, mut request: Value, mesh: &Mesh) -> Value {
+        request["people"] = match mesh {
             // A cloud account's device: it can only be that account's.
-            let name = logged(tasks::user_name(st.store.connection(), person).map_err(db_error));
-            request["people"] = json!([{"id": person, "name": name}]);
-            return request;
-        }
-        request["people"] = json!(logged(tasks::people(st.store.connection()).map_err(db_error)));
+            Mesh::Person(person) => {
+                let name = logged(tasks::user_name(db, person).await.map_err(db_error));
+                json!([{"id": person, "name": name}])
+            }
+            Mesh::Hub => json!(logged(tasks::people(db).await.map_err(db_error))),
+        };
         request
     }
 
     /// A device taken away (its token stops working at once): its sockets close with `code`, and its mesh hears of
     /// it. Whether it was there.
-    pub fn remove_device(
+    pub async fn remove_device(
         &self,
-        st: &mut State,
+        db: &mut Db,
         device_id: &str,
         code: u16,
         reason: &'static str,
-    ) -> rusqlite::Result<bool> {
-        let mesh = self.mesh_of_id(st, device_id);
-        if !st.store.remove_device(device_id)? {
+    ) -> crate::db::Result<bool> {
+        let mesh = self.mesh_of_id(&self.lock(), device_id);
+        if !db.remove_device(device_id).await? {
             return Ok(false);
         }
-        st.devices.shift_remove(device_id);
-        st.media.shift_remove(device_id);
-        for peer in st.sockets.shift_remove(device_id).unwrap_or_default().values() {
-            let _ = peer.send(Outgoing::Close(code, reason));
-        }
-        self.send(
-            st,
-            &mesh,
-            &json!({"t": "device_removed", "id": device_id}),
-            "all",
-            None,
-            None,
-        );
+        self.forget_device(&mut self.lock(), device_id, code, reason);
+        self.transfers_released(db, device_id).await;
+        let told = json!({"t": "device_removed", "id": device_id});
+        self.send(&self.lock(), &mesh, &told, "all", None, None);
         Ok(true)
+    }
+
+    /// A device that is no more: out of memory, and its sockets closed.
+    fn forget_device(&self, st: &mut State, device_id: &str, code: u16, reason: &'static str) {
+        st.devices.remove(device_id);
+        st.media.shift_remove(device_id);
+        st.hosts.remove(device_id);
+        st.unsaved.remove(device_id);
+        for peer in st.sockets.remove(device_id).unwrap_or_default().values() {
+            peer.send(Outgoing::Close(code, reason));
+        }
     }
 
     /// Deletes a cloud account (`tasks::delete_account`): its devices' sockets close (4003 `account_deleted`), the
     /// spaces it shared hear that it left (and who owns them now), and its files and those of spaces gone with it
     /// are removed. Whether there was such a person.
-    pub fn delete_account(self: &Arc<Self>, st: &mut State, person: &str) -> rusqlite::Result<bool> {
-        let gone = match tasks::delete_account(st.store.connection(), person) {
-            Ok(Some(gone)) => gone,
-            Ok(None) => return Ok(false),
-            Err(error) => return Err(db_error(error)),
+    pub async fn delete_account(self: &Arc<Self>, db: &mut Db, person: &str) -> crate::db::Result<bool> {
+        self.transfers_of_end(db, person).await;
+        let sent: Vec<String> = db
+            .query_map("SELECT id FROM sent_files WHERE owner = ?", [person], |row| row.get(0))
+            .await?;
+        let Some(gone) = tasks::delete_account(db, person).await.map_err(db_error)? else {
+            return Ok(false);
         };
-        for device in &gone.devices {
-            st.devices.shift_remove(device);
-            st.media.shift_remove(device);
-            for peer in st.sockets.shift_remove(device).unwrap_or_default().values() {
-                let _ = peer.send(Outgoing::Close(4003, "account_deleted"));
-            }
-        }
-        let mesh = Mesh::Person(person.to_string());
-        if let Some(state) = st.meshes.remove(&mesh)
-            && let Some(task) = state.timer_task
         {
-            task.abort();
-        }
-        st.disabled.remove(person);
-        st.mailed.forget(&format!("email:{person}"));
-        st.mailed.forget(&format!("delete:{person}"));
-        for (space, owner, changed) in &gone.shared {
-            self.member_removed(st, space, person, changed);
-            if let Some(owner) = owner
-                && let Ok(Some(member)) = tasks::member_wire(st.store.connection(), space, owner)
+            let mut st = self.lock();
+            for device in &gone.devices {
+                self.forget_device(&mut st, device, 4003, "account_deleted");
+            }
+            if let Some(state) = st.meshes.remove(&Mesh::Person(person.to_string()))
+                && let Some(task) = state.timer_task
             {
-                self.send_space(st, space, &json!({"t": "member", "op": "put", "member": member}));
+                task.abort();
+            }
+            st.disabled.remove(person);
+            st.mailed.forget(&format!("email:{person}"));
+            st.mailed.forget(&format!("delete:{person}"));
+        }
+        for (space, owner, changed) in &gone.shared {
+            self.member_removed(db, space, person, changed).await;
+            if let Some(owner) = owner
+                && let Ok(Some(member)) = tasks::member_wire(db, space, owner).await
+            {
+                let told = json!({"t": "member", "op": "put", "member": member});
+                self.send_space(db, space, &told).await;
             }
         }
-        self.schedule_reminders(st);
-        if let Some(data) = self.config.data_dir.clone() {
-            let (files, person) = (gone.attachments, person.to_string());
-            tokio::task::spawn_blocking(move || {
-                for id in files {
-                    let _ = std::fs::remove_file(data.join("attachments").join(id));
+        self.reminders_changed();
+        self.remove_files(gone.attachments);
+        let hub = Arc::clone(self);
+        tokio::spawn(async move {
+            for id in sent {
+                if let Some(storage) = &hub.storage
+                    && let Err(error) = storage.remove(Kind::Sent, &id).await
+                {
+                    tracing::warn!("a deleted account's file is left for the cleaning: {error}");
                 }
-                crate::http::files::remove_owned(&data.join("files"), &person);
-            });
-        }
+            }
+        });
         Ok(true)
     }
 
     /// The operator blocks a cloud account (or lets it back): its devices' sockets close (4003 `disabled`), and
     /// its devices and tokens do not work while it is blocked. Whether there is such a person.
-    pub fn set_disabled(&self, st: &mut State, person: &str, disabled: bool) -> rusqlite::Result<bool> {
+    pub async fn set_disabled(&self, db: &mut Db, person: &str, disabled: bool) -> crate::db::Result<bool> {
         let at = disabled.then(now_ms);
-        let changed = st.store.connection().execute(
-            "UPDATE users SET disabled_ms = ? WHERE id = ?",
-            rusqlite::params![at, person],
-        )?;
+        let changed = db
+            .execute(
+                "UPDATE users SET disabled_ms = ? WHERE id = ?",
+                crate::params![at, person],
+            )
+            .await?;
         if changed == 0 {
             return Ok(false);
         }
         if !disabled {
-            st.disabled.remove(person);
+            self.lock().disabled.remove(person);
             return Ok(true);
         }
-        st.disabled.insert(person.to_string());
-        let devices: Vec<String> = st
-            .devices
-            .values()
-            .filter(|device| device.user_id == person)
-            .map(|device| device.id.clone())
-            .collect();
-        for device in devices {
-            for peer in st.sockets.shift_remove(&device).unwrap_or_default().values() {
-                let _ = peer.send(Outgoing::Close(4003, "disabled"));
+        {
+            let mut st = self.lock();
+            st.disabled.insert(person.to_string());
+            let devices: Vec<String> = st.devices.of(person).map(|device| device.id.clone()).collect();
+            for device in devices {
+                for peer in st.sockets.remove(&device).unwrap_or_default().values() {
+                    peer.send(Outgoing::Close(4003, "disabled"));
+                }
             }
         }
+        self.transfers_of_end(db, person).await;
         Ok(true)
     }
 
     /// Open sockets closed and first-hub listeners ended, so a restart takes a moment.
-    pub fn shutdown(&self) {
-        let st = self.lock();
-        for peers in st.sockets.values() {
-            for peer in peers.values() {
-                let _ = peer.send(Outgoing::Close(1001, "restart"));
+    pub async fn shutdown(&self) {
+        self.stopping.store(true, Ordering::Relaxed);
+        self.close_all(1001, "restart");
+        {
+            let st = self.lock();
+            for listener in st.legacy.iter().chain(&st.legacy_phones) {
+                let _ = listener.queue.try_send(None);
             }
         }
-        for listener in st.legacy.iter().chain(&st.legacy_phones) {
-            let _ = listener.queue.try_send(None);
+        match self.db().await {
+            Ok(mut db) => logged(self.save_devices(&mut db).await),
+            Err(error) => tracing::warn!("the devices' last battery was not kept: {error}"),
         }
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::Relaxed)
     }
 
     /// `GET /health`: who is on, as text.

@@ -136,6 +136,18 @@ All optional, as environment variables:
 
 `ISLE_HUB_*`, the names from before Ondaero, still work. The SMTP and assistant settings are read only under `ONDAERO_HUB_*`.
 
+### The operator's
+
+| Variable | Default | |
+|---|---|---|
+| `ONDAERO_HUB_METRICS_PORT` | `0` (off) | `/livez`, `/readyz`, `/metrics` (Prometheus); never put it on the internet |
+| `ONDAERO_HUB_METRICS_BIND` | `127.0.0.1` | |
+| `ONDAERO_HUB_BACKUP_STAMP` | none | a file the backup touches: its age is in the metrics |
+| `ONDAERO_HUB_FILES` | `local` | `s3`: files in a bucket (`ONDAERO_HUB_S3_ENDPOINT`, `_REGION`, `_BUCKET`, `_PREFIX`, `_ACCESS_KEY`, `_SECRET_KEY`; the keys also as `…_FILE`) |
+| `ONDAERO_HUB_FILES_TOTAL` | 4 TiB | bytes of files on their way at once |
+
+The database's are in [docs/DATABASE.md](docs/DATABASE.md). A self-hosted hub needs none of them: it keeps SQLite.
+
 ### A cloud hub
 
 See [Cloud Compose and HTTPS](docs/cloud.md). Cloud and self-hosted use the same image and SQLite.
@@ -143,14 +155,20 @@ PostgreSQL 17 and external object storage are not implemented.
 
 `ONDAERO_HUB_MODE=cloud` runs the hub as a public service: accounts by e-mail, each seeing only its own devices
 and spaces ([docs/protocol.md](docs/protocol.md#a-cloud-hub)). It is meant for a hosting platform: plain HTTP on
-one port behind the platform's HTTPS proxy, mail required, no discovery, no setup code, no hub owner, no MCP or
-OAuth yet. A database keeps the mode it was first started in (`kv` `hub_mode`): a self-hosted hub's database
+one port behind the platform's HTTPS proxy, mail required, no discovery, no setup code, no hub owner; MCP with
+an API token, no OAuth yet. A database keeps the mode it was first started in (`kv` `hub_mode`): a self-hosted hub's database
 with devices does not start as a cloud one unless `ondaero-hub --force-mode` is given once.
+
+How it is built and run: [architecture](docs/ARCHITECTURE.md), [database](docs/DATABASE.md),
+[deployment](docs/DEPLOYMENT.md), [moving to PostgreSQL](docs/MIGRATION.md), [backups](docs/BACKUP-RESTORE.md),
+[security](docs/SECURITY.md), [scaling](docs/SCALING.md), [load tests](docs/LOAD-TEST-REPORT.md).
 
 | Variable | Default | |
 |---|---|---|
 | `ONDAERO_HUB_MODE` | `selfhost` | `cloud` for a cloud hub |
+| `ONDAERO_HUB_DATABASE_BACKEND` | — | **required**: `postgres` (with `ONDAERO_HUB_DATABASE_URL`), or `sqlite` for a cloud hub that still has its file |
 | `ONDAERO_HUB_PUBLIC_URL` | — | required: the hub's `https://` address, no path or query. Taken in one spelling (scheme and host in lower case, no `:443`, no trailing `/`): `/v1/info`'s `url` and the codes' proofs use that, so `https://Hub.example.com:443/` is `https://hub.example.com` |
+| `ONDAERO_HUB_APP_URL` | `ONDAERO_HUB_PUBLIC_URL` | the website's address, where links in invitation e-mails open (`<it>/join#<code>`) |
 | `ONDAERO_HUB_HTTP_PORT` | `8080` | the one plain port: devices, the socket and REST |
 | `ONDAERO_HUB_SMTP_HOST`, `…_FROM`, … | — | required: codes go by e-mail. `ONDAERO_HUB_SMTP_PASSWORD` may hold the password instead of `…_PASSWORD_FILE` |
 | `ONDAERO_HUB_SIGNUP` | `closed` | `open` lets new addresses make accounts |

@@ -12,6 +12,8 @@ services:
       - cloud-data:/data
     environment:
       ONDAERO_HUB_MODE: cloud
+      # Said, not guessed. With PostgreSQL 17: deploy/cloud.
+      ONDAERO_HUB_DATABASE_BACKEND: sqlite
       ONDAERO_HUB_PUBLIC_URL: ${HUB_PUBLIC_URL:?Set the public HTTPS URL}
       ONDAERO_HUB_SMTP_HOST: ${SMTP_HOST:?Set the SMTP relay}
       ONDAERO_HUB_SMTP_FROM: ${SMTP_FROM:?Set the sender}

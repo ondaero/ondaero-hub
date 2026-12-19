@@ -3,19 +3,16 @@
 //! who sees it. The bytes are kept in the data folder's `attachments/`, under the attachment's id; the task lists
 //! them (`attachments`) and its devices hear of each change as a task put.
 
-use std::path::PathBuf;
-
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Path as UrlPath, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::IntoResponse;
 use axum::routing::{delete, post};
-use futures_util::StreamExt;
-use tokio::io::AsyncWriteExt;
 
-use super::files::{file_name, served};
-use super::{Answer, AppState, Failure, authorized, json, query};
-use crate::hub::{Hub, db_error};
+use super::files::file_name;
+use super::{Answer, AppState, Failure, authorized, json, query, room};
+use crate::hub::db_error;
+use crate::storage::{Kind, as_download, plain};
 use crate::tasks;
 
 pub fn routes() -> Router<AppState> {
@@ -27,17 +24,6 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/attachments/{id}", delete(attachment_delete).get(attachment_get))
 }
 
-fn folder(hub: &Hub) -> Result<PathBuf, Failure> {
-    let folder = hub
-        .config
-        .data_dir
-        .as_deref()
-        .ok_or(Failure::status(StatusCode::NOT_FOUND))?
-        .join("attachments");
-    std::fs::create_dir_all(&folder).map_err(|_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR))?;
-    Ok(folder)
-}
-
 /// A task layer's refusal as HTTP (never with what a task says).
 fn failure(error: tasks::Error) -> Failure {
     match error {
@@ -46,56 +32,35 @@ fn failure(error: tasks::Error) -> Failure {
             Failure::new(StatusCode::FORBIDDEN, "you only view this task's space")
         }
         tasks::Error::Invalid { message, .. } => Failure::new(StatusCode::BAD_REQUEST, message),
-        error => {
-            crate::hub::logged::<()>(Err(db_error(error)));
-            Failure::status(StatusCode::INTERNAL_SERVER_ERROR)
-        }
+        error => Failure::from(db_error(error)),
     }
 }
 
-/// Only ids the hub makes (letters, digits, `-`, `_`): nothing reaches out of the folder.
-fn plain(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+fn too_large(room: u64, size: u64) -> Failure {
+    Failure::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!("at most {room} bytes more fit here (25 MB a file, 100 MB a task); this is {size}"),
+    )
 }
 
 async fn attachment_put(State(hub): State<AppState>, UrlPath(task_id): UrlPath<String>, request: Request) -> Answer {
-    let device = authorized(&hub, request.headers())?;
-    let folder = folder(&hub)?;
-    let room = {
-        let st = hub.lock();
-        // A cloud hub has no pool for everyone: each account's storage is its own.
-        let pool = if hub.is_cloud() {
-            u64::MAX
-        } else {
-            tasks::ATTACHMENTS_TOTAL
-        };
-        tasks::attachment_room_in(st.store.connection(), &device.user_id, &task_id, pool).map_err(failure)?
+    let device = authorized(&hub, request.headers()).await?;
+    room::storage(&hub)?;
+    // A cloud hub has no pool for everyone: each account's storage is its own.
+    let pool = if hub.is_cloud() {
+        u64::MAX
+    } else {
+        tasks::ATTACHMENTS_TOTAL
     };
-    let room = match hub.cloud() {
-        Some(cloud) => room
-            .min(cloud.limits.file)
-            .min(super::files::storage_left(&hub, &device.user_id, cloud.limits.storage).await),
-        None => room,
+    let most = {
+        let mut db = hub.db().await?;
+        let db = &mut db;
+        tasks::attachment_room_in(db, &device.user_id, &task_id, pool)
+            .await
+            .map_err(failure)?
     };
-    let length = request
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(0);
-    let too_large = |size: u64| {
-        Failure::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("at most {room} bytes more fit here (25 MB a file, 100 MB a task); this is {size}"),
-        )
-    };
-    if length > room {
-        return Err(too_large(length));
-    }
+    let length = room::length_of(&request);
+    let room = room::take(&hub, &device.user_id, length, most, false, too_large).await?;
     let name = file_name(query(request.uri()).get("name").map_or("", String::as_str));
     let mime = request
         .headers()
@@ -104,58 +69,39 @@ async fn attachment_put(State(hub): State<AppState>, UrlPath(task_id): UrlPath<S
         .map(|value| crate::py::cut(value.trim(), 100))
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "application/octet-stream".into());
-    let id = crate::random::token_urlsafe(18);
-    let path = folder.join(&id);
-    let mut body = request.into_body().into_data_stream();
-    let written = async {
-        let mut out = tokio::fs::File::create(&path)
+    let partial = room::receive(request, Kind::Attachment, &room, too_large).await?;
+    partial.keep().await?;
+    let kept = async {
+        let mut db = hub.db().await?;
+        // Asked again as it is noted: others may have filled the task meanwhile.
+        let file = tasks::NewAttachment {
+            id: &partial.id,
+            name: &name,
+            size: partial.size,
+            mime: &mime,
+            sha256: &partial.sha256,
+        };
+        let changed = tasks::add_attachment(&mut db, &device.user_id, &task_id, &file, pool)
             .await
-            .map_err(|_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR))?;
-        let mut size: u64 = 0;
-        while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|_| Failure::status(StatusCode::BAD_REQUEST))?;
-            size += chunk.len() as u64;
-            if size > room {
-                return Err(too_large(size));
-            }
-            out.write_all(&chunk)
-                .await
-                .map_err(|_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR))?;
-        }
-        out.flush()
-            .await
-            .map_err(|_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR))?;
-        Ok(size)
+            .map_err(failure)?
+            .map_err(|left| too_large(left, partial.size))?;
+        hub.task_changed(&mut db, &changed).await;
+        Ok::<_, Failure>(changed)
     }
     .await;
-    let kept = written.and_then(|size| {
-        let mut st = hub.lock();
-        let changed = tasks::add_attachment(
-            st.store.connection(),
-            &device.user_id,
-            &task_id,
-            &id,
-            &name,
-            size,
-            &mime,
-        )
-        .map_err(failure)?;
-        hub.task_changed(&mut st, &changed);
-        Ok(changed)
-    });
     match kept {
         Ok(changed) => {
             let attachment = changed
                 .task
                 .attachments
                 .iter()
-                .find(|attachment| attachment["id"] == id.as_str())
+                .find(|attachment| attachment["id"] == partial.id.as_str())
                 .cloned()
                 .unwrap_or_default();
             Ok((StatusCode::CREATED, json(&attachment)).into_response())
         }
         Err(failure) => {
-            let _ = tokio::fs::remove_file(&path).await;
+            partial.discard().await;
             Err(failure)
         }
     }
@@ -167,43 +113,38 @@ async fn attachment_get(
     headers: HeaderMap,
     uri: Uri,
 ) -> Answer {
-    let device = authorized(&hub, &headers)?;
+    let device = authorized(&hub, &headers).await?;
     if !plain(&id) {
         return Err(Failure::status(StatusCode::NOT_FOUND));
     }
     let (_, name, mime) = {
-        let st = hub.lock();
-        tasks::attachment_of(st.store.connection(), &device.user_id, &id).map_err(failure)?
+        let mut db = hub.db().await?;
+        let db = &mut db;
+        tasks::attachment_of(db, &device.user_id, &id).await.map_err(failure)?
     };
-    let path = folder(&hub)?.join(&id);
-    if !path.is_file() {
-        return Err(Failure::status(StatusCode::NOT_FOUND));
-    }
-    let mut response = served(path, headers, uri).await;
-    let disposition = format!("attachment; filename*=UTF-8''{}", crate::py::quote(&name));
-    if let Ok(value) = HeaderValue::from_str(&disposition) {
-        response.headers_mut().insert(header::CONTENT_DISPOSITION, value);
-    }
-    if let Ok(value) = HeaderValue::from_str(&mime) {
-        response.headers_mut().insert(header::CONTENT_TYPE, value);
-    }
-    // A file someone put here is never run as a page of the hub.
-    response
-        .headers_mut()
-        .insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    let served = room::storage(&hub)?.serve(Kind::Attachment, &id, headers, uri).await;
+    let mut response = served
+        .map_err(room::failed)?
+        .ok_or(Failure::status(StatusCode::NOT_FOUND))?;
+    as_download(&mut response, &name, &mime);
     Ok(response)
 }
 
 async fn attachment_delete(State(hub): State<AppState>, UrlPath(id): UrlPath<String>, headers: HeaderMap) -> Answer {
-    let device = authorized(&hub, &headers)?;
+    let device = authorized(&hub, &headers).await?;
     if !plain(&id) {
         return Err(Failure::status(StatusCode::NOT_FOUND));
     }
     {
-        let mut st = hub.lock();
-        let changed = tasks::remove_attachment(st.store.connection(), &device.user_id, &id).map_err(failure)?;
-        hub.task_changed(&mut st, &changed);
+        let mut db = hub.db().await?;
+        let db = &mut db;
+        let changed = tasks::remove_attachment(db, &device.user_id, &id)
+            .await
+            .map_err(failure)?;
+        hub.task_changed(db, &changed).await;
     }
-    let _ = tokio::fs::remove_file(folder(&hub)?.join(&id)).await;
+    if let Err(error) = room::storage(&hub)?.remove(Kind::Attachment, &id).await {
+        tracing::warn!("a file taken off its task is left for the cleaning: {error}");
+    }
     Ok(StatusCode::NO_CONTENT.into_response())
 }

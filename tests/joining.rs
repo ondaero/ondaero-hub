@@ -23,7 +23,7 @@ async fn join(client: &Client, hub: &TestHub, code: &str, name: &str, kind: &str
 
 /// The empty hub's first device, by the code from its console.
 async fn first(client: &Client, hub: &TestHub) -> String {
-    let code = hub.first_code().expect("a first code");
+    let code = hub.first_code().await.expect("a first code");
     let joined = join(client, hub, &joining::shown(&code).to_lowercase(), "Desk", "windows").await;
     assert_eq!(joined["status"], "approved");
     let status = client
@@ -66,7 +66,7 @@ async fn an_empty_hub_says_so_and_takes_its_first_device() {
     assert!(info["setup"] == true && info["protocol"] == 2 && info["fingerprint"] == hub.fingerprint);
     let token = first(&client, &hub).await;
     assert_eq!(client.get("/v1/info", None).await.json()["setup"], false);
-    assert_eq!(hub.first_code(), None);
+    assert_eq!(hub.first_code().await, None);
     let devices = client.get("/v1/devices", Some(&token)).await.json();
     assert_eq!(devices["devices"][0]["role"], "owner");
     assert_eq!(devices["devices"][0]["platform"], "Test 1");
@@ -75,17 +75,17 @@ async fn an_empty_hub_says_so_and_takes_its_first_device() {
 #[tokio::test]
 async fn the_first_code_is_kept_across_restarts_and_written_down() {
     let hub = TestHub::start(None).await;
-    let code = hub.first_code().unwrap();
+    let code = hub.first_code().await.unwrap();
     let dir = hub.dir;
     let again = TestHub::start_in(dir, None).await;
-    assert_eq!(again.first_code(), Some(code));
+    assert_eq!(again.first_code().await, Some(code));
 }
 
 #[tokio::test]
 async fn the_first_code_works_once() {
     let hub = TestHub::start(None).await;
     let client = hub.tls();
-    let code = hub.first_code().unwrap();
+    let code = hub.first_code().await.unwrap();
     first(&client, &hub).await;
     let reply = client
         .post(
@@ -102,7 +102,7 @@ async fn a_proof_made_for_another_certificate_is_refused() {
     // A hub in the middle shows its own certificate: the device's proof then names that one, and fails here.
     let hub = TestHub::start(None).await;
     let client = hub.tls();
-    let code = hub.first_code().unwrap();
+    let code = hub.first_code().await.unwrap();
     let reply = client
         .post(
             "/v1/join",
@@ -307,7 +307,7 @@ async fn rename() {
     let hub = TestHub::start(None).await;
     let client = hub.tls();
     let owner = first(&client, &hub).await;
-    let device_id = hub.hub.lock().devices.keys().next().unwrap().clone();
+    let device_id = hub.hub.lock().devices.values().next().unwrap().id.clone();
     let reply = client
         .request(
             "PATCH",
@@ -356,17 +356,19 @@ async fn commands_have_ids_and_reach_only_devices_that_run_them() {
 async fn a_clock_far_ahead_does_not_lock_a_task() {
     let hub = TestHub::start(None).await;
     let now = ondaero_hub::store::now_ms();
-    let st = hub.hub.lock();
-    let put = |title: &str, updated: i64| {
+    let mut db = hub.hub.db().await.unwrap();
+    let mut put = async |title: &str, updated: i64| {
         let Value::Object(task) = json!({"id": "a", "title": title, "updated_ms": updated}) else {
             unreachable!()
         };
-        let user = st.store.first_user().unwrap();
+        let user = db.first_user().await.unwrap();
         let clock = ondaero_hub::tasks::Clock::utc();
-        ondaero_hub::tasks::device_put(st.store.connection(), &user, &clock, &task).unwrap()
+        ondaero_hub::tasks::device_put(&mut db, &user, &clock, &task)
+            .await
+            .unwrap()
     };
-    put("Milk", now + 10 * 365 * 24 * 3600 * 1000);
-    assert!(put("Bread", now + 120_000).is_some());
+    put("Milk", now + 10 * 365 * 24 * 3600 * 1000).await;
+    assert!(put("Bread", now + 120_000).await.is_some());
 }
 
 #[tokio::test]

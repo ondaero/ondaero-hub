@@ -134,12 +134,25 @@ pub struct PcLogin {
     pub denied: bool,
 }
 
+/// What a device signing in says of itself, and the role it comes in with.
+pub struct Coming {
+    pub name: String,
+    pub kind: String,
+    pub role: String,
+    pub platform: String,
+    pub app_version: String,
+    /// What tells this installation from others (`Db::device_again`), "" if nothing.
+    pub install: String,
+}
+
 pub struct Join {
     pub id: String,
     pub name: String,
     pub kind: String,
     pub platform: String,
     pub app_version: String,
+    /// What it says of its installation (`Db::device_again`), "" if nothing.
+    pub install: String,
     pub check: String,
     pub by: Option<String>,
     pub role: String,
@@ -149,6 +162,8 @@ pub struct Join {
     pub device: Option<Device>,
     /// The devices that answer it: those of this mesh.
     pub mesh: crate::hub::Mesh,
+    /// It is being let in at this moment (`Hub::admit`).
+    pub admitting: bool,
     /// Set once the answer is known.
     pub changed: watch::Sender<bool>,
 }

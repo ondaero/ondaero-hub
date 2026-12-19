@@ -25,7 +25,7 @@ jobs:
       - name: Inventory locked crates independently of static binary detection
         run: |
           trivy fs --format cyclonedx --skip-dirs target --output cargo.cdx.json .
-          jq -e '[.components[].name] | contains(["tokio","axum","rusqlite"])' cargo.cdx.json
+          jq -e '[.components[].name] | contains(["tokio","axum","sqlx"])' cargo.cdx.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cargo-sbom
@@ -33,6 +33,75 @@ jobs:
           overwrite: true
           if-no-files-found: error
           retention-days: 14
+
+  # Every test again, on PostgreSQL and with a real S3 service.
+  postgres:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker compose -f deploy/test/compose.yaml up -d --wait
+      - run: cargo test --locked --no-fail-fast
+        env:
+          ONDAERO_TEST_POSTGRES: postgres://postgres:test@127.0.0.1:54317/postgres
+          ONDAERO_TEST_S3: http://127.0.0.1:54900
+
+  # The cloud's Compose file as an operator uses it, with a backup put back and the database stopped.
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: docker build -t ondaero-hub:local .
+      - run: shellcheck -S warning deploy/cloud/*.sh deploy/cloud/postgres/*.sh
+      - name: Monitoring configuration
+        run: |
+          docker run --rm -v "$PWD/deploy/monitoring:/etc/prometheus:ro" --entrypoint promtool prom/prometheus:v3.5.0 check config /etc/prometheus/prometheus.yml
+          docker run --rm -e ONDAERO_HOST=hub.example.com -v "$PWD/deploy/cloud/Caddyfile:/Caddyfile:ro" caddy:2 caddy validate --adapter caddyfile --config /Caddyfile
+          python3 -m json.tool deploy/monitoring/grafana/dashboards/ondaero-hub.json > /dev/null
+      - name: Start the cloud
+        working-directory: deploy/cloud
+        run: |
+          SMTP_PASSWORD=test bash init-secrets.sh
+          sed 's/hub.example.com/localhost/' env.example > .env
+          docker compose --profile monitoring up -d --wait --wait-timeout 180 postgres hub caddy backup prometheus postgres-exporter
+          curl -fsSk --retry 20 --retry-all-errors --retry-delay 1 https://localhost/healthz
+      - name: The hub's role cannot change tables, and PostgreSQL is not reachable from outside
+        working-directory: deploy/cloud
+        run: |
+          app() { docker compose exec -T -e PGPASSWORD="$(cat secrets/app_password)" postgres psql -h 127.0.0.1 -U ondaero_app -d ondaero -c "$1"; }
+          app 'SELECT count(*) FROM tasks'
+          if app 'DROP TABLE tasks'; then echo "the hub may drop tables"; exit 1; fi
+          if app 'CREATE TABLE more (id int)'; then echo "the hub may make tables"; exit 1; fi
+          test -z "$(docker compose port postgres 5432 2>/dev/null | grep -v ':0$')"
+      - name: Back up, check, restore
+        working-directory: deploy/cloud
+        run: |
+          docker compose exec -T postgres psql -U postgres -d ondaero -c "INSERT INTO users (id, name, created_ms) VALUES ('kept', 'Kept', 1)"
+          docker compose exec -T backup bash /backup.sh once
+          sudo chown -R "$USER" backups
+          latest=$(ls -d backups/2*Z | tail -1)
+          bash restore.sh "$latest" --check
+          docker compose exec -T postgres psql -U postgres -d ondaero -c "DELETE FROM users WHERE id = 'kept'"
+          # Someone connected, as monitoring is, does not stop it.
+          docker compose exec -d postgres psql -U postgres -d ondaero -c "SELECT pg_sleep(600)"
+          bash restore.sh "$latest"
+          docker compose up -d --wait hub
+          test "$(docker compose exec -T postgres psql -U postgres -d ondaero -Atc "SELECT count(*) FROM users WHERE id = 'kept'")" = 1
+          curl -fsSk --retry 20 --retry-all-errors --retry-delay 1 https://localhost/healthz
+      - name: The database stops and comes back
+        working-directory: deploy/cloud
+        run: |
+          docker compose stop postgres
+          test "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost/healthz)" = 503
+          docker compose start postgres
+          curl -fsSk --retry 60 --retry-all-errors --retry-delay 1 https://localhost/healthz
+      - if: failure()
+        working-directory: deploy/cloud
+        run: docker compose --profile monitoring logs --no-color --tail 200
 
   image:
     strategy:
@@ -99,7 +168,7 @@ jobs:
           retention-days: 14
 
   index:
-    needs: [rust, image]
+    needs: [rust, postgres, deploy, image]
     runs-on: ubuntu-24.04
     services:
       registry:
