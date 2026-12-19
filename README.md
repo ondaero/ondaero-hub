@@ -8,15 +8,19 @@ one static program with nothing to install beside it.
 
 ## Install with Docker
 
-For a **new self-hosted hub**, run this command in an empty directory on Linux with
-`curl`, Docker Engine and Docker Compose v2 or later. It downloads the Compose file and starts
-the **latest stable release** on Intel/AMD or 64-bit ARM, including Raspberry Pi.
+On a **new Linux host**, run this command from a terminal with `curl` and `sudo`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ondaero/ondaero-hub/main/compose.yaml -o compose.yaml && HUB_IMAGE=docker.io/jokertrup/ondaero-hub:latest docker compose up -d --pull always --wait
+curl -fsSL https://raw.githubusercontent.com/ondaero/ondaero-hub/main/install.sh | sudo bash
 ```
 
-Read the setup code with `docker compose logs hub` and keep it private. In Ondaero, choose
+The [installer](install.sh) runs as root. It installs Docker Engine and Compose from Docker's
+stable APT repository if Docker is absent, then starts `jokertrup/ondaero-hub:latest` and waits
+for it to become healthy. It supports Ubuntu 22.04, 24.04 and 26.04 LTS, Debian 12 and 13,
+and 64-bit Raspberry Pi OS based on those Debian releases (systemd, AMD64 or ARM64).
+
+Keep the setup code shown in your terminal private. To see it again, run
+`sudo docker compose -f /opt/ondaero-hub/compose.yaml logs hub`. In Ondaero, choose
 **Set up a new hub** and enter the code.
 
 ```
@@ -35,7 +39,9 @@ the new configuration. Otherwise Compose creates an empty volume and the hub get
 
 The same stable image is available on [Docker Hub](https://hub.docker.com/r/jokertrup/ondaero-hub)
 and [GHCR](https://github.com/ondaero/ondaero-hub/pkgs/container/ondaero-hub).
-For an existing hub, follow the [backup and update guide](docs/docker.md) to keep your settings and data.
+The installer stops if the project, its data volume or the required ports are already in use.
+For an existing hub, follow the [backup and update guide](docs/docker.md#offline-backup-update-and-restore).
+For other Linux distributions with Docker, use [manual Compose installation](docs/docker.md#manual-compose-installation).
 
 ## Install without Docker
 
