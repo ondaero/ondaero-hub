@@ -8,19 +8,16 @@ one static program with nothing to install beside it.
 
 ## Install with Docker
 
-Images for Linux (Intel/AMD and 64-bit ARM) are public on
-[Docker Hub](https://hub.docker.com/r/jokertrup/ondaero-hub) and
-[GitHub Container Registry](https://github.com/ondaero/ondaero-hub/pkgs/container/ondaero-hub).
-The `develop` tag follows main. Compose defaults to `latest`, which requires a stable release.
-To try the **development build** in a new, empty directory with Docker Engine and Compose v2:
+For a **new self-hosted hub**, run this command in an empty directory on Linux with
+`curl`, Docker Engine and Docker Compose v2 or later. It downloads the Compose file and starts
+the **latest stable release** on Intel/AMD or 64-bit ARM, including Raspberry Pi.
 
 ```sh
-curl -fSsL https://raw.githubusercontent.com/ondaero/ondaero-hub/main/compose.yaml -o compose.yaml &&
-  echo 'HUB_IMAGE=docker.io/jokertrup/ondaero-hub:develop' > .env &&
-  docker compose up -d --wait
+curl -fsSL https://raw.githubusercontent.com/ondaero/ondaero-hub/main/compose.yaml -o compose.yaml && HUB_IMAGE=docker.io/jokertrup/ondaero-hub:latest docker compose up -d --pull always --wait
 ```
 
-Then open Ondaero on your computer → **Set up a new hub** → enter the setup code from `docker compose logs hub`:
+Read the setup code with `docker compose logs hub` and keep it private. In Ondaero, choose
+**Set up a new hub** and enter the code.
 
 ```
 Setup code for Ondaero: ABCD-EFGH-JKLM (valid 24 h). In the Ondaero app choose Set up a new hub.
@@ -36,13 +33,9 @@ The named volume mounted at `/data` holds SQLite, files and the hub's certificat
 old Compose file?** Back up the entire `./data` folder and set `HUB_DATA=./data` in `.env` before starting
 the new configuration. Otherwise Compose creates an empty volume and the hub gets a new identity.
 
-See [Docker installation, local build, backups and updates](docs/docker.md) and
-[release and registry setup](docs/container-releases.md). To build from a checkout:
-
-```sh
-docker build -t ondaero-hub:local .
-HUB_IMAGE=ondaero-hub:local docker compose up -d --wait
-```
+The same stable image is available on [Docker Hub](https://hub.docker.com/r/jokertrup/ondaero-hub)
+and [GHCR](https://github.com/ondaero/ondaero-hub/pkgs/container/ondaero-hub).
+For an existing hub, follow the [backup and update guide](docs/docker.md) to keep your settings and data.
 
 ## Install without Docker
 
@@ -210,6 +203,10 @@ cloud, and what has been checked.
 Report security problems as described in [SECURITY.md](SECURITY.md).
 
 ## Development
+
+For developers testing the current `main` branch, use the `develop` tag in a separate
+test directory with its own data volume. See [Docker builds for developers](docs/docker.md#for-developers)
+and [release and registry setup](docs/container-releases.md).
 
 ```sh
 cargo test
