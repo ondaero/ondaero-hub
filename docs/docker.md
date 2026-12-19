@@ -6,6 +6,36 @@ Compose file with the same binary.
 
 ## New self-hosted installation
 
+On a **new Linux host**, run this command from a terminal with `curl` and `sudo`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ondaero/ondaero-hub/main/install.sh | sudo bash
+```
+
+The [installer](../install.sh) runs as root. It installs Docker Engine and Compose from Docker's
+stable APT repository if Docker is absent, then starts `jokertrup/ondaero-hub:latest` and waits
+for it to become healthy. It supports Ubuntu 22.04, 24.04 and 26.04 LTS, Debian 12 and 13,
+and 64-bit Raspberry Pi OS based on those Debian releases (systemd, AMD64 or ARM64).
+
+Keep the setup code shown in your terminal private. To see it again, run
+`sudo docker compose -f /opt/ondaero-hub/compose.yaml logs hub`. In Ondaero, choose
+**Set up a new hub** and enter the code.
+
+Read the script before running it. As root, omit `sudo`. If you have GNU Wget instead of
+`curl`, use `wget -qO- https://raw.githubusercontent.com/ondaero/ondaero-hub/main/install.sh | sudo bash`.
+The script checks TCP 47801 and 47803 and UDP 47802 before installing packages. It verifies the
+downloaded Compose file and Docker signing key by SHA-256. On a clean host it enables the Docker
+service at boot. Existing Docker installations need a running local engine and a Compose plugin
+with `--wait-timeout`. No user is added to the Docker group.
+
+The project lives in `/opt/ondaero-hub` and its named volume is `ondaero-hub_hub-data`.
+Run subsequent commands from that directory, using `sudo` for Docker if required.
+If startup fails, inspect `sudo docker compose -f /opt/ondaero-hub/compose.yaml logs hub`.
+After fixing the issue, run `sudo docker compose -f /opt/ondaero-hub/compose.yaml up -d --wait`.
+For upgrades, follow the [backup procedure](#offline-backup-update-and-restore).
+
+## Manual Compose installation
+
 In an empty directory, run this command to download [compose.yaml](../compose.yaml) and
 start the **latest stable release** from [Docker Hub](https://hub.docker.com/r/jokertrup/ondaero-hub).
 
