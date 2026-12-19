@@ -78,9 +78,9 @@ async fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         };
         let mut store = Store::open(&path).await.unwrap();
         let db = store.connection();
-        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 17);
+        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 18);
         let version: i64 = db.query_row("PRAGMA user_version", (), |row| row.get(0)).await.unwrap();
-        assert_eq!(version, 17, "{fixture}");
+        assert_eq!(version, 18, "{fixture}");
         let users = columns(db, "users").await;
         for column in [
             "id",
@@ -93,7 +93,12 @@ async fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         ] {
             assert!(users.iter().any(|name| name == column), "{fixture}: users.{column}");
         }
-        assert!(columns(db, "devices").await.iter().any(|name| name == "user_id"));
+        for column in ["user_id", "install"] {
+            assert!(
+                columns(db, "devices").await.iter().any(|name| name == column),
+                "{fixture}"
+            );
+        }
         assert_eq!(columns(db, "person_state").await, ["person_id", "key", "value"]);
         let mut index = async |name: &str| -> bool {
             db.query_row(
@@ -138,7 +143,7 @@ async fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         let mut store = Store::open(&path).await.unwrap();
         let db = store.connection();
         let version: i64 = db.query_row("PRAGMA user_version", (), |row| row.get(0)).await.unwrap();
-        assert_eq!(version, 17);
+        assert_eq!(version, 18);
         assert_eq!(count_in(db, "person_state").await, 1);
         assert_eq!(count_in(db, "devices").await, devices_before);
     }
@@ -697,6 +702,169 @@ async fn a_known_account_with_no_devices_comes_in_at_once() {
         (json!("approved"), json!(false))
     );
     assert_eq!(reply["person_id"], person.as_str());
+}
+
+/// A file of the hub before PostgreSQL that had `install` already, without a number for it.
+#[tokio::test]
+async fn a_file_with_the_unnumbered_install_column_keeps_what_devices_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sync.db");
+    let id = {
+        let mut store = Store::open(&path).await.unwrap();
+        let db = store.connection();
+        let (device, _) = db.add_device("Phone", "phone", "owner", "", "", None).await.unwrap();
+        db.execute("UPDATE devices SET install = 'kept' WHERE id = ?", [&device.id])
+            .await
+            .unwrap();
+        db.execute_batch("PRAGMA user_version = 16").await.unwrap();
+        device.id
+    };
+    let mut store = Store::open(&path).await.unwrap();
+    let kept: String = store
+        .connection()
+        .query_row("SELECT install FROM devices WHERE id = ?", [&id], |row| row.get(0))
+        .await
+        .unwrap();
+    assert_eq!(kept, "kept");
+}
+
+async fn code_only_hub() -> TestHub {
+    let mut cloud = ondaero_hub::config::Cloud::new(common::CLOUD_URL);
+    cloud.email_code_only = true;
+    TestHub::start_cloud_with(cloud).await
+}
+
+#[tokio::test]
+async fn a_phone_signing_in_again_is_the_same_device() {
+    let hub = code_only_hub().await;
+    let inbox = mail_on(&hub);
+    let client = hub.client();
+    let phone = "a".repeat(64);
+    let sign = |email: &'static str, install: String, version: &'static str| {
+        email_signin(&hub, &inbox, email, json!({"install": install, "app_version": version}))
+    };
+    let first = sign("a@example.test", phone.clone(), "1").await.json();
+    let other = sign("b@example.test", phone.clone(), "1").await.json();
+    assert_ne!(
+        first["device_id"], other["device_id"],
+        "one phone in two accounts is two devices"
+    );
+    let old = first["token"].as_str().unwrap();
+    let (mut line, _) = client.connect_ws(old).await;
+
+    // The app installed again: the same device, a new token, the old one and its socket gone.
+    let again = sign("a@example.test", phone.to_uppercase(), "2").await.json();
+    assert_eq!(again["status"], "approved");
+    assert_eq!(again["device_id"], first["device_id"]);
+    assert_eq!(again["device"]["app_version"], "2");
+    assert_eq!(line.closed().await, Some(4009));
+    assert_eq!(client.get("/v1/devices", Some(old)).await.status, 401);
+    let new = again["token"].as_str().unwrap();
+    let count = |reply: common::Reply| reply.json()["devices"].as_array().unwrap().len();
+    assert_eq!(count(client.get("/v1/devices", Some(new)).await), 1);
+    // The other account's phone is untouched.
+    assert_eq!(client.get("/v1/devices", other["token"].as_str()).await.status, 200);
+
+    // Another phone, and one that says nothing or nonsense, are new ones; so is another kind or role.
+    {
+        let person = first["person_id"].as_str().unwrap();
+        let mut db = hub.db().await;
+        let mut known = async |kind: &str, role: &str, install: &str| {
+            db.device_again(person, kind, role, install).await.unwrap().is_some()
+        };
+        assert!(known("phone", "owner", &phone).await);
+        assert!(!known("phone", "member", &phone).await && !known("windows", "owner", &phone).await);
+        for install in ["b".repeat(64), String::new(), "x".repeat(64), "a".repeat(63)] {
+            assert!(!known("phone", "owner", &install).await, "{install}");
+        }
+    }
+
+    // With as many devices as may be, one of them still signs in again.
+    for n in 1..10 {
+        common::device_for(
+            &hub,
+            first["person_id"].as_str().unwrap(),
+            &format!("D{n}"),
+            "phone",
+            "owner",
+        )
+        .await;
+    }
+    let last = sign("a@example.test", phone.clone(), "3").await;
+    assert_eq!(last.status, 200, "{}", last.text());
+    assert_eq!(last.json()["device_id"], first["device_id"]);
+}
+
+#[tokio::test]
+async fn a_phone_waiting_for_a_yes_comes_back_as_itself_with_its_api_tokens() {
+    let hub = TestHub::start_cloud().await;
+    let inbox = mail_on(&hub);
+    let client = hub.client();
+    let phone = json!({"install": "d".repeat(64)});
+    let first = email_signin(&hub, &inbox, "a@example.test", phone.clone()).await.json();
+    let (person, id) = (
+        first["person_id"].as_str().unwrap(),
+        first["device_id"].as_str().unwrap(),
+    );
+    let (pc, _) = common::device_for(&hub, person, "PC", "windows", "owner").await;
+    {
+        let mut db = hub.db().await;
+        db.execute("UPDATE devices SET name = 'Renamed' WHERE id = ?", [id])
+            .await
+            .unwrap();
+        ondaero_hub::tasks::add_token(&mut db, person, "key", false, None)
+            .await
+            .unwrap();
+        db.execute("UPDATE api_tokens SET device_id = ? WHERE user_id = ?", [id, person])
+            .await
+            .unwrap();
+    }
+    // Saying the same is no way in: the account's devices are asked as ever.
+    let waiting = email_signin(&hub, &inbox, "a@example.test", phone).await.json();
+    assert_eq!(waiting["status"], "pending");
+    assert_eq!(client.get("/v1/devices", first["token"].as_str()).await.status, 200);
+    let path = format!("/v1/joins/{}", waiting["join"].as_str().unwrap());
+    let allowed = client.post(&path, Some(&pc), json!({"allow": true})).await;
+    assert_eq!(allowed.status, 200, "{}", allowed.text());
+    let status = client.get(&path, None).await.json();
+    assert_eq!(status["device_id"], id);
+    let listed = client.get("/v1/devices", status["token"].as_str()).await.json();
+    let devices = listed["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 2);
+    assert!(
+        devices
+            .iter()
+            .any(|device| device["id"] == id && device["name"] == "Renamed")
+    );
+    assert!(!listed.to_string().contains("install"));
+    let live: i64 = hub
+        .db()
+        .await
+        .query_row(
+            "SELECT COUNT(*) FROM api_tokens WHERE device_id = ? AND revoked_ms IS NULL",
+            [id],
+            |row| row.get(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live, 1);
+}
+
+#[tokio::test]
+async fn a_phone_that_says_its_install_once_connected_is_known_the_next_time() {
+    let hub = code_only_hub().await;
+    let inbox = mail_on(&hub);
+    let client = hub.client();
+    let first = email_signin(&hub, &inbox, "a@example.test", json!({})).await.json();
+    let (mut line, _) = client.connect_ws(first["token"].as_str().unwrap()).await;
+    let phone = "c".repeat(64);
+    line.send(json!({"t": "hello", "platform": "Android 16", "app_version": "2", "install": phone}))
+        .await;
+    line.next_of("device").await;
+    let again = email_signin(&hub, &inbox, "a@example.test", json!({"install": phone}))
+        .await
+        .json();
+    assert_eq!(again["device_id"], first["device_id"]);
 }
 
 #[tokio::test]

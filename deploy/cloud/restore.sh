@@ -39,8 +39,19 @@ if [ "$check" = --check ]; then
 	exit 0
 fi
 docker compose stop hub backup
-sql "ALTER DATABASE ondaero RENAME TO ondaero_before_$at"
-sql "ALTER DATABASE $new RENAME TO ondaero"
+# A database someone is connected to (monitoring, an operator's psql) cannot change its name: they are sent away first.
+back() {
+	echo "the names were not changed: the database that was in use stays, the restored one is $new" >&2
+	sql "ALTER DATABASE ondaero ALLOW_CONNECTIONS true"
+	docker compose up -d hub backup
+}
+trap back ERR
+sql "ALTER DATABASE ondaero ALLOW_CONNECTIONS false"
+sql "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = 'ondaero'" > /dev/null
+# One transaction: both or neither.
+sql "ALTER DATABASE ondaero RENAME TO ondaero_before_$at; ALTER DATABASE $new RENAME TO ondaero;
+  ALTER DATABASE ondaero_before_$at ALLOW_CONNECTIONS true"
+trap - ERR
 if [ -f "$backup/files.tar" ]; then
 	# Adds what is missing and removes nothing.
 	docker compose run --rm -T files --skip-old-files -xpf - < "$backup/files.tar"

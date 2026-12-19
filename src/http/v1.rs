@@ -14,7 +14,7 @@ use tokio::sync::watch;
 use super::{Address, Answer, AppState, Failure, authorized, body, json, query};
 use crate::db::Db;
 use crate::hub::{JOIN_WAIT, Mesh};
-use crate::joining::{self, Grant, Invite, Join, Status};
+use crate::joining::{self, Coming, Grant, Invite, Join, Status};
 use crate::letter::{self, Lang};
 use crate::py;
 use crate::store::{Device, ROLES, digest};
@@ -104,7 +104,15 @@ async fn guest(State(hub): State<AppState>, Address(address): Address, bytes: By
                 hub.lock().tries.failed(&address);
                 return Err(Failure::new(StatusCode::FORBIDDEN, "invalid recovery key"));
             };
-            account_device(&hub, &mut db, &id, "Browser", "web", "Web", "").await?
+            let browser = Coming {
+                name: "Browser".into(),
+                kind: "web".into(),
+                role: "owner".into(),
+                platform: "Web".into(),
+                app_version: String::new(),
+                install: String::new(),
+            };
+            account_device(&hub, &mut db, &id, &browser).await?
         }
         _ => return Err(Failure::new(StatusCode::BAD_REQUEST, "action")),
     };
@@ -134,22 +142,21 @@ async fn account_device(
     hub: &AppState,
     db: &mut Db,
     person: &str,
-    name: &str,
-    kind: &str,
-    platform: &str,
-    app_version: &str,
+    coming: &Coming,
 ) -> Result<(Device, String), Failure> {
     let most = hub.cloud().map_or(usize::MAX, |cloud| cloud.limits.devices);
     let mut tx = db.begin().await?;
-    if !tasks::lock_person(&mut tx, person).await? || tx.count_devices_of(person).await? >= most {
+    if !tasks::lock_person(&mut tx, person).await? {
         return Err(device_limit());
     }
-    let made = tx
-        .add_device(name, kind, "owner", platform, app_version, Some(person))
-        .await?;
+    let (device, token, again) = tx.sign_in_device(coming, person).await?;
+    // One of them signing in again takes no more room. (Nothing is kept of a refused one.)
+    if !again && tx.count_devices_of(person).await? > most {
+        return Err(device_limit());
+    }
     tx.commit().await?;
-    hub.lock().devices.insert(made.0.clone());
-    Ok(made)
+    hub.device_in(db, &device, again).await;
+    Ok((device, token))
 }
 
 /// QR login is separate from invitations: the phone supplies the account, the PC claims it once.
@@ -280,7 +287,15 @@ async fn qr_signin(State(hub): State<AppState>, Address(address): Address, heade
     if hub.lock().pc_logins.remove(&id).is_none() {
         return Err(missing());
     }
-    let made = account_device(&hub, &mut db, &person, &req.name, "windows", "Windows", &req.version).await;
+    let coming = Coming {
+        name: req.name.clone(),
+        kind: "windows".into(),
+        role: "owner".into(),
+        platform: "Windows".into(),
+        app_version: req.version.clone(),
+        install: String::new(),
+    };
+    let made = account_device(&hub, &mut db, &person, &coming).await;
     let (device, token) = match made {
         Ok(made) => made,
         Err(failure) => {
@@ -465,6 +480,7 @@ async fn join(State(hub): State<AppState>, Address(address): Address, bytes: Byt
         kind: py::text_of(&data, "kind", ""),
         platform: py::cut(&py::text_of(&data, "platform", ""), 60),
         app_version: py::cut(&py::text_of(&data, "app_version", ""), 20),
+        install: py::text_of(&data, "install", ""),
         check: format!("{:06}", crate::random::below(1_000_000)),
         by: match &way {
             Way::Code(Invite {
@@ -800,7 +816,17 @@ async fn join_answer(
     } else {
         Some(owner.user_id.clone())
     };
+    let asking = hub
+        .lock()
+        .joins
+        .get(&join_id)
+        .map(|pending| (pending.kind.clone(), pending.role.clone(), pending.install.clone()));
+    let again = match (&asking, &person) {
+        (Some((kind, role, install)), Some(person)) => db.device_again(person, kind, role, install).await?.is_some(),
+        _ => false,
+    };
     if let (Some(cloud), Some(person)) = (hub.cloud(), &person)
+        && !again
         && db.count_devices_of(person).await? >= cloud.limits.devices
     {
         return Err(device_limit());
@@ -1170,8 +1196,11 @@ async fn email_signin(
                 .map_err(crate::hub::db_error),
         );
     }
+    let install = py::text_of(&data, "install", "");
     let devices = db.count_devices_of(&person).await?;
-    if devices >= cloud.limits.devices {
+    // One of them signing in again takes no more room.
+    let again = db.device_again(&person, &kind, "owner", &install).await?.is_some();
+    if devices >= cloud.limits.devices && !again {
         return Err(Failure::coded(
             StatusCode::CONFLICT,
             "device_limit",
@@ -1184,7 +1213,15 @@ async fn email_signin(
         && py::truthy_of(&data, "recover")
         && recovery_ms.is_some_and(|since| crate::store::now_ms() >= since + joining::RECOVERY_MS);
     if devices == 0 || cloud.email_code_only || recovered {
-        let (device, token) = account_device(&hub, db, &person, &name, &kind, &platform, &app_version).await?;
+        let coming = Coming {
+            name,
+            kind,
+            role: "owner".into(),
+            platform,
+            app_version,
+            install,
+        };
+        let (device, token) = account_device(&hub, db, &person, &coming).await?;
         if recovery_ms.is_some() {
             crate::hub::logged(crate::hub::set_recovery(db, &person, None).await);
         }
@@ -1224,6 +1261,7 @@ async fn email_signin(
         kind,
         platform,
         app_version,
+        install,
         check: format!("{:06}", crate::random::below(1_000_000)),
         by: None,
         role: "owner".into(),
@@ -1368,16 +1406,15 @@ async fn invite_signin(
                 .map_err(crate::hub::db_error),
         );
     }
-    let (device, token) = account_device(
-        &hub,
-        db,
-        &person,
-        &py::cut(&py::text_of(&data, "name", ""), 40),
-        &py::text_of(&data, "kind", ""),
-        &py::cut(&py::text_of(&data, "platform", ""), 60),
-        &py::cut(&py::text_of(&data, "app_version", ""), 20),
-    )
-    .await?;
+    let coming = Coming {
+        name: py::cut(&py::text_of(&data, "name", ""), 40),
+        kind: py::text_of(&data, "kind", ""),
+        role: "owner".into(),
+        platform: py::cut(&py::text_of(&data, "platform", ""), 60),
+        app_version: py::cut(&py::text_of(&data, "app_version", ""), 20),
+        install: String::new(),
+    };
+    let (device, token) = account_device(&hub, db, &person, &coming).await?;
     let actor = tasks::Actor {
         user_id: person.clone(),
         write: true,

@@ -139,8 +139,12 @@ On a cloud hub the errors of these requests (and of `/v1/account/*`) are JSON wi
 `device_limit`, `no_email`. Other errors (a body that is not JSON, 401, 404) are plain text, as everywhere.
 
 `POST /v1/email-signin` `{"email", "proof", "name", "kind", "platform", "app_version", "tz"?, "person_name"?,
-"recover"?}`: `proof` is `joining::proof` of the code (as for `/v1/join`), `name` the device's name, `tz` its IANA
-time zone, `person_name` the name of a new account. While sign-up is closed, an address with no account is
+"recover"?, "install"?}`: `proof` is `joining::proof` of the code (as for `/v1/join`), `name` the device's name, `tz` its IANA
+time zone, `person_name` the name of a new account. `install` (here, in `/v1/join` and in `hello`) is 64 hex digits
+the device makes of its system's id for the app, the same once the app is installed again: a device that signs in with
+the `install`, kind and role of one the person already has is that one, with a new token (the old one stops working,
+its sockets close with code 4009), not another in the list. It proves nothing by itself: the code or the yes is asked
+as ever. The hub keeps only a digest of it, bound to the person. While sign-up is closed, an address with no account is
 **403** `signup_closed` whatever the proof. A wrong or expired proof is **403** `wrong_code`; twenty of these
 from a client in 10 minutes and it gets 429 `rate_limited`. A disabled account is 403 `account_disabled`. Then:
 
@@ -343,7 +347,7 @@ token from the header only.
 
 | `t` | Fields | What the hub does |
 |---|---|---|
-| `hello` | `platform`, `app_version`, `accepts: [command names]` | keeps them; commands outside `accepts` are not sent to this device |
+| `hello` | `platform`, `app_version`, `accepts: [command names]`, `install`? (below) | keeps them; commands outside `accepts` are not sent to this device |
 | `event` | `kind: "note"`, `data: {app,title,text,key,reply}` | to the others |
 | `event` | `kind: "call"`, `data: {state,app,name,number}` | to the others; `state`: `ringing`, `missed`, `end` |
 | `event` | `kind: "battery"`, `data: {level,charging}` | keeps it; tells the others when a threshold is crossed |

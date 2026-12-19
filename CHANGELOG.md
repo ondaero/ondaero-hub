@@ -14,6 +14,8 @@
 - While the database is away the hub answers 503 and goes on when it is back.
 - Fixed: the answer to a refused upload could be lost; a device let in could see its request as still waiting; an open
   socket used 256 KiB of buffers.
+- A device that signs in again (its app installed anew) is the same device with a new token, not a second one, when it
+  says the same `install` (`/v1/email-signin`, `/v1/join`, `hello`). Migration 18.
 - `DELETE /api/v1/tasks/{id}`. API tokens: at most 50 working ones per person, listed with the device they were made
   on; an API token may revoke only itself.
 - For assistants: how a team is doing in one answer (MCP `team_overview`, REST `GET /spaces/{space}/overview`), and

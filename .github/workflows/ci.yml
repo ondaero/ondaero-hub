@@ -86,6 +86,8 @@ jobs:
           latest=$(ls -d backups/2*Z | tail -1)
           bash restore.sh "$latest" --check
           docker compose exec -T postgres psql -U postgres -d ondaero -c "DELETE FROM users WHERE id = 'kept'"
+          # Someone connected, as monitoring is, does not stop it.
+          docker compose exec -d postgres psql -U postgres -d ondaero -c "SELECT pg_sleep(600)"
           bash restore.sh "$latest"
           docker compose up -d --wait hub
           test "$(docker compose exec -T postgres psql -U postgres -d ondaero -Atc "SELECT count(*) FROM users WHERE id = 'kept'")" = 1

@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::config::Mode;
 use crate::db::{Cell, Database, Db, OptionalExtension, PgSettings, Row};
+use crate::joining::Coming;
 use crate::{params, py};
 
 const SCHEMA: &str = "
@@ -222,6 +223,9 @@ async fn migrate_postgres(db: &mut Db) -> Result<()> {
         if number == 16 {
             attachment_digests(&mut tx).await?;
         }
+        if number == 17 {
+            device_installs(&mut tx).await?;
+        }
         tx.execute("INSERT INTO schema_version VALUES (?, ?)", [number + 1, now_ms()])
             .await?;
     }
@@ -284,6 +288,78 @@ impl Db {
         )
         .await?;
         Ok((device, token))
+    }
+
+    /// The device `person` has already that says the same `install`, of the same kind and role: the one signing in is
+    /// it. Not proof of anything: asked only once the sign-in itself is good.
+    pub async fn device_again(
+        &mut self,
+        person: &str,
+        kind: &str,
+        role: &str,
+        install: &str,
+    ) -> Result<Option<String>> {
+        let Some(install) = install_kept(person, install) else {
+            return Ok(None);
+        };
+        self.query_row(
+            "SELECT id FROM devices WHERE user_id = ? AND install = ? AND kind = ? AND role = ?",
+            params![person, install, kind, role],
+            |row| row.get(0),
+        )
+        .await
+        .optional()
+    }
+
+    /// `coming`, let in as `person`'s, and its token (shown this once): the device it was before if it signs in again
+    /// (after its app was installed anew, say), so it is not listed twice; else a new one. Whether it was there before:
+    /// its name and the API tokens made on it stay, its old token stops working.
+    pub async fn sign_in_device(&mut self, coming: &Coming, person: &str) -> Result<(Device, String, bool)> {
+        let again = self
+            .device_again(person, &coming.kind, &coming.role, &coming.install)
+            .await?;
+        let Some(id) = again else {
+            let (device, token) = self
+                .add_device(
+                    &coming.name,
+                    &coming.kind,
+                    &coming.role,
+                    &coming.platform,
+                    &coming.app_version,
+                    Some(person),
+                )
+                .await?;
+            self.note_install(&device, &coming.install).await?;
+            return Ok((device, token, false));
+        };
+        let token = crate::random::token_urlsafe(32);
+        self.execute(
+            "UPDATE devices SET token_hash = ?, platform = ?, app_version = ? WHERE id = ?",
+            params![
+                digest(&token),
+                py::clean(&coming.platform, 60),
+                py::clean(&coming.app_version, 20),
+                id
+            ],
+        )
+        .await?;
+        let device = self
+            .query_row("SELECT * FROM devices WHERE id = ?", [&id], device_of)
+            .await?;
+        Ok((device, token, true))
+    }
+
+    /// Keeps what `device` says of its installation, if it said none before and no other device of the person has it.
+    pub async fn note_install(&mut self, device: &Device, install: &str) -> Result<()> {
+        if let Some(install) = install_kept(&device.user_id, install) {
+            self.execute(
+                "UPDATE devices SET install = ? WHERE id = ? AND install = '' \
+                 AND NOT EXISTS (SELECT 1 FROM devices WHERE user_id = ? AND install = ?)",
+                params![install, device.id, device.user_id, install],
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// The hub's first person (made by the first migration).
@@ -411,7 +487,7 @@ impl Db {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 17] = [
+const MIGRATIONS: [&str; 18] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -670,6 +746,8 @@ const MIGRATIONS: [&str; 17] = [
     CREATE INDEX IF NOT EXISTS sent_files_owner ON sent_files (owner);
     CREATE INDEX IF NOT EXISTS sent_files_created ON sent_files (created_ms);
     ",
+    // 18: what tells a device's installation from others (`device_installs`).
+    "",
 ];
 
 /// How many steps `MIGRATIONS` has: a migrated file's `PRAGMA user_version`.
@@ -689,6 +767,7 @@ async fn migrate(db: &mut Db) -> Result<()> {
             14 => token_devices(&mut tx).await?,
             15 => mailed_invites(&mut tx).await?,
             16 => attachment_digests(&mut tx).await?,
+            17 => device_installs(&mut tx).await?,
             _ => {}
         }
         tx.execute_batch(&format!("PRAGMA user_version = {}", number + 1))
@@ -791,6 +870,33 @@ async fn people_lang(db: &mut Db) -> Result<()> {
         db.execute("ALTER TABLE users ADD COLUMN lang TEXT", ()).await?;
     }
     Ok(())
+}
+
+/// Migration 18: `install` of a device (a digest of what it says of itself at sign-in, '' where it never did); a person
+/// has one device of each. Added only if it is missing: a hub before PostgreSQL put it in its SQLite file without a
+/// number.
+async fn device_installs(db: &mut Db) -> Result<()> {
+    if db.postgres() {
+        db.execute_batch(&postgres(
+            "ALTER TABLE devices ADD COLUMN IF NOT EXISTS install TEXT NOT NULL DEFAULT ''",
+        ))
+        .await?;
+    } else if !columns(db, "devices").await?.iter().any(|kept| kept == "install") {
+        db.execute_batch("ALTER TABLE devices ADD COLUMN install TEXT NOT NULL DEFAULT ''")
+            .await?;
+    }
+    db.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS devices_install ON devices (user_id, install) WHERE install != ''",
+    )
+    .await
+}
+
+/// What is kept of a device's `install` (64 hex digits it makes of its system's id for the app, the same after the app
+/// is installed again): a digest bound to the person, so one phone in two accounts is not seen to be one. Anything
+/// else is as if it said nothing.
+fn install_kept(person: &str, install: &str) -> Option<String> {
+    (install.len() == 64 && install.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| digest(&format!("install:{person}:{}", install.to_ascii_lowercase())))
 }
 
 /// Migration 17, after its text: each attachment's SHA-256, added only if it is missing.

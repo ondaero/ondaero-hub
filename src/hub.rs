@@ -1432,6 +1432,8 @@ impl Hub {
                 if (&platform, &app_version) != (&device.platform, &device.app_version) {
                     db.describe(&device.id, &platform, &app_version).await?;
                 }
+                // One signed in before it said so: known again the next time.
+                db.note_install(device, &py::text_of(message, "install", "")).await?;
                 let mut st = self.lock();
                 if let Some(kept) = st.devices.get_mut(&device.id) {
                     (kept.platform, kept.app_version) = (platform, app_version);
@@ -2410,6 +2412,40 @@ impl Hub {
 
     // Joining
 
+    /// `coming` signed in as `person`'s (none: the hub's first person): `Db::sign_in_device`, one at a time for a person.
+    async fn let_in(
+        &self,
+        db: &mut Db,
+        coming: &crate::joining::Coming,
+        person: Option<&str>,
+    ) -> crate::db::Result<(Device, String)> {
+        let mut tx = db.begin().await?;
+        let person = match person {
+            Some(person) => person.to_string(),
+            None => tx.first_user().await?,
+        };
+        tasks::lock_person(&mut tx, &person).await?;
+        let (device, token, again) = tx.sign_in_device(coming, &person).await?;
+        tx.commit().await?;
+        self.device_in(db, &device, again).await;
+        Ok((device, token))
+    }
+
+    /// A device that signed in, in memory. If it was there before (`again`), what still speaks with its old token is
+    /// gone. Not 4001: the app would take it for its new sign-in being removed.
+    pub async fn device_in(&self, db: &mut Db, device: &Device, again: bool) {
+        {
+            let mut st = self.lock();
+            if again {
+                self.forget_device(&mut st, &device.id, 4009, "signed_in_again");
+            }
+            st.devices.insert(device.clone());
+        }
+        if again {
+            self.transfers_released(db, &device.id).await;
+        }
+    }
+
     /// The device asking to join comes in: a device of its own, and its token kept for it to fetch once.
     /// Lets the asking device in, as `person`'s (none: the hub's first person).
     /// The device let in, if it was let in by this call. (The answer that waits for it may have been taken by then.)
@@ -2423,23 +2459,18 @@ impl Hub {
             if pending.device.is_some() || std::mem::replace(&mut pending.admitting, true) {
                 return Ok(None);
             }
-            (
-                pending.name.clone(),
-                pending.kind.clone(),
-                pending.role.clone(),
-                pending.platform.clone(),
-                pending.app_version.clone(),
-            )
+            crate::joining::Coming {
+                name: pending.name.clone(),
+                kind: pending.kind.clone(),
+                role: pending.role.clone(),
+                platform: pending.platform.clone(),
+                app_version: pending.app_version.clone(),
+                install: pending.install.clone(),
+            }
         };
-        let (name, kind, role, platform, app_version) = pending;
-        let added = db
-            .add_device(&name, &kind, &role, &platform, &app_version, person)
-            .await;
+        let added = self.let_in(db, &pending, person).await;
         {
             let mut st = self.lock();
-            if let Ok((device, _)) = &added {
-                st.devices.insert(device.clone());
-            }
             if let Some(pending) = st.joins.get_mut(join_id) {
                 pending.admitting = false;
                 if let Ok((device, token)) = &added {

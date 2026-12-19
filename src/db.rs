@@ -60,9 +60,10 @@ impl Error {
             Error::Sqlx(sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed) => true,
             // 57P0x: shutting down; 53xxx: out of resources; 08xxx: the connection; 25006: a standby. And what took
             // too long or gave way to another (57014, 55P03, 40P01, 40001): nothing was kept, and it may work next time.
+            // 55000: it takes no connections now, as while a backup is put back.
             Error::Sqlx(sqlx::Error::Database(error)) => error.code().is_some_and(|code| {
                 code.len() == 5
-                    && ["57P", "53", "08", "25006", "57014", "55P03", "40P01", "40001"]
+                    && ["57P", "53", "08", "25006", "55000", "57014", "55P03", "40P01", "40001"]
                         .iter()
                         .any(|class| code.starts_with(class))
             }),

@@ -532,7 +532,10 @@ async fn a_database_that_goes_away_and_comes_back() {
         .await
         .unwrap();
     db.query_map(broken, [&name], |_| Ok(())).await.unwrap();
-    assert_eq!(create(&client, token, "lost").await, 503);
+    // More times than there are old connections: what a new one is told counts too.
+    for number in 0..40 {
+        assert_eq!(create(&client, token, "lost").await, 503, "request {number}");
+    }
     assert_eq!(client.get("/healthz", None).await.status, 503);
     ws.send(
         json!({"t": "task", "op": "put", "task": {"id": "offline", "title": "From the phone", "updated_ms": now_ms()}}),
