@@ -5,7 +5,7 @@ The Compose files were written without Docker at hand: their YAML and references
 
 ## Self-hosted
 
-`compose.yaml` in the root, or `ondaero-hub.service`: as before, with SQLite. An update needs no new setting.
+[docker.md](docker.md), or `ondaero-hub.service`: as before, with SQLite. An update needs no new setting.
 
 ## Cloud
 
@@ -82,6 +82,7 @@ ONDAERO_TEST_POSTGRES=postgres://postgres:test@127.0.0.1:54317/postgres ONDAERO_
 
 ## CI
 
-Every push to `main` and pull request: format, Clippy, all tests on both databases, known vulnerabilities, the images and the
-cloud's Compose file. A tag `v*` runs the same and only then makes a *draft* release. To keep a red branch out of
-`main`, make these checks required in the repository's settings; a file cannot do that.
+Every pull request, and every push to `main` before its images are published: format, Clippy, all tests on both
+databases, known vulnerabilities, the images, and the cloud's Compose file. Images are published only if all of it passes
+([container-releases.md](container-releases.md)). To keep a red branch out of `main`, make these checks required in the
+repository's settings; a file cannot do that.

@@ -60,6 +60,11 @@ impl Api {
 
 pub fn router(api: Arc<Api>) -> Router {
     Router::new()
+        .merge(
+            Router::new()
+                .route("/healthz", axum::routing::get(crate::http::healthz))
+                .with_state(api.hub.clone()),
+        )
         .merge(rest::routes())
         .merge(mcp::routes())
         .merge(oauth::routes())

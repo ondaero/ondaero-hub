@@ -12,6 +12,7 @@ use serde_json::json;
 const USAGE: &str = "\
 Usage: ondaero-hub                      run the hub (settings: ONDAERO_HUB_* in the environment, see README.md)
        ondaero-hub --force-mode         run it even if its database was last run in the other mode (MODE)
+       ondaero-hub healthcheck          check the local API or cloud listener and its database
        ondaero-hub devices              list the devices in the hub's database, as JSON
        ondaero-hub users                list the people
        ondaero-hub user add NAME        a new person, with a space and a list of their own
@@ -35,9 +36,39 @@ Usage: ondaero-hub                      run the hub (settings: ONDAERO_HUB_* in 
                                         (docs/MIGRATION.md); the file is only read
        ondaero-hub export-sqlite FILE   the way back: a PostgreSQL database into a new SQLite file, compared too
        ondaero-hub files move           move files from the data folder to the bucket (ONDAERO_HUB_FILES=s3)
-       ondaero-hub healthcheck          whether the hub on this computer is ready (needs ONDAERO_HUB_METRICS_PORT)
        ondaero-hub --version
 A person is the hub's first one unless --user names another (ondaero-hub users); a cloud hub needs --user.";
+
+fn healthcheck(config: &Config) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
+    use std::time::Duration;
+
+    let (bind, port) = if config.cloud.is_some() {
+        (config.bind.unwrap_or(Ipv4Addr::LOCALHOST.into()), config.http_port)
+    } else {
+        (config.api_bind, config.api_port.ok_or("the API is disabled")?)
+    };
+    let host = match bind {
+        IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
+        IpAddr::V6(ip) if ip.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
+    };
+    let timeout = Duration::from_secs(2);
+    let probe = || -> std::io::Result<bool> {
+        let mut client = TcpStream::connect_timeout(&(host, port).into(), timeout)?;
+        client.set_read_timeout(Some(timeout))?;
+        client.set_write_timeout(Some(timeout))?;
+        client.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        let mut status = String::new();
+        BufReader::new(client).read_line(&mut status)?;
+        Ok(status.starts_with("HTTP/1.1 200 "))
+    };
+    probe()
+        .map_err(|e| e.to_string())?
+        .then_some(())
+        .ok_or_else(|| "unhealthy".into())
+}
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -69,6 +100,7 @@ fn main() -> ExitCode {
                 .map_err(|error| error.to_string())
                 .and_then(|runtime| runtime.block_on(ondaero_hub::serve(config)))
         }
+        ["healthcheck"] => healthcheck(&config),
         ["admin", rest @ ..] => admin(&config, rest),
         ["--version" | "-V"] => {
             println!("ondaero-hub {}", ondaero_hub::VERSION);
@@ -79,7 +111,6 @@ fn main() -> ExitCode {
         ["import-sqlite", "--dry-run", file] | ["import-sqlite", file, "--dry-run"] => import(&config, file, true),
         ["files", "move"] => files_move(&config),
         ["export-sqlite", file] => export(&config, file),
-        ["healthcheck"] => healthcheck(&config),
         ["devices"] => with_db(&config, async |db| {
             let listed: Vec<_> = db.devices().await?.iter().map(|device| device.public(false)).collect();
             Ok(json!({"devices": listed}))
@@ -309,18 +340,4 @@ fn files_move(config: &Config) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     println!("{}", json!({"moved": files, "bytes": bytes}));
     Ok(())
-}
-
-/// Whether the running hub answers that it is ready: for a container's health check, in an image with no other program.
-fn healthcheck(config: &Config) -> Result<(), String> {
-    let port = config
-        .metrics_port
-        .ok_or("healthcheck needs ONDAERO_HUB_METRICS_PORT")?;
-    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
-    let (status, text) = runtime.block_on(ondaero_hub::admin::call(port, "", "GET", "/readyz", None))?;
-    if status == 200 {
-        Ok(())
-    } else {
-        Err(text.trim().to_string())
-    }
 }

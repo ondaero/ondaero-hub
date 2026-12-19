@@ -8,13 +8,20 @@ one static program with nothing to install beside it.
 
 ## Install with Docker
 
-One command starts it:
+On a **new Linux host**, run this command from a terminal with `curl` and `sudo`:
 
 ```sh
-git clone https://github.com/ondaero/ondaero-hub && cd ondaero-hub && docker compose up -d
+curl -fsSL https://raw.githubusercontent.com/ondaero/ondaero-hub/main/install.sh | sudo bash
 ```
 
-Then open Ondaero on your computer → **Set up a new hub** → enter the setup code from `docker compose logs hub`:
+The [installer](install.sh) runs as root. It installs Docker Engine and Compose from Docker's
+stable APT repository if Docker is absent, then starts `jokertrup/ondaero-hub:latest` and waits
+for it to become healthy. It supports Ubuntu 22.04, 24.04 and 26.04 LTS, Debian 12 and 13,
+and 64-bit Raspberry Pi OS based on those Debian releases (systemd, AMD64 or ARM64).
+
+Keep the setup code shown in your terminal private. To see it again, run
+`sudo docker compose -f /opt/ondaero-hub/compose.yaml logs hub`. In Ondaero, choose
+**Set up a new hub** and enter the code.
 
 ```
 Setup code for Ondaero: ABCD-EFGH-JKLM (valid 24 h). In the Ondaero app choose Set up a new hub.
@@ -22,11 +29,19 @@ Setup code for Ondaero: ABCD-EFGH-JKLM (valid 24 h). In the Ondaero app choose S
 
 Ondaero finds the hub on your network, or you enter its address. Give your name, an e-mail if you like, and a name for
 the hub. The code works once, for 24 hours; if it runs out before you use it, the hub makes a new one and logs it
-again (it is also in `./data/first-code.txt`). Every next device signs in with a code from a device you already
+again (it is also in `/data/first-code.txt` inside the container). Every next device signs in with a code from a device you already
 have (you confirm it there), with a code by e-mail if the hub has mail set up, or with an invitation for a new
 person.
 
-The data (devices, tasks, the hub's certificate) is kept in `./data`. Back that folder up.
+The named volume mounted at `/data` holds SQLite, files and the hub's certificate. **Upgrading from the
+old Compose file?** Back up the entire `./data` folder and set `HUB_DATA=./data` in `.env` before starting
+the new configuration. Otherwise Compose creates an empty volume and the hub gets a new identity.
+
+The same stable image is available on [Docker Hub](https://hub.docker.com/r/jokertrup/ondaero-hub)
+and [GHCR](https://github.com/ondaero/ondaero-hub/pkgs/container/ondaero-hub).
+The installer stops if the project, its data volume or the required ports are already in use.
+For an existing hub, follow the [backup and update guide](docs/docker.md#offline-backup-update-and-restore).
+For other Linux distributions with Docker, use [manual Compose installation](docs/docker.md#manual-compose-installation).
 
 ## Install without Docker
 
@@ -135,6 +150,9 @@ The database's are in [docs/DATABASE.md](docs/DATABASE.md). A self-hosted hub ne
 
 ### A cloud hub
 
+See [Cloud Compose and HTTPS](docs/cloud.md). Cloud and self-hosted use the same image and SQLite.
+PostgreSQL 17 and external object storage are not implemented.
+
 `ONDAERO_HUB_MODE=cloud` runs the hub as a public service: accounts by e-mail, each seeing only its own devices
 and spaces ([docs/protocol.md](docs/protocol.md#a-cloud-hub)). It is meant for a hosting platform: plain HTTP on
 one port behind the platform's HTTPS proxy, mail required, no discovery, no setup code, no hub owner; MCP with
@@ -209,6 +227,10 @@ cloud, and what has been checked.
 Report security problems as described in [SECURITY.md](SECURITY.md).
 
 ## Development
+
+For developers testing the current `main` branch, use the `develop` tag in a separate
+test directory with its own data volume. See [Docker builds for developers](docs/docker.md#for-developers)
+and [release and registry setup](docs/container-releases.md).
 
 ```sh
 cargo test

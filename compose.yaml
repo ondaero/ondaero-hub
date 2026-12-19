@@ -1,21 +1,21 @@
-# Ondaero Hub on your own computer or server: `docker compose up -d`, then `docker compose logs hub` for the setup
-# code; in the Ondaero app choose Set up a new hub. Host networking lets devices find the server on the local network by themselves.
+# Linux host networking enables LAN discovery. Set HUB_IMAGE to pin a release or digest.
 services:
   hub:
-    build: .
-    image: ondaero-hub:local
+    image: ${HUB_IMAGE:-docker.io/jokertrup/ondaero-hub:latest}
     restart: unless-stopped
     network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     volumes:
-      - ./data:/data
+      - ${HUB_DATA:-hub-data}:/data
     environment:
       ONDAERO_HUB_NAME: "Ondaero Hub"
-      # /readyz and /metrics, on this computer only.
-      ONDAERO_HUB_METRICS_PORT: "47810"
     healthcheck:
       test: ["CMD", "/ondaero-hub", "healthcheck"]
-      interval: 30s
+      interval: 10s
       timeout: 5s
-      start_period: 30s
-    stop_grace_period: 20s
-    mem_limit: 512m
+      retries: 3
+      start_period: 5s
+volumes:
+  hub-data:
