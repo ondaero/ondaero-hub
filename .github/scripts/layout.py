@@ -1,9 +1,11 @@
 """Assemble one OCI index from native BuildKit layouts without changing any blobs."""
 import hashlib
+import io
 import json
 from pathlib import Path
 import shutil
 import sys
+import tarfile
 
 INDEX = "application/vnd.oci.image.index.v1+json"
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
@@ -26,8 +28,9 @@ def read(root, desc):
     return data
 
 
-def validate(root, arch):
-    entries = json.loads((root / "index.json").read_bytes())["manifests"]
+def validate(root, arch, entries=None):
+    if entries is None:
+        entries = json.loads((root / "index.json").read_bytes())["manifests"]
     if len(entries) == 1 and entries[0]["mediaType"] == INDEX:
         entries = json.loads(read(root, entries[0]))["manifests"]
     image, = [d for d in entries if d["platform"]["architecture"] == arch]
@@ -35,6 +38,7 @@ def validate(root, arch):
     check(image["platform"]["os"] == "linux", "wrong platform")
     check(evidence["annotations"]["vnd.docker.reference.digest"] == image["digest"], "wrong subject")
     kinds = set()
+    files = set()
     for desc in (image, evidence):
         check(desc["mediaType"] == MANIFEST, "expected an OCI manifest")
         manifest = json.loads(read(root, desc))
@@ -45,6 +49,13 @@ def validate(root, arch):
             print(f"linux/{arch} | {image['digest']} | {size:,} bytes (compressed layers)")
         for layer in manifest["layers"]:
             data = read(root, layer)
+            if desc == image:
+                # Enforce the scratch file list even for files hidden by later layers.
+                with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
+                    for item in archive:
+                        if not item.isdir():
+                            check(item.isfile(), "unexpected runtime link or device")
+                            files.add(item.name.removeprefix("./"))
             if desc == evidence:
                 statement = json.loads(data)
                 check(any(s["digest"].get("sha256") == image["digest"][7:]
@@ -52,6 +63,7 @@ def validate(root, arch):
                       f"wrong subject for {statement['predicateType']}: {statement['subject']}")
                 check(statement["predicate"], "empty predicate")
                 kinds.add(statement["predicateType"])
+    check(files == {"ondaero-hub", "etc/ssl/certs/ca-certificates.crt"}, "unexpected runtime files")
     check("https://spdx.dev/Document" in kinds, f"missing SPDX SBOM: {kinds}")
     check(any(k.startswith("https://slsa.dev/provenance/") for k in kinds), "missing provenance")
     return [image, evidence]

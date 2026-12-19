@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Ondaero Hub as one static binary (musl), in an image with nothing else in it.
+# Include the allowlisted Cargo manifests in the SBOM for the static musl binary.
+ARG BUILDKIT_SBOM_SCAN_CONTEXT=true
 FROM docker.io/library/rust:1-alpine@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0 AS build
 RUN apk add --no-cache musl-dev ca-certificates
 WORKDIR /src

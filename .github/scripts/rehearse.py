@@ -3,12 +3,13 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import tomllib
 from unittest.mock import patch
 
 import publish
 
 repos = ("localhost:5000/hub/one", "localhost:5000/hub/two")
-version = publish.tomllib.loads(Path("Cargo.toml").read_text())["package"]["version"]
+version = tomllib.loads(Path("Cargo.toml").read_text())["package"]["version"]
 expected = json.loads(Path("release/index.json").read_bytes())["manifests"][0]["digest"]
 execute = publish.command
 

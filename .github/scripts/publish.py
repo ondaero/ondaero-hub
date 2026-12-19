@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import tomllib
 
-from layout import read, check, validate, index
+from layout import read, check, validate
 
 REPOS = ("docker.io/ondaero/ondaero-hub", "ghcr.io/ondaero/ondaero-hub")
 ISSUER = "https://token.actions.githubusercontent.com"
@@ -67,11 +67,7 @@ def inspect(root, expected, version, sha):
         image, = [d for d in entries if d["platform"]["architecture"] == arch]
         evidence, = [d for d in entries if d.get("annotations", {}).get(
             "vnd.docker.reference.digest") == image["digest"]]
-        with tempfile.TemporaryDirectory() as temp:
-            view = Path(temp)
-            (view / "index.json").write_bytes(index([image, evidence]))
-            (view / "blobs").symlink_to((root / "blobs").resolve(), target_is_directory=True)
-            validate(view, arch)
+        validate(root, arch, [image, evidence])
     return entries
 
 
