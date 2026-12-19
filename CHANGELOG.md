@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Tasks in an order made by hand: shared on a list or board (`rank`, `POST /tasks/{id}/move`), each person's own in My
+  day, and a choice per view between by hand and by due date ([task-order.md](docs/task-order.md)). Older apps keep
+  working and leave the order as it is. Migration 22.
 - Calendars: a person connects CalDAV, Google or an iCal link; the hub reads them and gives their events to the person's
   apps and, where the person allows it, to assistants (six MCP tools, `GET /calendars…`). Changes and invitations are
   shown first. Migration 21.

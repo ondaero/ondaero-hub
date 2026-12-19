@@ -79,7 +79,7 @@ async fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         };
         let mut store = Store::open(&path).await.unwrap();
         let db = store.connection();
-        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 21);
+        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 22);
         let version: i64 = db.query_row("PRAGMA user_version", (), |row| row.get(0)).await.unwrap();
         assert_eq!(version, ondaero_hub::store::SCHEMA_VERSION, "{fixture}");
         let users = columns(db, "users").await;
@@ -283,6 +283,9 @@ async fn act(ws: &mut Ws, others: &[String]) {
             json!({"list_id":format!("{SECRET}-list"),"layout":"board"}),
         ),
         ("plan_set", json!({"task_id": task, "day": "2026-12-18"})),
+        ("sort_set", json!({"view": format!("{SECRET}-list"), "sort": "manual"})),
+        ("day_rank_set", json!({"task_id": task, "rank": "V"})),
+        ("task_move", json!({"task_id": task, "rank": "V"})),
         (
             "invite_email",
             json!({"space_id": SECRET, "email": "nobody@example.test"}),
@@ -1972,7 +1975,7 @@ enum Case {
     SelfHost,
 }
 
-const CASES: [(&str, Case); 71] = [
+const CASES: [(&str, Case); 75] = [
     (
         "/mcp",
         Case::Test("a_cloud_hub_serves_mcp_to_api_tokens_and_oauth_clients"),
@@ -2015,6 +2018,7 @@ const CASES: [(&str, Case); 71] = [
     ("/api/v1/people", Case::Own),
     ("/api/v1/spaces", Case::Own),
     ("/api/v1/personal-plan", Case::Own),
+    ("/api/v1/order", Case::Own),
     ("/api/v1/board-invites", Case::Probe),
     ("/api/v1/invites", Case::Own),
     ("/api/v1/tasks", Case::Own),
@@ -2027,6 +2031,9 @@ const CASES: [(&str, Case); 71] = [
     ("/api/v1/lists/{id}/layout", Case::Probe),
     ("/api/v1/spaces/{space}/members/{person}", Case::Probe),
     ("/api/v1/personal-plan/{id}", Case::Probe),
+    ("/api/v1/order/views/{id}", Case::Probe),
+    ("/api/v1/order/my-day/{id}", Case::Probe),
+    ("/api/v1/tasks/{id}/move", Case::Probe),
     ("/api/v1/invites/{id}/accept", Case::Probe),
     ("/api/v1/invites/{id}", Case::Probe),
     ("/api/v1/tasks/{id}", Case::Probe),
@@ -2235,7 +2242,7 @@ async fn no_route_reaches_another_account() {
                 "{id}",
                 match path {
                     _ if path.starts_with("/v1/attachments") => &attachment,
-                    _ if path.starts_with("/api/v1/lists") => &list,
+                    _ if path.starts_with("/api/v1/lists") || path.starts_with("/api/v1/order/views") => &list,
                     _ if path.starts_with("/api/v1/invites") => "binvite000001",
                     _ if path.starts_with("/api/v1/tokens") => &token,
                     _ if path.starts_with("/api/v1/calendars/events") => "bevent",
@@ -2260,6 +2267,9 @@ async fn no_route_reaches_another_account() {
             "{person}" => json!({"role": "viewer"}),
             "board-invites" => json!({"list_id":list,"role":"viewer","email":"guest@example.org"}),
             "layout" => json!({"layout":"board"}),
+            "{id}" if path.contains("order/views") => json!({"sort": "manual"}),
+            "{id}" if path.contains("order/my-day") => json!({"rank": "V"}),
+            "move" => json!({"rank": "V"}),
             "my-day" => json!({"date": "2026-12-18"}),
             "reminder" => json!({"at": "2026-12-19T10:00:00Z"}),
             "comments" => json!({"text": "taken"}),
