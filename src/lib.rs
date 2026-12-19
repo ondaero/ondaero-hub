@@ -11,6 +11,7 @@
 //! - `joining`, `pomodoro`: what they say.
 
 pub mod admin;
+pub mod agents;
 pub mod api;
 pub mod config;
 pub mod db;
@@ -194,7 +195,8 @@ pub fn public_port(public_url: &str) -> u16 {
 
 /// A cloud hub's one router: the device side and the API on the same port, behind the platform's proxy.
 pub fn cloud_router(hub: Arc<hub::Hub>, public_url: &str) -> axum::Router {
-    let api = api::Api::new(Arc::clone(&hub), public_url, Vec::new());
+    let mcp_url = hub.cloud().map(|cloud| cloud.mcp_url.clone());
+    let api = api::Api::at(Arc::clone(&hub), public_url, mcp_url, Vec::new());
     http::cloud_routes(Arc::clone(&hub))
         .merge(http::contact::routes(hub, public_url))
         .merge(api::cloud_routes(api))
@@ -270,6 +272,7 @@ async fn stopped() {
 }
 
 mod hosted_openai;
+pub mod work;
 
 /// While the hub has no devices: its setup code, in the log and in `first-code.txt`, again each time a new one is
 /// made (the last ran out after 24 hours). The file goes once a device is in.

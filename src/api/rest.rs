@@ -15,8 +15,8 @@ use super::{Api, Door, Problem, actor, ops, reply};
 use crate::py::Object;
 use crate::tasks;
 
-type Answer = Result<Response, Problem>;
-type Shared = State<Arc<Api>>;
+pub(super) type Answer = Result<Response, Problem>;
+pub(super) type Shared = State<Arc<Api>>;
 
 pub fn routes() -> Router<Arc<Api>> {
     Router::new()
@@ -87,7 +87,7 @@ async fn openapi(State(api): Shared) -> Response {
 }
 
 /// The body as a JSON object (an empty body is an empty object).
-fn body(bytes: &[u8]) -> Result<Object, Problem> {
+pub(super) fn body(bytes: &[u8]) -> Result<Object, Problem> {
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(Object::new());
     }
@@ -101,7 +101,7 @@ fn body(bytes: &[u8]) -> Result<Object, Problem> {
     }
 }
 
-fn fail(api: &Api) -> impl Fn(crate::tasks::Error) -> Problem + '_ {
+pub(super) fn fail(api: &Api) -> impl Fn(crate::tasks::Error) -> Problem + '_ {
     move |error| Problem::of(api, error)
 }
 
@@ -251,10 +251,10 @@ async fn delete_list(State(api): Shared, headers: HeaderMap, Path(id): Path<Stri
 
 async fn list_tasks(State(api): Shared, headers: HeaderMap, uri: Uri) -> Answer {
     let actor = actor(&api, &headers, Door::Rest).await?;
-    let query = ops::query_of(&query_args(&uri)).map_err(fail(&api))?;
+    let args = query_args(&uri);
     Ok(reply(
         StatusCode::OK,
-        &ops::list_tasks(&api, &actor, &query).await.map_err(fail(&api))?,
+        &ops::list_tasks(&api, &actor, &args).await.map_err(fail(&api))?,
     ))
 }
 

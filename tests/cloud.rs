@@ -78,9 +78,9 @@ async fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         };
         let mut store = Store::open(&path).await.unwrap();
         let db = store.connection();
-        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 18);
+        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 19);
         let version: i64 = db.query_row("PRAGMA user_version", (), |row| row.get(0)).await.unwrap();
-        assert_eq!(version, 18, "{fixture}");
+        assert_eq!(version, 19, "{fixture}");
         let users = columns(db, "users").await;
         for column in [
             "id",
@@ -143,7 +143,7 @@ async fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         let mut store = Store::open(&path).await.unwrap();
         let db = store.connection();
         let version: i64 = db.query_row("PRAGMA user_version", (), |row| row.get(0)).await.unwrap();
-        assert_eq!(version, 18);
+        assert_eq!(version, 19);
         assert_eq!(count_in(db, "person_state").await, 1);
         assert_eq!(count_in(db, "devices").await, devices_before);
     }
@@ -812,7 +812,8 @@ async fn a_phone_waiting_for_a_yes_comes_back_as_itself_with_its_api_tokens() {
         db.execute("UPDATE devices SET name = 'Renamed' WHERE id = ?", [id])
             .await
             .unwrap();
-        ondaero_hub::tasks::add_token(&mut db, person, "key", false, None)
+        let everything = ondaero_hub::agents::Grants::everything();
+        ondaero_hub::tasks::add_token(&mut db, person, "key", false, None, &everything)
             .await
             .unwrap();
         db.execute("UPDATE api_tokens SET device_id = ? WHERE user_id = ?", [id, person])
@@ -1444,23 +1445,11 @@ async fn a_self_hosted_hub_still_shares_its_files() {
 // 10: MCP with an API token, and no OAuth, on a cloud hub
 
 #[tokio::test]
-async fn a_cloud_hub_serves_mcp_to_api_tokens_only() {
+async fn a_cloud_hub_serves_mcp_to_api_tokens_and_oauth_clients() {
     let hub = TestHub::start_cloud().await;
     let world = world(&hub).await;
     let client = hub.client();
     let token = &world.a.tokens[0];
-    for (method, path) in [
-        ("GET", "/.well-known/oauth-protected-resource"),
-        ("GET", "/.well-known/oauth-protected-resource/mcp"),
-        ("GET", "/.well-known/oauth-authorization-server"),
-        ("POST", "/oauth/register"),
-        ("GET", "/oauth/authorize"),
-        ("POST", "/oauth/token"),
-        ("POST", "/oauth/revoke"),
-    ] {
-        let reply = client.request(method, path, Some(token), Some(b"{}".to_vec())).await;
-        assert_eq!(reply.status, 404, "{method} {path}");
-    }
     let (_ws, welcome) = client.connect_ws(token).await;
     assert_eq!(welcome["team_capabilities"]["mcp"], true);
     assert_eq!(welcome["team_capabilities"]["account"], true);
@@ -1469,19 +1458,24 @@ async fn a_cloud_hub_serves_mcp_to_api_tokens_only() {
         .post(
             "/api/v1/tokens",
             Some(token),
-            json!({"name": "script", "scopes": ["tasks:read"]}),
+            json!({"name": "script", "scopes": ["tasks:read"], "all_spaces": true}),
         )
         .await;
     assert_eq!(made.status, 201, "{}", made.text());
     let api_token = made.json()["token"].as_str().unwrap().to_string();
     assert_eq!(client.get("/api/v1/me", Some(&api_token)).await.status, 200);
-    // MCP: no token, an unknown one and a device's own are refused, with no OAuth server pointed to.
+    // MCP: no token, an unknown one and a device's own are refused, and pointed to the OAuth server.
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "list_spaces", "arguments": {}}});
     for refused in [None, Some("odt_unknown"), Some(token.as_str())] {
         let reply = client.post("/mcp", refused, call.clone()).await;
         assert_eq!(reply.status, 401, "{}", reply.text());
-        assert_eq!(reply.headers["www-authenticate"], "Bearer");
+        assert!(
+            reply.headers["www-authenticate"]
+                .to_str()
+                .unwrap()
+                .contains("/.well-known/oauth-protected-resource/mcp")
+        );
     }
     let reply = client.post("/mcp", Some(&api_token), call).await;
     assert_eq!(reply.status, 200, "{}", reply.text());
@@ -1978,7 +1972,10 @@ enum Case {
 }
 
 const CASES: [(&str, Case); 59] = [
-    ("/mcp", Case::Test("a_cloud_hub_serves_mcp_to_api_tokens_only")),
+    (
+        "/mcp",
+        Case::Test("a_cloud_hub_serves_mcp_to_api_tokens_and_oauth_clients"),
+    ),
     ("/api/v1/spaces/{space}/overview", Case::Probe),
     (
         "/v1/transfers",

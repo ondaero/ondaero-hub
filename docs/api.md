@@ -32,9 +32,9 @@ front (Caddy, nginx, a Cloudflare Tunnel), keep `API_BIND=127.0.0.1`, and set `P
 
 A cloud hub (`ONDAERO_HUB_MODE=cloud`, see `docs/protocol.md`) serves REST on its one public port, next to the
 devices' requests, at `ONDAERO_HUB_PUBLIC_URL`; there is no separate API listener. MCP is at `/mcp` there
-too, with an API token (`odt_…`) the person made on a device; it reaches what the person does. There is **no OAuth**
-for now: `/oauth/*` and `/.well-known/oauth-*` are 404, so assistants that only sign in with OAuth cannot connect, and `ondaero-hub signin-code`
-refuses a cloud database. API tokens made on a device (`POST /api/v1/tokens`) work as anywhere.
+too (or at the address of `ONDAERO_HUB_MCP_URL`), with OAuth or an API token (`odt_…`) the person made on a device.
+`/oauth/authorize` sends the person to the website (`/connect`), where they choose what the client sees.
+`ondaero-hub signin-code` refuses a cloud database. See [mcp.md](mcp.md).
 
 What an account reaches is its own: `GET /api/v1/people` lists only the caller and the people they share a space
 with; a task, list, space, invite, token or attachment of another account answers as an unknown one.
@@ -287,7 +287,8 @@ writes one, nor anything a task says, to its log.
 | a device's own token | REST only | the device's person, read and write |
 
 Every operation checks that the task's space has the caller's person in it. Someone else's id answers 404, just
-like an id that does not exist. A read-only token gets 403 `insufficient_scope` when it tries to change
+like an id that does not exist, and so does one of a space this token was not given or the space's owner closed to
+integrations ([mcp.md](mcp.md#what-a-connection-may-do)). A read-only token gets 403 `insufficient_scope` when it tries to change
 something.
 
 Tokens are made on the hub's computer:
@@ -352,6 +353,32 @@ curl -s -X PATCH -H "$T" -H "$J" -H 'If-Match: "4"' $H/tasks/<id> -d '{"assignee
 Dates accept `today` and `tomorrow`. Times are `HH:MM` on the 24-hour clock. A reminder is
 `2026-12-23T10:00` in the hub's time zone, or RFC 3339 with an offset, and must be in the future.
 `DELETE /tasks/<id>` deletes a task for everyone who sees it and cannot be undone (REST only; assistants have no such tool).
+
+## Integrations and agents
+
+Managed with a device's token only (403 for any other): an integration never widens its own rights.
+
+| Request | |
+|---|---|
+| `GET /integrations` | the person's connections and keys, each space's `policy` and `mine`, and `mcp_url` |
+| `PATCH /integrations/{id}` | `name`, `access` (`read`, `write`), and `all_spaces` or `spaces: [{space_id, list_id?, access}]`, `create_spaces` |
+| `DELETE /integrations/{id}` | ends it at once |
+| `GET /integrations/{id}/log` | what it did |
+| `GET`, `PUT /spaces/{space}/integrations` | `policy` (the owner's) and `mine`: `off`, `read` or `write` |
+
+With any token that sees the space:
+
+| Request | |
+|---|---|
+| `GET /agents` | the agents of the spaces the caller sees |
+| `GET /spaces/{space}/statistics` | the dashboard's numbers |
+| `PATCH /tasks/{id}/work` | `priority`, `acceptance`, `agent_id` |
+| `POST /tasks/{id}/status` | `status`, `reason` |
+| `POST`, `DELETE /tasks/{id}/claim` | take it (`lease_minutes`), give it back; for integrations |
+| `POST /tasks/{id}/links`, `/reports` | `kind`, `url`, `title`; `outcome`, `summary` |
+| `GET /tasks/{id}/history` | what agents did with it |
+
+`POST /tokens` also takes `spaces`, `all_spaces` and `create_spaces`.
 
 ## MCP
 
@@ -437,11 +464,8 @@ Checked (`cargo test`, `tests/api.rs`, and a run on a copy of a real hub's datab
 
 Not checked:
 
-- Claude Code or claude.ai as the client. The Claude Code CLI on the test computer was not signed in, so it could
-  not be run.
+- claude.ai, ChatGPT and other cloud clients. (Claude Code and Codex signed in on 2026-12-19, see [mcp.md](mcp.md).)
 - Behind an HTTPS proxy.
-- claude.ai or another cloud client signing in with OAuth.
-- Fetching a real Client ID Metadata Document.
 - The Windows and Android apps themselves: their Tasks screens do not use the hub's lists, My day or reminders yet.
 
 ### Team operations and task views

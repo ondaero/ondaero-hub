@@ -226,6 +226,9 @@ async fn migrate_postgres(db: &mut Db) -> Result<()> {
         if number == 17 {
             device_installs(&mut tx).await?;
         }
+        if number == 18 {
+            integration_columns(&mut tx).await?;
+        }
         tx.execute("INSERT INTO schema_version VALUES (?, ?)", [number + 1, now_ms()])
             .await?;
     }
@@ -405,11 +408,30 @@ impl Db {
     /// A device gone, and with it the API tokens made on it.
     pub async fn remove_device(&mut self, device_id: &str) -> Result<bool> {
         let mut tx = self.begin().await?;
+        let made: Vec<String> = tx
+            .query_map(
+                "SELECT id FROM api_tokens WHERE device_id = ? AND revoked_ms IS NULL",
+                [device_id],
+                |row| row.get(0),
+            )
+            .await?;
         tx.execute(
             "UPDATE api_tokens SET revoked_ms = ? WHERE device_id = ? AND revoked_ms IS NULL",
             params![now_ms(), device_id],
         )
         .await?;
+        for id in made {
+            tx.execute(
+                "UPDATE integrations SET revoked_ms = ? WHERE id = ?",
+                params![now_ms(), id],
+            )
+            .await?;
+            tx.execute(
+                "UPDATE task_work SET agent_id = NULL, claimed_ms = NULL, lease_until_ms = NULL WHERE agent_id = ?",
+                [&id],
+            )
+            .await?;
+        }
         let gone = tx.execute("DELETE FROM devices WHERE id = ?", [device_id]).await? > 0;
         tx.commit().await?;
         Ok(gone)
@@ -487,7 +509,7 @@ impl Db {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 18] = [
+const MIGRATIONS: [&str; 19] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -748,7 +770,154 @@ const MIGRATIONS: [&str; 18] = [
     ",
     // 18: what tells a device's installation from others (`device_installs`).
     "",
+    // 19: outside integrations (`agents`): what each is given, the policies that cut it, what it did; OAuth codes that
+    // outlive a restart; and the work agents share on a task (`work`). Tokens from before keep what they had (`full`,
+    // `all_spaces`) until their person changes it; a space's policy binds them at once.
+    "
+    CREATE TABLE IF NOT EXISTS integrations (
+        id TEXT PRIMARY KEY,
+        eyes TEXT NOT NULL UNIQUE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK(kind IN ('oauth','token')),
+        client_id TEXT,
+        name TEXT NOT NULL,
+        access TEXT NOT NULL CHECK(access IN ('read','write','full')),
+        all_spaces INTEGER NOT NULL DEFAULT 0,
+        create_spaces INTEGER NOT NULL DEFAULT 0,
+        created_ms INTEGER NOT NULL,
+        last_used_ms INTEGER,
+        revoked_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS integrations_user ON integrations (user_id);
+    CREATE TABLE IF NOT EXISTS integration_grants (
+        integration_id TEXT NOT NULL REFERENCES integrations(id) ON DELETE CASCADE,
+        space_id TEXT NOT NULL,
+        list_id TEXT NOT NULL DEFAULT '',
+        access TEXT NOT NULL CHECK(access IN ('off','read','write')),
+        PRIMARY KEY(integration_id, space_id, list_id)
+    );
+    CREATE TABLE IF NOT EXISTS space_policy (
+        space_id TEXT PRIMARY KEY REFERENCES spaces(id) ON DELETE CASCADE,
+        access TEXT NOT NULL CHECK(access IN ('off','read','write')),
+        updated_by TEXT NOT NULL,
+        updated_ms INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS person_space_policy (
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        space_id TEXT NOT NULL,
+        access TEXT NOT NULL CHECK(access IN ('off','read','write')),
+        PRIMARY KEY(user_id, space_id)
+    );
+    CREATE TABLE IF NOT EXISTS integration_log (
+        id TEXT PRIMARY KEY,
+        integration_id TEXT NOT NULL REFERENCES integrations(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        action TEXT NOT NULL,
+        list_id TEXT,
+        task_id TEXT,
+        created_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS integration_log_of ON integration_log (integration_id, created_ms);
+    CREATE INDEX IF NOT EXISTS integration_log_task ON integration_log (task_id);
+    CREATE INDEX IF NOT EXISTS integration_log_created ON integration_log (created_ms);
+    CREATE TABLE IF NOT EXISTS oauth_codes (
+        code_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        client_id TEXT NOT NULL,
+        client_name TEXT NOT NULL,
+        redirect_uri TEXT NOT NULL,
+        challenge TEXT NOT NULL,
+        scopes TEXT NOT NULL,
+        resource TEXT NOT NULL,
+        grants TEXT NOT NULL,
+        expires_ms INTEGER NOT NULL,
+        used_ms INTEGER,
+        integration_id TEXT
+    );
+    CREATE TABLE IF NOT EXISTS task_work (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        priority INTEGER CHECK(priority BETWEEN 0 AND 3),
+        acceptance TEXT NOT NULL DEFAULT '',
+        agent_id TEXT REFERENCES integrations(id) ON DELETE SET NULL,
+        claimed_ms INTEGER,
+        lease_until_ms INTEGER,
+        blocked TEXT,
+        updated_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS task_work_agent ON task_work (agent_id);
+    CREATE TABLE IF NOT EXISTS task_links (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        url TEXT NOT NULL,
+        title TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        integration_id TEXT,
+        created_ms INTEGER NOT NULL,
+        UNIQUE(task_id, url)
+    );
+    CREATE TABLE IF NOT EXISTS task_reports (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        outcome TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        integration_id TEXT,
+        created_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS task_reports_task ON task_reports (task_id);
+    ",
 ];
+
+/// Migration 19, after its text and the columns `integration_columns` adds: the tokens there are become integrations,
+/// and what each integration sees.
+const INTEGRATIONS: &str = "
+    CREATE INDEX IF NOT EXISTS oauth_tokens_integration ON oauth_tokens (integration_id);
+    INSERT INTO integrations (id, eyes, user_id, kind, name, access, all_spaces, create_spaces, created_ms, last_used_ms)
+        SELECT id, 'via:' || id, user_id, 'token', name,
+            CASE WHEN scopes LIKE '%tasks:write%' THEN 'full' ELSE 'read' END, 1, 1, created_ms, last_used_ms
+        FROM api_tokens WHERE revoked_ms IS NULL ON CONFLICT DO NOTHING;
+    INSERT INTO integrations (id, eyes, user_id, kind, client_id, name, access, all_spaces, create_spaces, created_ms)
+        SELECT 'o' || MIN(o.token_hash), 'via:o' || MIN(o.token_hash), o.user_id, 'oauth', o.client_id,
+            COALESCE(MIN(c.name), o.client_id),
+            CASE WHEN MAX(CASE WHEN o.scopes LIKE '%tasks:write%' THEN 1 ELSE 0 END) = 1 THEN 'full' ELSE 'read' END,
+            1, 1, COALESCE(MIN(c.created_ms), MIN(o.expires_ms))
+        FROM oauth_tokens o LEFT JOIN oauth_clients c ON c.client_id = o.client_id 
+        WHERE o.integration_id IS NULL GROUP BY o.user_id, o.client_id ON CONFLICT DO NOTHING;
+    UPDATE oauth_tokens SET integration_id = (SELECT i.id FROM integrations i
+        WHERE i.kind = 'oauth' AND i.user_id = oauth_tokens.user_id AND i.client_id = oauth_tokens.client_id)
+        WHERE integration_id IS NULL;
+    DROP VIEW IF EXISTS agent_access;
+    CREATE VIEW agent_access AS
+        SELECT a.list_id, a.space_id, i.eyes AS user_id,
+            CASE WHEN i.access = 'read' OR COALESCE(p.access, 'write') = 'read' OR COALESCE(mine.access, 'write') = 'read'
+                    OR (i.all_spaces = 0 AND COALESCE(b.access, g.access) <> 'write') THEN 'viewer'
+                WHEN a.role = 'owner' AND i.access <> 'full' THEN 'editor' ELSE a.role END AS role
+        FROM integrations i
+        JOIN list_access a ON a.user_id = i.user_id
+        JOIN lists l ON l.id = a.list_id
+        LEFT JOIN space_policy p ON p.space_id = l.space_id
+        LEFT JOIN person_space_policy mine ON mine.user_id = i.user_id AND mine.space_id = a.space_id
+        LEFT JOIN integration_grants g ON g.integration_id = i.id AND g.space_id = a.space_id AND g.list_id = ''
+        LEFT JOIN integration_grants b ON b.integration_id = i.id AND b.space_id = a.space_id AND b.list_id = a.list_id
+        WHERE i.revoked_ms IS NULL AND COALESCE(p.access, 'write') <> 'off' AND COALESCE(mine.access, 'write') <> 'off'
+            AND (i.all_spaces = 1 OR COALESCE(b.access, g.access, 'off') <> 'off');
+    DROP VIEW IF EXISTS agent_spaces;
+    CREATE VIEW agent_spaces AS
+        SELECT m.space_id, i.eyes AS user_id,
+            CASE WHEN i.access = 'read' OR COALESCE(p.access, 'write') = 'read' OR COALESCE(mine.access, 'write') = 'read'
+                    OR (i.all_spaces = 0 AND COALESCE(g.access, 'off') <> 'write') THEN 'viewer'
+                WHEN m.role = 'owner' AND i.access <> 'full' THEN 'editor' ELSE m.role END AS role
+        FROM integrations i
+        JOIN space_members m ON m.user_id = i.user_id
+        LEFT JOIN space_policy p ON p.space_id = m.space_id
+        LEFT JOIN person_space_policy mine ON mine.user_id = i.user_id AND mine.space_id = m.space_id
+        LEFT JOIN integration_grants g ON g.integration_id = i.id AND g.space_id = m.space_id AND g.list_id = ''
+        WHERE i.revoked_ms IS NULL AND COALESCE(p.access, 'write') <> 'off' AND COALESCE(mine.access, 'write') <> 'off'
+            AND (i.all_spaces = 1 OR COALESCE(g.access, 'off') <> 'off' OR EXISTS (
+                SELECT 1 FROM integration_grants b JOIN lists l ON l.id = b.list_id AND l.deleted = 0
+                WHERE b.integration_id = i.id AND b.space_id = m.space_id AND b.access <> 'off'));
+    ";
 
 /// How many steps `MIGRATIONS` has: a migrated file's `PRAGMA user_version`.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -768,6 +937,7 @@ async fn migrate(db: &mut Db) -> Result<()> {
             15 => mailed_invites(&mut tx).await?,
             16 => attachment_digests(&mut tx).await?,
             17 => device_installs(&mut tx).await?,
+            18 => integration_columns(&mut tx).await?,
             _ => {}
         }
         tx.execute_batch(&format!("PRAGMA user_version = {}", number + 1))
@@ -870,6 +1040,28 @@ async fn people_lang(db: &mut Db) -> Result<()> {
         db.execute("ALTER TABLE users ADD COLUMN lang TEXT", ()).await?;
     }
     Ok(())
+}
+
+/// Migration 19, after its text: which integration an OAuth token is of, and when a refresh token was used; each added
+/// only if it is missing. Then `INTEGRATIONS`.
+async fn integration_columns(db: &mut Db) -> Result<()> {
+    if db.postgres() {
+        db.execute_batch(&postgres(
+            "ALTER TABLE oauth_tokens ADD COLUMN IF NOT EXISTS integration_id TEXT; \
+             ALTER TABLE oauth_tokens ADD COLUMN IF NOT EXISTS used_ms INTEGER",
+        ))
+        .await?;
+        return db.execute_batch(&postgres(INTEGRATIONS)).await;
+    }
+    let have = columns(db, "oauth_tokens").await?;
+    for column in ["integration_id TEXT", "used_ms INTEGER"] {
+        let name = column.split(' ').next().unwrap_or_default();
+        if !have.iter().any(|kept| kept == name) {
+            db.execute(&format!("ALTER TABLE oauth_tokens ADD COLUMN {column}"), ())
+                .await?;
+        }
+    }
+    db.execute_batch(INTEGRATIONS).await
 }
 
 /// Migration 18: `install` of a device (a digest of what it says of itself at sign-in, '' where it never did); a person

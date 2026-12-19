@@ -212,11 +212,7 @@ async fn export(State(admin): Shared, Path(id): Path<String>) -> Answer {
     if known == 0 {
         return Err(Failure::new(StatusCode::NOT_FOUND, "no such account"));
     }
-    let actor = tasks::Actor {
-        user_id: id,
-        write: false,
-        principal: String::new(),
-    };
+    let actor = tasks::Actor::person(&id, false, "");
     Ok(json(
         &tasks::export(db, &actor, &admin.hub.config.clock)
             .await

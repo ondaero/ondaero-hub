@@ -120,7 +120,7 @@ async fn seed(args: &Args) -> Value {
                     let added = db.add_device(&name, kind, "owner", "Load", "1", Some(&person)).await;
                     tokens.push(added.unwrap().1);
                 }
-                let api = tasks::add_token(&mut db, &person, "load", true, None).await.unwrap().1;
+                let api = tasks::add_token(&mut db, &person, "load", true, None, &ondaero_hub::agents::Grants::everything()).await.unwrap().1;
                 // Straight in: `tasks::create_task` is what the runs measure.
                 db.execute(
                     "INSERT INTO tasks (id, title, created_ms, updated_ms, list_id, space_id, created_by, note) \
@@ -146,11 +146,7 @@ async fn seed(args: &Args) -> Value {
     let mut spaces = Vec::new();
     let members = args.number("members", 25);
     for people in accounts.chunks(members).take(args.number("spaces", 0)) {
-        let owner = tasks::Actor {
-            user_id: people[0]["person"].as_str().unwrap().into(),
-            write: true,
-            principal: "load".into(),
-        };
+        let owner = tasks::Actor::person(people[0]["person"].as_str().unwrap(), true, "load");
         let (space, list) = tasks::create_space(&mut db, &owner, "Team").await.unwrap();
         for person in &people[1..] {
             db.execute(

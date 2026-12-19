@@ -12,6 +12,7 @@
 //!
 //! The functions here change only the database; `hub` tells the devices and moves the reminders after them.
 
+use crate::agents::{lists_view, spaces_view};
 use crate::db::{Cell, Db, OptionalExtension, Row};
 use crate::params;
 use jiff::Timestamp;
@@ -208,11 +209,30 @@ pub fn utc(ms: i64) -> Value {
 /// Whoever a request comes from: a person, through a device, an API token or an MCP client.
 #[derive(Clone, Debug)]
 pub struct Actor {
+    /// The person: what is made or changed is theirs.
     pub user_id: String,
+    /// As whom it sees and may change: the person themselves, or an integration (`agents::VIA`), which sees only what
+    /// it was given. Every question of access is asked of these, never of `user_id`.
+    pub eyes: String,
+    /// An integration given only some of what the person has (`agents::not_limited`).
+    pub limited: bool,
     /// The token lets it change things (`tasks:write`), not only read.
     pub write: bool,
     /// Its own id (`device:…`, `token:…`, `oauth:…`): an idempotency key is one caller's.
     pub principal: String,
+}
+
+impl Actor {
+    /// The person themselves, through their own app.
+    pub fn person(user_id: &str, write: bool, principal: impl Into<String>) -> Actor {
+        Actor {
+            user_id: user_id.into(),
+            eyes: user_id.into(),
+            limited: false,
+            write,
+            principal: principal.into(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -286,7 +306,7 @@ impl Role {
 async fn list_role(db: &mut Db, user: &str, list: &str) -> Result<Option<Role>> {
     Ok(db
         .query_row(
-            "SELECT role FROM list_access WHERE user_id=? AND list_id=?",
+            &format!("SELECT role FROM {} WHERE user_id=? AND list_id=?", lists_view(user)),
             [user, list],
             |r| r.get::<_, String>(0),
         )
@@ -295,11 +315,16 @@ async fn list_role(db: &mut Db, user: &str, list: &str) -> Result<Option<Role>> 
         .map(|s| Role::of(&s)))
 }
 
-pub async fn list_layouts(db: &mut Db, user: &str) -> Result<std::collections::BTreeMap<String, String>> {
-    let statement = "SELECT p.list_id,p.layout FROM member_list_layout p
-         JOIN list_access a ON a.list_id=p.list_id AND a.user_id=p.person_id WHERE p.person_id=?";
+pub async fn list_layouts(db: &mut Db, actor: &Actor) -> Result<std::collections::BTreeMap<String, String>> {
+    let statement = format!(
+        "SELECT p.list_id,p.layout FROM member_list_layout p
+         JOIN {} a ON a.list_id=p.list_id WHERE a.user_id=? AND p.person_id=?",
+        lists_view(&actor.eyes)
+    );
     Ok(db
-        .query_map(statement, [user], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_map(&statement, [&actor.eyes, &actor.user_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .await?
         .into_iter()
         .collect())
@@ -309,9 +334,7 @@ pub async fn set_layout(db: &mut Db, actor: &Actor, list: &str, layout: &str) ->
     if !actor.write {
         return Err(Error::Scope);
     }
-    list_role(db, &actor.user_id, list)
-        .await?
-        .ok_or(Error::NotFound("list"))?;
+    list_role(db, &actor.eyes, list).await?.ok_or(Error::NotFound("list"))?;
     if !matches!(layout, "list" | "board") {
         return Err(invalid("layout", "expected list or board"));
     }
@@ -324,10 +347,8 @@ pub async fn set_layout(db: &mut Db, actor: &Actor, list: &str, layout: &str) ->
     Ok(json!({"t":"team_layout_changed","list_id":list,"layout":layout}))
 }
 
-async fn write_board(db: &mut Db, actor: &Actor, list: &str) -> Result<()> {
-    let r = list_role(db, &actor.user_id, list)
-        .await?
-        .ok_or(Error::NotFound("list"))?;
+pub(crate) async fn write_board(db: &mut Db, actor: &Actor, list: &str) -> Result<()> {
+    let r = list_role(db, &actor.eyes, list).await?.ok_or(Error::NotFound("list"))?;
     if !actor.write {
         return Err(Error::Scope);
     }
@@ -446,7 +467,10 @@ pub async fn board_for_event(db: &mut Db, event: &Value) -> Result<Option<String
 async fn role(db: &mut Db, user: &str, space: &str) -> Result<Option<Role>> {
     Ok(db
         .query_row(
-            "SELECT role FROM space_members WHERE user_id = ? AND space_id = ?",
+            &format!(
+                "SELECT role FROM {} WHERE user_id = ? AND space_id = ?",
+                spaces_view(user)
+            ),
             [user, space],
             |row| row.get::<_, String>(0),
         )
@@ -457,7 +481,7 @@ async fn role(db: &mut Db, user: &str, space: &str) -> Result<Option<Role>> {
 
 /// The caller may read what is in `space` (else: not found).
 async fn readable(db: &mut Db, actor: &Actor, space: &str, what: &'static str) -> Result<Role> {
-    role(db, &actor.user_id, space).await?.ok_or(Error::NotFound(what))
+    role(db, &actor.eyes, space).await?.ok_or(Error::NotFound(what))
 }
 
 /// The caller may change what is in `space`.
@@ -474,17 +498,24 @@ async fn writable(db: &mut Db, actor: &Actor, space: &str, what: &'static str) -
 
 /// The spaces a person is in, with their role there.
 pub async fn spaces(db: &mut Db, user: &str) -> Result<Vec<(String, String, Role)>> {
-    let query = "SELECT s.id, s.name, m.role FROM spaces s JOIN space_members m ON m.space_id = s.id \
-         WHERE m.user_id = ? ORDER BY s.created_ms, s.rowid";
+    let query = format!(
+        "SELECT s.id, s.name, m.role FROM spaces s JOIN {} m ON m.space_id = s.id \
+         WHERE m.user_id = ? ORDER BY s.created_ms, s.rowid",
+        spaces_view(user)
+    );
     let rows = db
-        .query_map(query, [user], |row| {
+        .query_map(&query, [user], |row| {
             Ok((row.get(0)?, row.get(1)?, Role::of(&row.get::<_, String>(2)?)))
         })
         .await?;
     let mut result: Vec<_> = rows;
-    let guest = "SELECT a.space_id,l.name,a.role FROM list_access a JOIN lists l ON a.list_id=l.id WHERE a.user_id=? AND a.space_id LIKE 'board:%'";
+    let guest = format!(
+        "SELECT a.space_id,l.name,a.role FROM {} a JOIN lists l ON a.list_id=l.id \
+         WHERE a.user_id=? AND a.space_id LIKE 'board:%'",
+        lists_view(user)
+    );
     result.extend(
-        db.query_map(guest, [user], |r| {
+        db.query_map(&guest, [user], |r| {
             Ok((r.get(0)?, r.get(1)?, Role::of(&r.get::<_, String>(2)?)))
         })
         .await?,
@@ -577,8 +608,9 @@ pub async fn member_wire(db: &mut Db, space: &str, person: &str) -> Result<Optio
 
 /// Who the person is, their spaces (with their role there) and the people of those spaces: the welcome's `me`,
 /// `spaces` and `members`.
-pub async fn team_of(db: &mut Db, user: &str) -> Result<Value> {
-    let spaces = spaces(db, user).await?;
+pub async fn team_of(db: &mut Db, actor: &Actor) -> Result<Value> {
+    let user = actor.user_id.as_str();
+    let spaces = spaces(db, &actor.eyes).await?;
     let wire = |row: &Row| {
         Ok((
             row.get::<_, String>(0)?,
@@ -609,7 +641,23 @@ pub async fn team_of(db: &mut Db, user: &str) -> Result<Value> {
          JOIN lists l ON l.id = a.list_id JOIN space_members m ON m.space_id = l.space_id AND m.user_id = ?1 \
          JOIN users u ON u.id = a.user_id WHERE a.accepted = 1 AND l.deleted = 0 ORDER BY a.list_id, u.id";
     let guests: Vec<(String, Value)> = db.query_map(query, [user], wire).await?;
-    members.extend(guests.into_iter().map(|(_, member)| member));
+    // An integration hears only of the guests of the boards it sees.
+    let seen: Option<std::collections::HashSet<String>> = match crate::agents::is_integration(&actor.eyes) {
+        true => Some(
+            lists_of(db, &actor.eyes)
+                .await?
+                .into_iter()
+                .map(|list| format!("board:{}", list.id))
+                .collect(),
+        ),
+        false => None,
+    };
+    members.extend(
+        guests
+            .into_iter()
+            .filter(|(board, _)| seen.as_ref().is_none_or(|seen| seen.contains(board)))
+            .map(|(_, member)| member),
+    );
     Ok(json!({
         "board_invites":true,
         "me": me_wire(db, user).await?,
@@ -663,7 +711,16 @@ pub async fn create_space_once(
                 return Err(Error::KeyReused);
             }
             let list = list_row(&mut tx, &id).await?.ok_or(Error::NotFound("space"))?;
-            owns(&mut tx, actor, &list.space_id).await?;
+            if actor.limited {
+                write_board(&mut tx, actor, &list.id)
+                    .await
+                    .map_err(|error| match error {
+                        Error::NotFound(_) => Error::NotFound("space"),
+                        other => other,
+                    })?;
+            } else {
+                owns(&mut tx, actor, &list.space_id).await?;
+            }
             tx.commit().await?;
             return Ok((list.space_id.clone(), list, true));
         }
@@ -679,6 +736,12 @@ pub async fn create_space_once(
         params![space, actor.user_id],
     )
     .await?;
+    if actor.limited
+        && let Some(id) = crate::agents::id_of(actor)
+    {
+        // An integration works in the space it made; nobody else's is opened by this.
+        crate::agents::give(&mut tx, id, &space, "", "write").await?;
+    }
     let list = create_list(&mut tx, actor, &name, Some(&space)).await?;
     if let Some(key) = key {
         remember(&mut tx, actor, &key, &crate::store::digest(&name), &list.id, now).await?;
@@ -926,6 +989,7 @@ async fn remove_guest(db: &mut Db, actor: &Actor, list: &str, person: &str) -> R
         return Err(Error::NotFound("member"));
     }
     void_mailed_invites(&mut tx, &board.space_id, Some(list), person).await?;
+    crate::agents::left(&mut tx, person, &format!("board:{list}")).await?;
     let tasks = tasks_to_change(&mut tx, "list_id = ? AND deleted = 0", params![list]).await?;
     let changed = unassign(&mut tx, tasks, person).await?;
     tx.commit().await?;
@@ -1413,6 +1477,7 @@ pub async fn remove_member(db: &mut Db, actor: &Actor, space: &str, person: &str
         params![space, person],
     )
     .await?;
+    crate::agents::left(&mut tx, person, space).await?;
     let tasks = tasks_to_change(&mut tx, "space_id = ? AND deleted = 0", params![space]).await?;
     let changed = unassign(&mut tx, tasks, person).await?;
     tx.commit().await?;
@@ -1990,10 +2055,14 @@ async fn list_to_fill(tx: &mut Db, id: &str) -> Result<Option<List>> {
 
 /// The lists a person sees, space by space.
 pub async fn lists_of(db: &mut Db, user: &str) -> Result<Vec<List>> {
-    let query = "SELECT l.*,m.space_id AS visible_space FROM lists l JOIN list_access m ON m.list_id=l.id JOIN spaces s ON s.id = l.space_id \
-         WHERE m.user_id = ? AND l.deleted = 0 ORDER BY s.created_ms, s.rowid, l.position, l.created_ms, l.rowid";
+    let query = format!(
+        "SELECT l.*,m.space_id AS visible_space FROM lists l JOIN {} m ON m.list_id=l.id \
+         JOIN spaces s ON s.id = l.space_id WHERE m.user_id = ? AND l.deleted = 0 \
+         ORDER BY s.created_ms, s.rowid, l.position, l.created_ms, l.rowid",
+        lists_view(user)
+    );
     Ok(db
-        .query_map(query, [user], |r| {
+        .query_map(&query, [user], |r| {
             let mut l = list_of(r)?;
             l.space_id = r.get("visible_space")?;
             Ok(l)
@@ -2016,16 +2085,19 @@ async fn default_list(db: &mut Db, user: &str) -> Result<List> {
 }
 
 pub async fn list_lists(db: &mut Db, actor: &Actor) -> Result<Vec<Value>> {
-    let spaces = spaces(db, &actor.user_id).await?;
-    let counts = "SELECT t.list_id, COUNT(*) FROM tasks t JOIN list_access a ON a.list_id = t.list_id \
-         WHERE a.user_id = ? AND t.deleted = 0 AND t.done = 0 GROUP BY t.list_id";
+    let spaces = spaces(db, &actor.eyes).await?;
+    let counts = format!(
+        "SELECT t.list_id, COUNT(*) FROM tasks t JOIN {} a ON a.list_id = t.list_id \
+         WHERE a.user_id = ? AND t.deleted = 0 AND t.done = 0 GROUP BY t.list_id",
+        lists_view(&actor.eyes)
+    );
     let open: std::collections::HashMap<String, i64> = db
-        .query_map(counts, [&actor.user_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_map(&counts, [&actor.eyes], |row| Ok((row.get(0)?, row.get(1)?)))
         .await?
         .into_iter()
         .collect();
     let mut out = Vec::new();
-    for list in lists_of(db, &actor.user_id).await? {
+    for list in lists_of(db, &actor.eyes).await? {
         let (space_name, role) = spaces
             .iter()
             .find(|(id, _, _)| *id == list.space_id)
@@ -2077,7 +2149,7 @@ pub async fn create_list(db: &mut Db, actor: &Actor, name: &str, space: Option<&
 /// A list named exactly so (letter case aside) among those the caller sees.
 pub async fn list_named(db: &mut Db, actor: &Actor, name: &str) -> Result<List> {
     let wanted = name.trim().to_lowercase();
-    let mut found: Vec<List> = lists_of(db, &actor.user_id)
+    let mut found: Vec<List> = lists_of(db, &actor.eyes)
         .await?
         .into_iter()
         .filter(|list| list.name.to_lowercase() == wanted)
@@ -2383,7 +2455,7 @@ impl Task {
 pub async fn get_task(db: &mut Db, actor: &Actor, id: &str) -> Result<Task> {
     match task_row(db, id).await? {
         Some((task, false)) => {
-            list_role(db, &actor.user_id, &task.list_id)
+            list_role(db, &actor.eyes, &task.list_id)
                 .await?
                 .ok_or(Error::NotFound("task"))?;
             Ok(task)
@@ -2395,18 +2467,21 @@ pub async fn get_task(db: &mut Db, actor: &Actor, id: &str) -> Result<Task> {
 /// Returns the caller's own planned tasks. Legacy days belong here only for a workspace
 /// with a single member and a personal default list; shared legacy days stay unmodified.
 pub async fn personal_plan(db: &mut Db, actor: &Actor) -> Result<Vec<(String, String)>> {
-    let q = "WITH own AS (
+    let q = format!(
+        "WITH own AS (
             SELECT t.id, CASE WHEN p.task_id IS NOT NULL THEN p.day
                 WHEN EXISTS (SELECT 1 FROM lists l WHERE l.space_id=t.space_id AND l.is_default=1)
                      AND NOT EXISTS (SELECT 1 FROM space_members o
-                         WHERE o.space_id=t.space_id AND o.user_id<>m.user_id)
+                         WHERE o.space_id=t.space_id AND o.user_id<>?2)
                 THEN t.plan_day ELSE NULL END AS day
-            FROM tasks t JOIN list_access m ON m.list_id=t.list_id AND m.user_id=?
-            LEFT JOIN member_task_plan p ON p.task_id=t.id AND p.person_id=m.user_id
+            FROM tasks t JOIN {} m ON m.list_id=t.list_id AND m.user_id=?1
+            LEFT JOIN member_task_plan p ON p.task_id=t.id AND p.person_id=?2
             WHERE t.deleted=0
-         ) SELECT id, day FROM own WHERE day IS NOT NULL ORDER BY day,id";
+         ) SELECT id, day FROM own WHERE day IS NOT NULL ORDER BY day,id",
+        lists_view(&actor.eyes)
+    );
     Ok(db
-        .query_map(q, [&actor.user_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_map(&q, [&actor.eyes, &actor.user_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .await?)
 }
 
@@ -2434,7 +2509,7 @@ async fn task_to_change(tx: &mut Db, actor: &Actor, id: &str) -> Result<Task> {
     let Some((task, false)) = task_in(tx, id, lock).await? else {
         return Err(Error::NotFound("task"));
     };
-    list_role(tx, &actor.user_id, &task.list_id)
+    list_role(tx, &actor.eyes, &task.list_id)
         .await?
         .ok_or(Error::NotFound("task"))?;
     write_board(tx, actor, &task.list_id).await?;
@@ -2449,8 +2524,9 @@ pub async fn tasks_of(db: &mut Db, user: &str) -> Result<Vec<Task>> {
 /// Of the tasks `user` sees, those `filter` (on `t`, its arguments after the first) picks.
 async fn tasks_seen(db: &mut Db, user: &str, filter: &str, more: Vec<crate::db::Val>) -> Result<Vec<Task>> {
     let query = format!(
-        "SELECT t.*,m.space_id AS visible_space FROM tasks t JOIN list_access m ON m.list_id=t.list_id \
-         WHERE m.user_id = ? AND t.deleted = 0 AND {filter} ORDER BY t.created_ms, t.rowid"
+        "SELECT t.*,m.space_id AS visible_space FROM tasks t JOIN {} m ON m.list_id=t.list_id \
+         WHERE m.user_id = ? AND t.deleted = 0 AND {filter} ORDER BY t.created_ms, t.rowid",
+        lists_view(user)
     );
     let mut args = params![user];
     args.extend(more);
@@ -2480,6 +2556,7 @@ pub async fn forget_old(db: &mut Db) -> Result<()> {
     ] {
         db.execute(query, [before]).await?;
     }
+    crate::agents::forget_old(db).await?;
     forget_mailed_invites(db).await
 }
 
@@ -2506,6 +2583,8 @@ pub struct Query {
     pub pinned: Option<bool>,
     /// Only those assigned to this person (`me`: the caller; `none`: to nobody).
     pub assignee: Option<String>,
+    /// Only these tasks (`true`), or all but these (`false`).
+    pub among: Option<(bool, std::collections::HashSet<String>)>,
     /// `created` (the default) or `due`.
     pub sort: Option<String>,
     pub limit: Option<usize>,
@@ -2575,12 +2654,12 @@ pub async fn list_tasks(db: &mut Db, actor: &Actor, clock: &Clock, query: &Query
     };
     if let Some(list) = &query.list_id {
         let found = list_row(db, list).await?.ok_or(Error::NotFound("list"))?;
-        list_role(db, &actor.user_id, &found.id)
+        list_role(db, &actor.eyes, &found.id)
             .await?
             .ok_or(Error::NotFound("list"))?;
     }
     if let Some(space) = &query.space_id
-        && !spaces(db, &actor.user_id).await?.iter().any(|(id, _, _)| id == space)
+        && !spaces(db, &actor.eyes).await?.iter().any(|(id, _, _)| id == space)
     {
         return Err(Error::NotFound("space"));
     }
@@ -2601,7 +2680,7 @@ pub async fn list_tasks(db: &mut Db, actor: &Actor, clock: &Clock, query: &Query
         filter += " AND t.done = ?";
         args.extend(params![i64::from(status == "done")]);
     }
-    let mut found: Vec<(String, Task)> = tasks_seen(db, &actor.user_id, &filter, args)
+    let mut found: Vec<(String, Task)> = tasks_seen(db, &actor.eyes, &filter, args)
         .await?
         .into_iter()
         .filter(|task| query.list_id.as_ref().is_none_or(|list| *list == task.list_id))
@@ -2632,6 +2711,12 @@ pub async fn list_tasks(db: &mut Db, actor: &Actor, clock: &Clock, query: &Query
                 let tag = tag.trim().to_lowercase();
                 task.tags.iter().any(|kept| kept.to_lowercase() == tag)
             })
+        })
+        .filter(|task| {
+            query
+                .among
+                .as_ref()
+                .is_none_or(|(wanted, ids)| ids.contains(&task.id) == *wanted)
         })
         .filter(|task| query.pinned.is_none_or(|pinned| task.pinned == pinned))
         .filter(|task| {
@@ -2798,7 +2883,14 @@ pub async fn create_task(
             if !actor.write {
                 return Err(Error::Scope);
             }
-            default_list(&mut tx, &actor.user_id).await?.id
+            let list = default_list(&mut tx, &actor.user_id).await?.id;
+            if crate::agents::is_integration(&actor.eyes) && list_role(&mut tx, &actor.eyes, &list).await?.is_none() {
+                return Err(invalid(
+                    "list_id",
+                    "say which list: the person's default one is not open to this integration",
+                ));
+            }
+            list
         }
     };
     let list = list_to_fill(&mut tx, &wanted).await?.ok_or(Error::NotFound("list"))?;
@@ -3347,11 +3439,7 @@ pub async fn device_put(db: &mut Db, user: &str, clock: &Clock, put: &Object) ->
     }
     let now = now_ms();
     let updated = py::int_or(put, "updated_ms", now).min(now + CLOCK_AHEAD_MS);
-    let actor = Actor {
-        user_id: user.into(),
-        write: true,
-        principal: String::new(),
-    };
+    let actor = Actor::person(user, true, String::new());
     let mut tx = db.begin().await?;
     let db = &mut *tx;
     let held = task_held(db, &id).await?;
@@ -3669,7 +3757,7 @@ pub async fn delete_list(db: &mut Db, actor: &Actor, id: &str, updated: i64) -> 
     let Some((space, is_default, list_updated)) = kept else {
         return Ok(None);
     };
-    let Some(role) = role(&mut tx, &actor.user_id, &space).await? else {
+    let Some(role) = role(&mut tx, &actor.eyes, &space).await? else {
         return Ok(None);
     };
     if !actor.write {
@@ -3849,11 +3937,7 @@ pub async fn remove_attachment(db: &mut Db, user: &str, id: &str) -> Result<Chan
 
 /// A device acts for its person, reading and writing.
 pub(crate) fn device_actor(user: &str) -> Actor {
-    Actor {
-        user_id: user.into(),
-        write: true,
-        principal: String::new(),
-    }
+    Actor::person(user, true, "")
 }
 
 // Comments on a task: anyone who may change it writes them; everyone who sees it reads them
@@ -3979,6 +4063,7 @@ pub async fn add_token(
     name: &str,
     write: bool,
     expires_ms: Option<i64>,
+    grants: &crate::agents::Grants,
 ) -> Result<(Value, String)> {
     let name = py::clean(name, 60);
     let name = if name.is_empty() { "API".to_string() } else { name };
@@ -3994,6 +4079,20 @@ pub async fn add_token(
         "INSERT INTO api_tokens (id, user_id, name, token_hash, scopes, created_ms, expires_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
         params![id, user, name, crate::store::digest(&token), scopes, now, expires_ms],
     ).await?;
+    let most = match (write, grants.all_spaces) {
+        (false, _) => "read",
+        (true, false) => "write",
+        (true, true) => "full",
+    };
+    let new = crate::agents::NewIntegration {
+        id: &id,
+        person: user,
+        kind: "token",
+        client_id: None,
+        name: &name,
+        access: most,
+    };
+    crate::agents::add(db, &new, grants).await?;
     let shown = json!({"id": id, "user_id": user, "name": name, "scopes": scopes.split(' ').collect::<Vec<_>>(),
                        "created_at": utc(now), "expires_at": expires_ms.map(utc)});
     Ok((shown, token))
@@ -4073,13 +4172,17 @@ pub async fn live_tokens(db: &mut Db, user: &str) -> Result<i64> {
 
 /// Revokes a token of `user` (any person's when `None`); whether there was one.
 pub async fn revoke_token(db: &mut Db, user: Option<&str>, id: &str) -> Result<bool> {
-    Ok(db
+    let gone = db
         .execute(
             "UPDATE api_tokens SET revoked_ms = ? WHERE id = ? AND revoked_ms IS NULL AND (?3 IS NULL OR user_id = ?3)",
             params![now_ms(), id, user],
         )
         .await?
-        > 0)
+        > 0;
+    if gone {
+        crate::agents::end(db, id).await?;
+    }
+    Ok(gone)
 }
 
 /// An object made of the pairs given (for the JSON answers).
@@ -4319,7 +4422,7 @@ pub async fn export(db: &mut Db, actor: &Actor, clock: &Clock) -> Result<Value> 
     Ok(json!({
         "me": me_wire(db, &actor.user_id).await?,
         "exported_ms": now_ms(),
-        "spaces": team_of(db, &actor.user_id).await?,
+        "spaces": team_of(db, actor).await?,
         "lists": list_lists(db, actor).await?,
         "tasks": tasks.iter().map(|task| task.api(clock)).collect::<Vec<_>>(),
         "comments": comments,

@@ -47,7 +47,17 @@ async fn token(hub: &TestHub, person: Option<&str>) -> String {
         Some(person) => person.to_string(),
         None => db.first_user().await.unwrap(),
     };
-    tasks::add_token(&mut db, &user, "test", true, None).await.unwrap().1
+    tasks::add_token(
+        &mut db,
+        &user,
+        "test",
+        true,
+        None,
+        &ondaero_hub::agents::Grants::everything(),
+    )
+    .await
+    .unwrap()
+    .1
 }
 
 async fn call(client: &Client, method: &str, path: &str, token: &str, body: Option<Value>) -> common::Reply {

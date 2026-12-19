@@ -14,6 +14,16 @@
 - While the database is away the hub answers 503 and goes on when it is back.
 - Fixed: the answer to a refused upload could be lost; a device let in could see its request as still waiting; an open
   socket used 256 KiB of buffers.
+- Outside integrations (MCP clients, API tokens) get spaces and boards one by one, to read or to change. A space's owner
+  and each member can close it to them; the strictest rule wins, and a closed space answers as one that does not exist.
+  Every connection is listed with its history and can be ended at once. Tokens from before keep what they had.
+- OAuth on a cloud hub: the person allows a client on the website and chooses what it sees. Codes work once, also across
+  a restart; a copied refresh token ends the connection. `ONDAERO_HUB_MCP_URL` gives MCP an address of its own.
+- For agents sharing a board: claim a task for a while, status, priority, acceptance criteria, links, test reports,
+  history and statistics, over MCP and REST. `create_list` makes a board with columns, and no second one of the name.
+- At most 240 requests a minute and 30 deleted tasks an hour for each integration.
+- A new token of a cloud hub no longer manages invites or changes the account. On a hub of one's own, a token that was
+  cut to some spaces no longer opens the OAuth page. Migration 19.
 - A device that signs in again (its app installed anew) is the same device with a new token, not a second one, when it
   says the same `install` (`/v1/email-signin`, `/v1/join`, `hello`). Migration 18.
 - `DELETE /api/v1/tasks/{id}`. API tokens: at most 50 working ones per person, listed with the device they were made

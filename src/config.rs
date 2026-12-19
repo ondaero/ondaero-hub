@@ -53,6 +53,9 @@ pub struct Cloud {
     pub public_url: String,
     /// The website's address (`ONDAERO_HUB_APP_URL`; the hub's own if not given): links in e-mails open there.
     pub app_url: String,
+    /// The MCP server's address for outside clients (`ONDAERO_HUB_MCP_URL`; `/mcp` of the hub's own if not given): what
+    /// their OAuth tokens are for.
+    pub mcp_url: String,
     /// Whether an e-mail with no account yet may make one (`ONDAERO_HUB_SIGNUP=open`); closed by default.
     pub signup_open: bool,
     /// A verified, single-use sign-in code suffices even for an account with existing devices.
@@ -72,6 +75,7 @@ impl Cloud {
         let public_url = normal_url(public_url).unwrap_or_else(|_| public_url.trim_end_matches('/').to_string());
         Cloud {
             app_url: public_url.clone(),
+            mcp_url: format!("{public_url}/mcp"),
             public_url,
             signup_open: true,
             email_code_only: false,
@@ -381,9 +385,20 @@ impl Config {
                         normal_url(given).map_err(|_| format!("ONDAERO_HUB_APP_URL is not an address: {given}"))?
                     }
                 };
+                let mcp_url = match setting("MCP_URL", "").as_str() {
+                    "" => format!("{public_url}/mcp"),
+                    given => {
+                        let host = given.trim().strip_suffix("/mcp").unwrap_or_default();
+                        let host = normal_url(host).map_err(|_| {
+                            format!("ONDAERO_HUB_MCP_URL is an address that ends with /mcp, not {given}")
+                        })?;
+                        format!("{host}/mcp")
+                    }
+                };
                 Some(Cloud {
                     public_url: public_url.clone(),
                     app_url,
+                    mcp_url,
                     signup_open,
                     email_code_only,
                     limits: Limits {

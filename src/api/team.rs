@@ -62,7 +62,7 @@ pub async fn overview(db: &mut Db, actor: &Actor, clock: &Clock, space: &str, da
     if !(1..=DAYS_MAX).contains(&days) {
         return Err(invalid("days", format!("from 1 to {DAYS_MAX}")));
     }
-    let (_, name, role) = tasks::spaces(db, &actor.user_id)
+    let (_, name, role) = tasks::spaces(db, &actor.eyes)
         .await?
         .into_iter()
         .find(|(id, _, _)| id == space)
@@ -76,7 +76,7 @@ pub async fn overview(db: &mut Db, actor: &Actor, clock: &Clock, space: &str, da
     let (since, soon, today) = (day(1 - days), day(6), day(0));
     let since_ms = clock.moment(&since, None).unwrap_or(0);
 
-    let mut seen: Vec<Seen> = tasks::tasks_of(db, &actor.user_id)
+    let mut seen: Vec<Seen> = tasks::tasks_of(db, &actor.eyes)
         .await?
         .into_iter()
         .filter(|task| task.space_id == space)
@@ -92,7 +92,7 @@ pub async fn overview(db: &mut Db, actor: &Actor, clock: &Clock, space: &str, da
         .collect();
     seen.sort_by(|a, b| a.task.due_date.cmp(&b.task.due_date));
 
-    let lists: Vec<_> = tasks::lists_of(db, &actor.user_id)
+    let lists: Vec<_> = tasks::lists_of(db, &actor.eyes)
         .await?
         .into_iter()
         .filter(|list| list.space_id == space)
@@ -170,13 +170,16 @@ async fn comments(db: &mut Db, actor: &Actor, seen: &[Seen], since_ms: i64) -> R
         None => return Ok(Vec::new()),
     };
     // A guest's space is their board; its tasks carry the space the list is in.
-    let query = "SELECT c.task_id, c.created_by, COALESCE(u.name, ''), c.text, c.created_ms FROM comments c \
+    let query = format!(
+        "SELECT c.task_id, c.created_by, COALESCE(u.name, ''), c.text, c.created_ms FROM comments c \
          JOIN tasks t ON t.id = c.task_id AND t.deleted = 0 \
-         JOIN list_access a ON a.list_id = t.list_id AND a.user_id = ? AND a.space_id = ? \
+         JOIN {} a ON a.list_id = t.list_id AND a.user_id = ? AND a.space_id = ? \
          LEFT JOIN users u ON u.id = c.created_by \
-         WHERE c.deleted = 0 AND c.created_ms >= ? ORDER BY c.created_ms DESC, c.rowid DESC LIMIT ?";
+         WHERE c.deleted = 0 AND c.created_ms >= ? ORDER BY c.created_ms DESC, c.rowid DESC LIMIT ?",
+        crate::agents::lists_view(&actor.eyes)
+    );
     let rows = db
-        .query_map(query, params![actor.user_id, space, since_ms, SHOWN as i64], |row| {
+        .query_map(&query, params![actor.eyes, space, since_ms, SHOWN as i64], |row| {
             let task: String = row.get(0)?;
             let text: String = row.get(3)?;
             let title = titles.get(task.as_str()).copied().unwrap_or_default();

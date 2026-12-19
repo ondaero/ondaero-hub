@@ -2132,7 +2132,11 @@ impl Hub {
             return;
         }
         let people = [person.to_string()];
-        let team = logged(tasks::team_of(db, person).await.map_err(db_error));
+        let team = logged(
+            tasks::team_of(db, &tasks::Actor::person(person, true, ""))
+                .await
+                .map_err(db_error),
+        );
         if let Some(info) = team["spaces"]
             .as_array()
             .and_then(|spaces| spaces.iter().find(|info| info["id"] == space))

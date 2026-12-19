@@ -6,11 +6,7 @@ use ondaero_hub::tasks::{self, Actor, Error};
 use std::path::Path;
 
 fn actor(user_id: String) -> Actor {
-    Actor {
-        user_id,
-        write: true,
-        principal: "test".into(),
-    }
+    Actor::person(&user_id, true, "test")
 }
 
 #[tokio::test]
@@ -251,7 +247,7 @@ async fn board_migration_preserves_v11_accounts_and_tasks() {
             db.query_row("PRAGMA user_version", (), |r| r.get::<_, i64>(0))
                 .await
                 .unwrap(),
-            18
+            19
         );
         assert_eq!(
             db.query_row("SELECT lang FROM users WHERE id=?", [&owner.user_id], |r| r
