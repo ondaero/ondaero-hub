@@ -16,17 +16,25 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
+use crate::calendar::Trouble;
 use crate::hub::Hub;
+use crate::joining::Window;
 use crate::tasks::{self, Actor};
 
+mod approval;
+mod calendar;
 mod fetch;
+mod integrations;
 mod mcp;
 pub mod oauth;
 pub mod ops;
+mod planning;
 mod rest;
+mod roadmap;
 mod team;
 
-pub(crate) use fetch::connector as tls_connector;
+pub(crate) use approval::forget_old as forget_old_approvals;
+pub(crate) use fetch::{connector as tls_connector, public as is_public};
 
 /// A request body is at most this big.
 pub const BODY_MAX: usize = 256 * 1024;
@@ -39,18 +47,58 @@ pub struct Api {
     pub mcp_url: String,
     pub origins: Vec<String>,
     pub oauth: Mutex<oauth::Memory>,
+    /// How often each integration asks, and deletes.
+    limits: Mutex<Limits>,
+    roadmap: roadmap::Feed,
+}
+
+/// An integration's requests a minute, and the tasks it may delete in an hour: one gone wrong neither floods the hub
+/// nor empties a board.
+const CALLS_A_MINUTE: usize = 240;
+const DELETES_AN_HOUR: usize = 30;
+
+struct Limits {
+    calls: Window,
+    roadmap: Window,
+    deletes: Window,
 }
 
 impl Api {
     pub fn new(hub: Arc<Hub>, public_url: &str, origins: Vec<String>) -> Arc<Api> {
+        Api::at(hub, public_url, None, origins)
+    }
+
+    /// With the MCP server at an address of its own.
+    pub fn at(hub: Arc<Hub>, public_url: &str, mcp_url: Option<String>, origins: Vec<String>) -> Arc<Api> {
         let public_url = public_url.trim_end_matches('/').to_string();
         Arc::new(Api {
             hub,
-            mcp_url: format!("{public_url}/mcp"),
+            mcp_url: mcp_url.unwrap_or_else(|| format!("{public_url}/mcp")),
             public_url,
             origins,
             oauth: Mutex::new(oauth::Memory::default()),
+            roadmap: roadmap::Feed::default(),
+            limits: Mutex::new(Limits {
+                roadmap: Window::new(120, 60),
+                calls: Window::new(CALLS_A_MINUTE, 60),
+                deletes: Window::new(DELETES_AN_HOUR, 3600),
+            }),
         })
+    }
+
+    /// Where a client learns who gives tokens for the MCP server (RFC 9728: the well-known part goes before its path).
+    pub fn resource_metadata(&self) -> String {
+        let host = self.mcp_url.strip_suffix("/mcp").unwrap_or(&self.public_url);
+        format!("{host}/.well-known/oauth-protected-resource/mcp")
+    }
+
+    fn limits(&self) -> std::sync::MutexGuard<'_, Limits> {
+        self.limits.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Counts one more task deleted by an integration.
+    pub fn may_delete(&self, actor: &Actor) -> bool {
+        crate::agents::id_of(actor).is_none_or(|id| self.limits().deletes.take(id))
     }
 
     fn memory(&self) -> std::sync::MutexGuard<'_, oauth::Memory> {
@@ -66,21 +114,28 @@ pub fn router(api: Arc<Api>) -> Router {
                 .with_state(api.hub.clone()),
         )
         .merge(rest::routes())
+        .merge(integrations::routes())
         .merge(mcp::routes())
         .merge(oauth::routes())
+        .merge(oauth::own_page())
         .fallback(|| async { not_found() })
         .layer(DefaultBodyLimit::max(BODY_MAX))
         .layer(axum::middleware::from_fn(crate::http::watched))
         .with_state(api)
 }
 
-/// The API's routes for a cloud hub, without a fallback (they are merged with the device side's): REST, and MCP with
-/// an API token a person made on a device of theirs. The OAuth server is not served there (yet).
+/// The API's routes for a cloud hub, without a fallback (they are merged with the device side's): REST, MCP and
+/// the OAuth server, whose consent page is the website's (a person is signed in there).
 pub fn cloud_routes(api: Arc<Api>) -> Router {
     Router::new()
         .merge(rest::routes())
         .merge(rest::cloud_routes())
+        .merge(roadmap::routes())
+        .merge(integrations::routes())
+        .merge(integrations::cloud_routes())
         .merge(mcp::routes())
+        .merge(oauth::routes())
+        .merge(oauth::app_page())
         .layer(DefaultBodyLimit::max(BODY_MAX))
         .with_state(api)
 }
@@ -106,32 +161,42 @@ pub async fn actor(api: &Api, headers: &HeaderMap, door: Door) -> Result<Actor, 
     }
     let mut db = api.hub.db().await?;
     let db = &mut db;
-    if token.starts_with("odt_") {
-        if let Some((id, user, write)) = tasks::token_user(db, &token)
+    let found = if token.starts_with("odt_") {
+        match tasks::token_user(db, &token)
             .await
             .map_err(|error| Problem::of(api, error))?
-            && !api.hub.lock().disabled.contains(&user)
         {
-            return Ok(Actor {
-                user_id: user,
-                write,
-                principal: format!("token:{id}"),
-            });
+            Some((id, _, write)) => crate::agents::caller(db, &id, write, format!("token:{id}"))
+                .await
+                .map_err(|error| Problem::of(api, error))?,
+            None => None,
         }
-    } else if token.starts_with("oda_") {
-        if door == Door::Mcp
-            && let Some(found) = oauth::access(db, &token, &api.mcp_url).await.map_err(Problem::from)?
-        {
+    } else if token.starts_with("oda_") && door == Door::Mcp {
+        oauth::access(db, &token, &api.mcp_url)
+            .await
+            .map_err(|error| Problem::of(api, error))?
+    } else {
+        None
+    };
+    if let Some(mut found) = found {
+        if found.approval && door == Door::Rest {
+            // What needs the person's approval is asked over MCP, which keeps it for them; REST has no way around.
+            found.write = false;
+        }
+        if !api.hub.lock().disabled.contains(&found.user_id) {
+            if !api.limits().calls.take(&found.eyes) {
+                return Err(Problem::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too_many_requests",
+                    "too many requests: wait a minute",
+                ));
+            }
             return Ok(found);
         }
     } else if door == Door::Rest
         && let Some(device) = api.hub.device_of(db, &token).await?
     {
-        return Ok(Actor {
-            user_id: device.user_id,
-            write: true,
-            principal: format!("device:{}", device.id),
-        });
+        return Ok(Actor::person(&device.user_id, true, format!("device:{}", device.id)));
     }
     Err(Problem::unauthorized(
         api,
@@ -166,13 +231,14 @@ impl Problem {
     pub fn unauthorized(api: &Api, door: Door, message: &str) -> Problem {
         let mut problem = Problem::new(StatusCode::UNAUTHORIZED, "unauthorized", message);
         problem.challenge = Some(match door {
-            // A cloud hub has no OAuth server to point to.
-            Door::Mcp if !api.hub.is_cloud() => format!(
-                "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\", scope=\"{}\"",
-                api.public_url,
-                tasks::READ
+            Door::Mcp => format!(
+                // Clients ask for exactly what stands here; the person may still allow only reading.
+                "Bearer resource_metadata=\"{}\", scope=\"{} {}\"",
+                api.resource_metadata(),
+                tasks::READ,
+                tasks::WRITE
             ),
-            _ => "Bearer".into(),
+            Door::Rest => "Bearer".into(),
         });
         problem
     }
@@ -181,17 +247,14 @@ impl Problem {
         let mut problem = Problem::new(
             StatusCode::FORBIDDEN,
             "insufficient_scope",
-            "this token only reads: changes need a token given tasks:write",
+            "this token only reads (changes need tasks:write), or the person approves its changes themselves: then ask \
+             over MCP",
         );
-        if api.hub.is_cloud() {
-            problem.challenge = Some("Bearer error=\"insufficient_scope\"".into());
-            return problem;
-        }
         problem.challenge = Some(format!(
-            "Bearer error=\"insufficient_scope\", scope=\"{} {}\", resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\"",
+            "Bearer error=\"insufficient_scope\", scope=\"{} {}\", resource_metadata=\"{}\"",
             tasks::READ,
             tasks::WRITE,
-            api.public_url
+            api.resource_metadata()
         ));
         problem
     }
@@ -223,6 +286,18 @@ impl Problem {
                 );
                 problem.body["error"]["field"] = json!("email");
                 problem
+            }
+            tasks::Error::Calendar(trouble) => {
+                let (status, code) = match trouble {
+                    Trouble::Changed => (StatusCode::CONFLICT, "calendar_conflict"),
+                    Trouble::Gone => (StatusCode::NOT_FOUND, "not_found"),
+                    Trouble::Denied => (StatusCode::FORBIDDEN, "forbidden"),
+                    Trouble::SignIn => (StatusCode::CONFLICT, "calendar_sign_in"),
+                    Trouble::Address(_) | Trouble::Away | Trouble::Strange(_) => {
+                        (StatusCode::BAD_GATEWAY, "calendar_unavailable")
+                    }
+                };
+                Problem::new(status, code, trouble.text())
             }
             tasks::Error::DefaultList => Problem::new(
                 StatusCode::UNPROCESSABLE_ENTITY,

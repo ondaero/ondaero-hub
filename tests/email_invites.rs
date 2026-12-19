@@ -329,7 +329,10 @@ async fn sharing_a_list_mails_everyone_alike_and_lets_in_to_that_list_only() {
         let mut db = team.hub.hub.db().await.unwrap();
         let db = &mut db;
         let anna = tasks::person_by_email(db, "anna@example.test").await.unwrap().unwrap();
-        tasks::add_token(db, &anna, "Key", true, None).await.unwrap().1
+        tasks::add_token(db, &anna, "Key", true, None, &ondaero_hub::agents::Grants::everything())
+            .await
+            .unwrap()
+            .1
     };
     let keyed = team
         .hub
@@ -470,11 +473,7 @@ async fn a_code_from_before_still_joins() {
     let mut store = common::Store::open(&path).await.unwrap();
     let db = store.connection();
     let (bob, _, _) = tasks::add_user(db, "Bob").await.unwrap();
-    let actor = tasks::Actor {
-        user_id: bob,
-        write: true,
-        principal: "device:x".into(),
-    };
+    let actor = tasks::Actor::person(&bob, true, "device:x");
     let old = "q2kD_8-xY0pLm4TzvS9aBcD1eF2gH3iJ4kL5mN6oP7q";
     assert!(tasks::mailed_invite(db, old).await.unwrap().email.is_none());
     assert!(tasks::claim_email_invite(db, &actor, old).await.unwrap().1);

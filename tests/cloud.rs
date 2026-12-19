@@ -10,6 +10,7 @@ use common::Store;
 use common::{TestHub, Ws};
 use ondaero_hub::config::Mode;
 use ondaero_hub::db::Db;
+use ondaero_hub::db::Val;
 use serde_json::{Value, json};
 
 fn fixtures() -> PathBuf {
@@ -78,9 +79,9 @@ async fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         };
         let mut store = Store::open(&path).await.unwrap();
         let db = store.connection();
-        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 18);
+        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 21);
         let version: i64 = db.query_row("PRAGMA user_version", (), |row| row.get(0)).await.unwrap();
-        assert_eq!(version, 18, "{fixture}");
+        assert_eq!(version, ondaero_hub::store::SCHEMA_VERSION, "{fixture}");
         let users = columns(db, "users").await;
         for column in [
             "id",
@@ -143,7 +144,7 @@ async fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         let mut store = Store::open(&path).await.unwrap();
         let db = store.connection();
         let version: i64 = db.query_row("PRAGMA user_version", (), |row| row.get(0)).await.unwrap();
-        assert_eq!(version, 18);
+        assert_eq!(version, ondaero_hub::store::SCHEMA_VERSION);
         assert_eq!(count_in(db, "person_state").await, 1);
         assert_eq!(count_in(db, "devices").await, devices_before);
     }
@@ -812,7 +813,8 @@ async fn a_phone_waiting_for_a_yes_comes_back_as_itself_with_its_api_tokens() {
         db.execute("UPDATE devices SET name = 'Renamed' WHERE id = ?", [id])
             .await
             .unwrap();
-        ondaero_hub::tasks::add_token(&mut db, person, "key", false, None)
+        let everything = ondaero_hub::agents::Grants::everything();
+        ondaero_hub::tasks::add_token(&mut db, person, "key", false, None, &everything)
             .await
             .unwrap();
         db.execute("UPDATE api_tokens SET device_id = ? WHERE user_id = ?", [id, person])
@@ -1444,23 +1446,11 @@ async fn a_self_hosted_hub_still_shares_its_files() {
 // 10: MCP with an API token, and no OAuth, on a cloud hub
 
 #[tokio::test]
-async fn a_cloud_hub_serves_mcp_to_api_tokens_only() {
+async fn a_cloud_hub_serves_mcp_to_api_tokens_and_oauth_clients() {
     let hub = TestHub::start_cloud().await;
     let world = world(&hub).await;
     let client = hub.client();
     let token = &world.a.tokens[0];
-    for (method, path) in [
-        ("GET", "/.well-known/oauth-protected-resource"),
-        ("GET", "/.well-known/oauth-protected-resource/mcp"),
-        ("GET", "/.well-known/oauth-authorization-server"),
-        ("POST", "/oauth/register"),
-        ("GET", "/oauth/authorize"),
-        ("POST", "/oauth/token"),
-        ("POST", "/oauth/revoke"),
-    ] {
-        let reply = client.request(method, path, Some(token), Some(b"{}".to_vec())).await;
-        assert_eq!(reply.status, 404, "{method} {path}");
-    }
     let (_ws, welcome) = client.connect_ws(token).await;
     assert_eq!(welcome["team_capabilities"]["mcp"], true);
     assert_eq!(welcome["team_capabilities"]["account"], true);
@@ -1469,19 +1459,24 @@ async fn a_cloud_hub_serves_mcp_to_api_tokens_only() {
         .post(
             "/api/v1/tokens",
             Some(token),
-            json!({"name": "script", "scopes": ["tasks:read"]}),
+            json!({"name": "script", "scopes": ["tasks:read"], "all_spaces": true}),
         )
         .await;
     assert_eq!(made.status, 201, "{}", made.text());
     let api_token = made.json()["token"].as_str().unwrap().to_string();
     assert_eq!(client.get("/api/v1/me", Some(&api_token)).await.status, 200);
-    // MCP: no token, an unknown one and a device's own are refused, with no OAuth server pointed to.
+    // MCP: no token, an unknown one and a device's own are refused, and pointed to the OAuth server.
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "list_spaces", "arguments": {}}});
     for refused in [None, Some("odt_unknown"), Some(token.as_str())] {
         let reply = client.post("/mcp", refused, call.clone()).await;
         assert_eq!(reply.status, 401, "{}", reply.text());
-        assert_eq!(reply.headers["www-authenticate"], "Bearer");
+        assert!(
+            reply.headers["www-authenticate"]
+                .to_str()
+                .unwrap()
+                .contains("/.well-known/oauth-protected-resource/mcp")
+        );
     }
     let reply = client.post("/mcp", Some(&api_token), call).await;
     assert_eq!(reply.status, 200, "{}", reply.text());
@@ -1977,8 +1972,11 @@ enum Case {
     SelfHost,
 }
 
-const CASES: [(&str, Case); 59] = [
-    ("/mcp", Case::Test("a_cloud_hub_serves_mcp_to_api_tokens_only")),
+const CASES: [(&str, Case); 71] = [
+    (
+        "/mcp",
+        Case::Test("a_cloud_hub_serves_mcp_to_api_tokens_and_oauth_clients"),
+    ),
     ("/api/v1/spaces/{space}/overview", Case::Probe),
     (
         "/v1/transfers",
@@ -2063,6 +2061,21 @@ const CASES: [(&str, Case); 59] = [
     (
         "/v1/account/delete",
         Case::Test("an_account_exports_and_deletes_itself"),
+    ),
+    ("/api/v1/tags", Case::Own),
+    ("/api/v1/calendars", Case::Own),
+    ("/api/v1/calendars/events", Case::Own),
+    ("/api/v1/calendars/accounts", Case::Own),
+    ("/api/v1/calendars/sync", Case::Own),
+    ("/api/v1/approvals", Case::Own),
+    ("/api/v1/calendars/{id}", Case::Probe),
+    ("/api/v1/calendars/events/{id}", Case::Probe),
+    ("/api/v1/calendars/accounts/{id}", Case::Probe),
+    ("/api/v1/approvals/{id}/approve", Case::Probe),
+    ("/api/v1/approvals/{id}/reject", Case::Probe),
+    (
+        "/api/v1/calendars/google/finish",
+        Case::Test("googles_answer_is_for_the_person_who_asked"),
     ),
     ("/v1/register", Case::SelfHost),
     ("/v1/setup", Case::SelfHost),
@@ -2179,6 +2192,37 @@ async fn no_route_reaches_another_account() {
         )
         .await
         .unwrap();
+        for (query, args) in [
+            (
+                "INSERT INTO calendar_accounts (id, user_id, provider, name, address, next_ms, created_ms) \
+                 VALUES ('baccount', ?, 'caldav', ?, 'http://127.0.0.1:9/', 9999999999999, 1)",
+                vec![world.b.person.as_str(), SECRET],
+            ),
+            (
+                "INSERT INTO calendars (id, account_id, user_id, remote, name) VALUES ('bcalendar', 'baccount', ?, '/', ?)",
+                vec![world.b.person.as_str(), SECRET],
+            ),
+            (
+                "INSERT INTO calendar_events (id, calendar_id, remote, title, start_ms, end_ms) \
+                 VALUES ('bevent', 'bcalendar', '/e', ?, 1, 2)",
+                vec![SECRET],
+            ),
+            (
+                "INSERT INTO pending_changes (id, integration_id, user_id, principal, tool, args, changes, fingerprint, \
+                 by_person, created_ms, expires_ms) \
+                 VALUES ('bchange', ?, ?, 'p', 'create_task', '{}', '[]', 'f', 1, 1, 9999999999999)",
+                vec![token.as_str(), world.b.person.as_str()],
+            ),
+        ] {
+            db.execute(
+                query,
+                args.into_iter()
+                    .map(|text| Val::Text(Some(text.to_string())))
+                    .collect::<Vec<_>>(),
+            )
+            .await
+            .unwrap();
+        }
         space
     };
     let b_things = |path: &str| {
@@ -2194,6 +2238,10 @@ async fn no_route_reaches_another_account() {
                     _ if path.starts_with("/api/v1/lists") => &list,
                     _ if path.starts_with("/api/v1/invites") => "binvite000001",
                     _ if path.starts_with("/api/v1/tokens") => &token,
+                    _ if path.starts_with("/api/v1/calendars/events") => "bevent",
+                    _ if path.starts_with("/api/v1/calendars/accounts") => "baccount",
+                    _ if path.starts_with("/api/v1/calendars") => "bcalendar",
+                    _ if path.starts_with("/api/v1/approvals") => "bchange",
                     _ => &task,
                 },
             )
@@ -2208,6 +2256,7 @@ async fn no_route_reaches_another_account() {
     let body = |path: &str| -> Value {
         match path.rsplit('/').next().unwrap() {
             "{device_id}" | "{id}" if path.contains("lists") || path.contains("devices") => json!({"name": "taken"}),
+            "{id}" if path == "/api/v1/calendars/{id}" => json!({"shown": false}),
             "{person}" => json!({"role": "viewer"}),
             "board-invites" => json!({"list_id":list,"role":"viewer","email":"guest@example.org"}),
             "layout" => json!({"layout":"board"}),
@@ -2227,6 +2276,10 @@ async fn no_route_reaches_another_account() {
         file.as_str(),
         token.as_str(),
         space.as_str(),
+        "baccount",
+        "bcalendar",
+        "bevent",
+        "bchange",
     ];
     let mut probed = 0;
     for source in SOURCES {
@@ -2283,6 +2336,33 @@ async fn no_route_reaches_another_account() {
             .status,
         200
     );
+}
+
+/// The `state` A got from the hub is no use to B, with a code of their own.
+#[tokio::test]
+async fn googles_answer_is_for_the_person_who_asked() {
+    let hub = TestHub::start_cloud().await;
+    let world = world(&hub).await;
+    let client = hub.client();
+    let (a, b) = (world.a.tokens[0].as_str(), world.b.tokens[0].as_str());
+    let asked = client
+        .post("/api/v1/calendars/accounts", Some(a), json!({"provider": "google"}))
+        .await;
+    assert_eq!(asked.status, 200, "{}", asked.text());
+    let open = url::Url::parse(asked.json()["open"].as_str().unwrap()).unwrap();
+    let state = open
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .unwrap()
+        .1
+        .to_string();
+    let path = "/api/v1/calendars/google/finish";
+    let theirs = client.post(path, Some(b), json!({"state": state, "code": "x"})).await;
+    let nobody = client
+        .post(path, Some(b), json!({"state": "unknown", "code": "x"}))
+        .await;
+    assert_eq!((theirs.status, theirs.text()), (nobody.status, nobody.text()));
+    assert_eq!(theirs.status, 422);
 }
 
 /// A file C (who shares a space with A) is offered by A: to B, who shares nothing with them, it is an unknown one.

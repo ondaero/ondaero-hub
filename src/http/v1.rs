@@ -1415,11 +1415,7 @@ async fn invite_signin(
         install: String::new(),
     };
     let (device, token) = account_device(&hub, db, &person, &coming).await?;
-    let actor = tasks::Actor {
-        user_id: person.clone(),
-        write: true,
-        principal: format!("device:{}", device.id),
-    };
+    let actor = tasks::Actor::person(&person, true, format!("device:{}", device.id));
     let (space, joined) = tasks::claim_email_invite(db, &actor, &py::text_of(&data, "code", ""))
         .await
         .map_err(crate::hub::db_error)?;
@@ -1455,11 +1451,7 @@ async fn invite_claim(
     let mut db = hub.db().await?;
     let db = &mut db;
     invite_given(&hub, db, &address, &data).await?;
-    let actor = tasks::Actor {
-        user_id: device.user_id.clone(),
-        write: true,
-        principal: format!("device:{}", device.id),
-    };
+    let actor = tasks::Actor::person(&device.user_id, true, format!("device:{}", device.id));
     let (space, joined) = tasks::claim_email_invite(db, &actor, &py::text_of(&data, "code", ""))
         .await
         .map_err(crate::hub::db_error)?;

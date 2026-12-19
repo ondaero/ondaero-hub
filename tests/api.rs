@@ -21,14 +21,34 @@ async fn share_a_space(hub: &TestHub, person: &str) {
 async fn token(hub: &TestHub, write: bool) -> String {
     let mut db = hub.hub.db().await.unwrap();
     let user = db.first_user().await.unwrap();
-    tasks::add_token(&mut db, &user, "test", write, None).await.unwrap().1
+    tasks::add_token(
+        &mut db,
+        &user,
+        "test",
+        write,
+        None,
+        &ondaero_hub::agents::Grants::everything(),
+    )
+    .await
+    .unwrap()
+    .1
 }
 
 /// A second person, and a token of theirs that writes.
 async fn stranger(hub: &TestHub) -> String {
     let mut db = hub.hub.db().await.unwrap();
     let (user, _, _) = tasks::add_user(&mut db, "Stranger").await.unwrap();
-    tasks::add_token(&mut db, &user, "theirs", true, None).await.unwrap().1
+    tasks::add_token(
+        &mut db,
+        &user,
+        "theirs",
+        true,
+        None,
+        &ondaero_hub::agents::Grants::everything(),
+    )
+    .await
+    .unwrap()
+    .1
 }
 
 async fn call(
@@ -774,6 +794,7 @@ async fn mcp_follows_the_transport_rules() {
             "update_list",
             "list_lists",
             "list_tasks",
+            "list_tags",
             "list_people",
             "list_personal_plan",
             "set_personal_plan",
@@ -786,10 +807,34 @@ async fn mcp_follows_the_transport_rules() {
             "get_task",
             "create_task",
             "update_task",
+            "delete_task",
             "complete_task",
             "reopen_task",
             "set_my_day",
-            "set_reminder"
+            "set_reminder",
+            "get_connection",
+            "list_agents",
+            "claim_task",
+            "release_task",
+            "set_task_status",
+            "set_task_details",
+            "add_task_link",
+            "add_test_report",
+            "get_task_history",
+            "get_statistics",
+            "create_lists",
+            "create_tasks",
+            "update_task_preview",
+            "create_subtasks",
+            "update_subtask",
+            "confirm_preview",
+            "cancel_preview",
+            "get_connected_calendars",
+            "get_events_for_date_range",
+            "get_calendar_event",
+            "create_calendar_events",
+            "update_calendar_events_preview",
+            "delete_calendar_events_preview"
         ]
     );
     // The current one: discover, and headers that must say what the body says.
@@ -834,7 +879,25 @@ async fn mcp_follows_the_transport_rules() {
     )
     .await;
     assert_eq!(unknown.json()["error"]["code"], -32602);
-    let missing = mcp(&api, &writer, "resources/list", json!({}), true).await;
+    let resources = mcp(&api, &writer, "resources/list", json!({}), true).await.json();
+    let uri = &resources["result"]["resources"][0]["uri"];
+    let preview = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "update_task_preview")
+        .unwrap();
+    assert_eq!(uri, &preview["_meta"]["ui"]["resourceUri"]);
+    let view = mcp(&api, &writer, "resources/read", json!({"uri":uri}), true)
+        .await
+        .json();
+    assert!(
+        view["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("confirm_preview")
+    );
+    let missing = mcp(&api, &writer, "unknown/method", json!({}), true).await;
     assert_eq!(
         (missing.status, missing.json()["error"]["code"].clone()),
         (404, json!(-32601))
@@ -967,6 +1030,13 @@ async fn an_mcp_client_signs_in_with_oauth() {
     assert!(refused.text().contains("only reads"));
     let wrong = post(fields("NOPE-NOPE1", false)).await;
     assert!(wrong.text().contains("not valid"));
+    // A token that was cut lets nobody in: the client would get more than the token has.
+    let cut = token(&hub, true).await;
+    {
+        let mut db = hub.hub.db().await.unwrap();
+        db.execute("UPDATE integrations SET all_spaces = 0", ()).await.unwrap();
+    }
+    assert!(post(fields(&cut, true)).await.text().contains("not valid"));
     let allowed = post(fields(&code_write, true)).await;
     assert_eq!(allowed.status, 303, "{}", allowed.text());
     let back = query_of(allowed.headers["location"].to_str().unwrap());
@@ -1075,7 +1145,17 @@ async fn team_space_and_list_from_mcp_are_visible_to_rest_members_only() {
         let mut db = hub.hub.db().await.unwrap();
         let db = &mut db;
         let (id, _, _) = tasks::add_user(db, "Member").await.unwrap();
-        let token = tasks::add_token(db, &id, "member-test", true, None).await.unwrap().1;
+        let token = tasks::add_token(
+            db,
+            &id,
+            "member-test",
+            true,
+            None,
+            &ondaero_hub::agents::Grants::everything(),
+        )
+        .await
+        .unwrap()
+        .1;
         (id, token)
     };
     share_a_space(&hub, &member_id).await;
@@ -1207,11 +1287,7 @@ async fn team_space_and_list_from_mcp_are_visible_to_rest_members_only() {
     // A viewer of the space sees the task but may not comment (403); someone who does not see it gets 404.
     {
         let mut db = hub.hub.db().await.unwrap();
-        let owner_actor = tasks::Actor {
-            user_id: db.first_user().await.unwrap(),
-            write: true,
-            principal: "test".into(),
-        };
+        let owner_actor = tasks::Actor::person(&db.first_user().await.unwrap(), true, "test");
         tasks::set_member(&mut db, &owner_actor, space_id, &member_id, "viewer")
             .await
             .unwrap();
@@ -1256,7 +1332,12 @@ async fn an_assistant_sees_how_the_team_is_doing() {
             [board, &gil],
         ).await
         .unwrap();
-        let mut read = async |id: &str| tasks::add_token(db, id, "reads", false, None).await.unwrap().1;
+        let mut read = async |id: &str| {
+            tasks::add_token(db, id, "reads", false, None, &ondaero_hub::agents::Grants::everything())
+                .await
+                .unwrap()
+                .1
+        };
         let tokens = (read(&vera).await, read(&gil).await);
         (vera, tokens.0, tokens.1)
     };

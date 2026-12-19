@@ -11,7 +11,9 @@
 //! - `joining`, `pomodoro`: what they say.
 
 pub mod admin;
+pub mod agents;
 pub mod api;
+pub mod calendar;
 pub mod config;
 pub mod db;
 pub mod discovery;
@@ -77,6 +79,7 @@ pub async fn serve(config: config::Config) -> Result<(), String> {
             phone_url: config.phone_url.clone(),
             clock: tasks::Clock::new(&config.time_zone)?,
             cloud: config.cloud.clone(),
+            calendar: config.calendars()?,
         },
     )
     .await
@@ -154,6 +157,7 @@ async fn start_work(hub: &Arc<hub::Hub>) -> Result<(), String> {
     hub.start().await.map_err(|error| format!("the database: {error}"))?;
     tokio::spawn(http::clean_often(Arc::clone(hub)));
     tokio::spawn(transfers::sweep(Arc::clone(hub)));
+    tokio::spawn(calendar::keep(Arc::clone(hub)));
     Ok(())
 }
 
@@ -194,7 +198,8 @@ pub fn public_port(public_url: &str) -> u16 {
 
 /// A cloud hub's one router: the device side and the API on the same port, behind the platform's proxy.
 pub fn cloud_router(hub: Arc<hub::Hub>, public_url: &str) -> axum::Router {
-    let api = api::Api::new(Arc::clone(&hub), public_url, Vec::new());
+    let mcp_url = hub.cloud().map(|cloud| cloud.mcp_url.clone());
+    let api = api::Api::at(Arc::clone(&hub), public_url, mcp_url, Vec::new());
     http::cloud_routes(Arc::clone(&hub))
         .merge(http::contact::routes(hub, public_url))
         .merge(api::cloud_routes(api))
@@ -230,6 +235,7 @@ async fn serve_cloud(
             phone_url: None,
             clock: tasks::Clock::new(&config.time_zone)?,
             cloud: Some(cloud.clone()),
+            calendar: config.calendars()?,
         },
     )
     .await
@@ -270,6 +276,7 @@ async fn stopped() {
 }
 
 mod hosted_openai;
+pub mod work;
 
 /// While the hub has no devices: its setup code, in the log and in `first-code.txt`, again each time a new one is
 /// made (the last ran out after 24 hours). The file goes once a device is in.

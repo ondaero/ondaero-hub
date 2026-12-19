@@ -86,6 +86,7 @@ pub struct HubConfig {
     pub clock: tasks::Clock,
     /// Cloud mode (`None`: self-hosted): its address, sign-up and limits.
     pub cloud: Option<crate::config::Cloud>,
+    pub calendar: crate::calendar::Settings,
 }
 
 pub use crate::live::Outgoing;
@@ -293,6 +294,7 @@ pub struct Hub {
     pub mails_queued: AtomicU64,
     pub mails_refused: AtomicU64,
     hosted_assistant: std::sync::OnceLock<crate::hosted_openai::Hosted>,
+    pub calendar: crate::calendar::Service,
 }
 
 /// A database error is logged and the work goes on, as far as it can.
@@ -408,6 +410,7 @@ impl Hub {
             disabled,
         };
         let hub = Arc::new(Hub {
+            calendar: crate::calendar::Service::new(config.calendar.clone()),
             config,
             database,
             storage,
@@ -1094,7 +1097,11 @@ impl Hub {
         for (at, task) in due {
             let (people, first) = self.reminded_people(&mut tx, &task).await?;
             let devices = self.reached(&people, first);
-            let clock = &self.config.clock;
+            // A daily one at 9:00 stays at 9:00 where the person who set it is.
+            let setter = task.remind_by.as_deref().unwrap_or(&task.created_by);
+            let clock = &tasks::clock_of(&mut tx, &self.config.clock, setter)
+                .await
+                .map_err(db_error)?;
             // A repeating reminder moved on: the devices learn its next time.
             moved.extend(
                 tasks::reminded(&mut tx, clock, &task, at, now, devices)
@@ -2047,7 +2054,9 @@ impl Hub {
     }
 
     async fn task(self: &Arc<Self>, db: &mut Db, device: &Device, message: &Object) -> crate::db::Result<()> {
-        let clock = self.config.clock.clone();
+        let clock = tasks::clock_of(db, &self.config.clock, &device.user_id)
+            .await
+            .map_err(db_error)?;
         if message.get("op").and_then(Value::as_str) == Some("delete") {
             let task_id = py::text_of(message, "id", "");
             let updated = py::int_or(message, "updated_ms", now_ms());
@@ -2132,7 +2141,11 @@ impl Hub {
             return;
         }
         let people = [person.to_string()];
-        let team = logged(tasks::team_of(db, person).await.map_err(db_error));
+        let team = logged(
+            tasks::team_of(db, &tasks::Actor::person(person, true, ""))
+                .await
+                .map_err(db_error),
+        );
         if let Some(info) = team["spaces"]
             .as_array()
             .and_then(|spaces| spaces.iter().find(|info| info["id"] == space))

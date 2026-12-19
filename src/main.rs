@@ -163,14 +163,23 @@ fn main() -> ExitCode {
                     };
                     let expires = days.map(|days| ondaero_hub::store::now_ms() + days * 24 * 3600 * 1000);
                     let name = options.get("--name").map_or("API", String::as_str);
-                    let (mut shown, token) =
-                        tasks::add_token(db, &user, name, options.contains_key("--write"), expires).await?;
+                    let (mut shown, token) = tasks::add_token(
+                        db,
+                        &user,
+                        name,
+                        options.contains_key("--write"),
+                        expires,
+                        &ondaero_hub::agents::Grants::everything(),
+                    )
+                    .await?;
                     shown["token"] = json!(token);
                     Ok(shown)
                 })
             })
         }
-        ["signin-code", ..] if config.cloud.is_some() => Err("a cloud hub has no MCP or OAuth sign-in".to_string()),
+        ["signin-code", ..] if config.cloud.is_some() => {
+            Err("on a cloud hub people sign MCP clients in on the website".to_string())
+        }
         ["signin-code", rest @ ..] => options(rest, &["--user"], &["--write"]).and_then(|options| {
             with_db(&config, async |db| {
                 let user = user_of(db, &options, config.cloud.is_some()).await?;

@@ -53,6 +53,12 @@ pub struct Cloud {
     pub public_url: String,
     /// The website's address (`ONDAERO_HUB_APP_URL`; the hub's own if not given): links in e-mails open there.
     pub app_url: String,
+    /// The MCP server's address for outside clients (`ONDAERO_HUB_MCP_URL`; `/mcp` of the hub's own if not given): what
+    /// their OAuth tokens are for.
+    pub mcp_url: String,
+    /// Optional public roadmap source, exactly one space id.
+    pub roadmap: String,
+    pub roadmap_auto: bool,
     /// Whether an e-mail with no account yet may make one (`ONDAERO_HUB_SIGNUP=open`); closed by default.
     pub signup_open: bool,
     /// A verified, single-use sign-in code suffices even for an account with existing devices.
@@ -72,6 +78,9 @@ impl Cloud {
         let public_url = normal_url(public_url).unwrap_or_else(|_| public_url.trim_end_matches('/').to_string());
         Cloud {
             app_url: public_url.clone(),
+            roadmap: String::new(),
+            roadmap_auto: false,
+            mcp_url: format!("{public_url}/mcp"),
             public_url,
             signup_open: true,
             email_code_only: false,
@@ -122,6 +131,18 @@ pub struct Config {
     /// `/metrics`, `/livez` and `/readyz` for the operator's monitoring (`ONDAERO_HUB_METRICS_PORT`; 0, off).
     pub metrics_port: Option<u16>,
     pub metrics_bind: IpAddr,
+    pub calendars: Calendars,
+}
+
+/// Connected calendars (`calendar`).
+#[derive(Clone, Debug)]
+pub struct Calendars {
+    /// The key accounts' passwords are kept under (`ONDAERO_HUB_SECRETS_KEY`); empty: one in the data folder.
+    key: String,
+    /// Calendar servers on the hub's own network, and plain http (`ONDAERO_HUB_CALENDAR_PRIVATE`).
+    pub private: bool,
+    /// The OAuth client for Google Calendar (`ONDAERO_HUB_GOOGLE_CLIENT_ID`, `_SECRET`); none: no Google sign-in.
+    pub google: Option<crate::calendar::google::App>,
 }
 
 #[derive(Clone, Debug)]
@@ -274,7 +295,38 @@ fn s3(source: Source) -> Result<Option<S3Config>, String> {
     Ok(Some(config))
 }
 
+fn calendars(source: Source, mode: Mode, cloud: Option<&Cloud>) -> Result<Calendars, String> {
+    let client = setting_in(source, "GOOGLE_CLIENT_ID", "");
+    let client_secret = secret(source, "GOOGLE_CLIENT_SECRET")?;
+    // The web app's page, which hands the answer on with the person's own token.
+    let page = cloud.map(|cloud| format!("{}/app/calendar/google", cloud.app_url));
+    let redirect = setting_in(source, "GOOGLE_REDIRECT", &page.unwrap_or_default());
+    let google = match (client.is_empty(), client_secret.is_empty()) {
+        (true, true) => None,
+        (false, false) if !redirect.is_empty() => {
+            Some(crate::calendar::google::App::new(&client, &client_secret, &redirect))
+        }
+        (false, false) => return Err("Google Calendar needs ONDAERO_HUB_GOOGLE_REDIRECT, the app's page".into()),
+        _ => return Err("ONDAERO_HUB_GOOGLE_CLIENT_ID and ONDAERO_HUB_GOOGLE_CLIENT_SECRET go together".into()),
+    };
+    let private = setting_in(source, "CALENDAR_PRIVATE", if mode == Mode::Cloud { "0" } else { "1" });
+    Ok(Calendars {
+        key: secret(source, "SECRETS_KEY")?,
+        private: private == "1",
+        google,
+    })
+}
+
 impl Config {
+    /// What the hub's calendars need; makes the key the first time.
+    pub fn calendars(&self) -> Result<crate::calendar::Settings, String> {
+        Ok(crate::calendar::Settings {
+            safe: crate::calendar::Safe::of(&self.calendars.key, &self.data_dir)?,
+            private: self.calendars.private,
+            google: self.calendars.google.clone(),
+        })
+    }
+
     pub fn from_env() -> Result<Config, String> {
         Config::from_source(&|key| std::env::var(key).ok())
     }
@@ -381,9 +433,22 @@ impl Config {
                         normal_url(given).map_err(|_| format!("ONDAERO_HUB_APP_URL is not an address: {given}"))?
                     }
                 };
+                let mcp_url = match setting("MCP_URL", "").as_str() {
+                    "" => format!("{public_url}/mcp"),
+                    given => {
+                        let host = given.trim().strip_suffix("/mcp").unwrap_or_default();
+                        let host = normal_url(host).map_err(|_| {
+                            format!("ONDAERO_HUB_MCP_URL is an address that ends with /mcp, not {given}")
+                        })?;
+                        format!("{host}/mcp")
+                    }
+                };
                 Some(Cloud {
                     public_url: public_url.clone(),
                     app_url,
+                    mcp_url,
+                    roadmap: setting("ROADMAP_SPACE_ID", ""),
+                    roadmap_auto: setting("ROADMAP_AUTO", "") == "1",
                     signup_open,
                     email_code_only,
                     limits: Limits {
@@ -397,6 +462,7 @@ impl Config {
                 })
             }
         };
+        let calendars = calendars(source, mode, cloud.as_ref())?;
         Ok(Config {
             mode,
             force_mode: false,
@@ -439,6 +505,7 @@ impl Config {
             metrics_bind: setting("METRICS_BIND", "127.0.0.1")
                 .parse()
                 .map_err(|_| "ONDAERO_HUB_METRICS_BIND is not an address".to_string())?,
+            calendars,
         })
     }
 }

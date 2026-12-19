@@ -11,12 +11,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use serde_json::{Value, json};
 
-use super::{Api, Door, Problem, actor, ops, reply};
+use super::{Api, Door, Problem, actor, approval, calendar, ops, reply};
 use crate::py::Object;
 use crate::tasks;
 
-type Answer = Result<Response, Problem>;
-type Shared = State<Arc<Api>>;
+pub(super) type Answer = Result<Response, Problem>;
+pub(super) type Shared = State<Arc<Api>>;
 
 pub fn routes() -> Router<Arc<Api>> {
     Router::new()
@@ -29,6 +29,21 @@ pub fn routes() -> Router<Arc<Api>> {
             axum::routing::patch(update_list).delete(delete_list),
         )
         .route("/api/v1/people", get(people))
+        .route("/api/v1/tags", get(list_tags))
+        .route("/api/v1/calendars", get(calendars))
+        .route("/api/v1/calendars/events", get(calendar_events))
+        .route("/api/v1/calendars/events/{id}", get(calendar_event))
+        .route("/api/v1/calendars/accounts", post(calendar_connect))
+        .route(
+            "/api/v1/calendars/accounts/{id}",
+            axum::routing::delete(calendar_disconnect),
+        )
+        .route("/api/v1/calendars/google/finish", post(calendar_google))
+        .route("/api/v1/calendars/sync", post(calendar_sync))
+        .route("/api/v1/calendars/{id}", axum::routing::patch(calendar_choose))
+        .route("/api/v1/approvals", get(approvals))
+        .route("/api/v1/approvals/{id}/approve", post(approve))
+        .route("/api/v1/approvals/{id}/reject", post(reject))
         .route("/api/v1/spaces", get(spaces).post(create_space))
         .route(
             "/api/v1/spaces/{space}/members/{person}",
@@ -87,7 +102,7 @@ async fn openapi(State(api): Shared) -> Response {
 }
 
 /// The body as a JSON object (an empty body is an empty object).
-fn body(bytes: &[u8]) -> Result<Object, Problem> {
+pub(super) fn body(bytes: &[u8]) -> Result<Object, Problem> {
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(Object::new());
     }
@@ -101,7 +116,7 @@ fn body(bytes: &[u8]) -> Result<Object, Problem> {
     }
 }
 
-fn fail(api: &Api) -> impl Fn(crate::tasks::Error) -> Problem + '_ {
+pub(super) fn fail(api: &Api) -> impl Fn(crate::tasks::Error) -> Problem + '_ {
     move |error| Problem::of(api, error)
 }
 
@@ -153,6 +168,79 @@ async fn spaces(State(api): Shared, headers: HeaderMap) -> Answer {
         StatusCode::OK,
         &ops::spaces(&api, &actor).await.map_err(fail(&api))?,
     ))
+}
+
+async fn list_tags(State(api): Shared, headers: HeaderMap, uri: Uri) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest).await?;
+    let found = ops::list_tags(&api, &actor, &query_args(&uri)).await;
+    Ok(reply(StatusCode::OK, &found.map_err(fail(&api))?))
+}
+
+async fn calendars(State(api): Shared, headers: HeaderMap) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest).await?;
+    let found = calendar::list(&api, &actor).await;
+    Ok(reply(StatusCode::OK, &found.map_err(fail(&api))?))
+}
+
+async fn calendar_events(State(api): Shared, headers: HeaderMap, uri: Uri) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest).await?;
+    let found = calendar::range(&api, &actor, &query_args(&uri)).await;
+    Ok(reply(StatusCode::OK, &found.map_err(fail(&api))?))
+}
+
+async fn calendar_event(State(api): Shared, headers: HeaderMap, Path(id): Path<String>) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest).await?;
+    let args = Object::from_iter([("event_id".to_string(), json!(id))]);
+    let found = calendar::one(&api, &actor, &args).await;
+    Ok(reply(StatusCode::OK, &found.map_err(fail(&api))?))
+}
+
+async fn calendar_connect(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest).await?;
+    let done = calendar::connect(&api, &actor, &body(&bytes)?).await;
+    Ok(reply(StatusCode::OK, &done.map_err(fail(&api))?))
+}
+
+async fn calendar_google(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest).await?;
+    let done = calendar::finish_google(&api, &actor, &body(&bytes)?).await;
+    Ok(reply(StatusCode::OK, &done.map_err(fail(&api))?))
+}
+
+async fn calendar_disconnect(State(api): Shared, headers: HeaderMap, Path(id): Path<String>) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest).await?;
+    let done = calendar::disconnect(&api, &actor, &id).await;
+    Ok(reply(StatusCode::OK, &done.map_err(fail(&api))?))
+}
+
+async fn calendar_sync(State(api): Shared, headers: HeaderMap) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest).await?;
+    let done = calendar::sync(&api, &actor).await;
+    Ok(reply(StatusCode::OK, &done.map_err(fail(&api))?))
+}
+
+async fn calendar_choose(State(api): Shared, headers: HeaderMap, Path(id): Path<String>, bytes: Bytes) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest).await?;
+    let done = calendar::choose(&api, &actor, &id, &body(&bytes)?).await;
+    Ok(reply(StatusCode::OK, &done.map_err(fail(&api))?))
+}
+
+async fn approvals(State(api): Shared, headers: HeaderMap) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest).await?;
+    let found = approval::list(&api, &actor).await;
+    Ok(reply(StatusCode::OK, &found.map_err(fail(&api))?))
+}
+
+async fn approve(State(api): Shared, headers: HeaderMap, Path(id): Path<String>) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest).await?;
+    let done = approval::decide(&api, &actor, &id, true).await;
+    Ok(reply(StatusCode::OK, &done.map_err(fail(&api))?))
+}
+
+async fn reject(State(api): Shared, headers: HeaderMap, Path(id): Path<String>) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest).await?;
+    let done = approval::decide(&api, &actor, &id, false).await;
+    Ok(reply(StatusCode::OK, &done.map_err(fail(&api))?))
 }
 
 fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, Problem> {
@@ -251,10 +339,10 @@ async fn delete_list(State(api): Shared, headers: HeaderMap, Path(id): Path<Stri
 
 async fn list_tasks(State(api): Shared, headers: HeaderMap, uri: Uri) -> Answer {
     let actor = actor(&api, &headers, Door::Rest).await?;
-    let query = ops::query_of(&query_args(&uri)).map_err(fail(&api))?;
+    let args = query_args(&uri);
     Ok(reply(
         StatusCode::OK,
-        &ops::list_tasks(&api, &actor, &query).await.map_err(fail(&api))?,
+        &ops::list_tasks(&api, &actor, &args).await.map_err(fail(&api))?,
     ))
 }
 

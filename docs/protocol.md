@@ -171,7 +171,7 @@ kind and platform).
   new address; `profile {email_code}` (the code as typed) makes it the account's e-mail. An address someone else
   has is `invalid` only then. An account's e-mail is never removed.
 - `person_invite_create` is `forbidden` (people sign up themselves), `welcome.team_capabilities` has
-  `person_invites: false`, `mcp: true` (at `/mcp`, with an API token) and `account: true`. `account: true` (absent on a self-hosted hub) tells an app
+  `person_invites: false`, `mcp: true` (at `/mcp`, with OAuth or an API token) and `account: true`. `account: true` (absent on a self-hosted hub) tells an app
   it is on an account hub: a device is its account's, signs in by e-mail code, and may delete the account; `/v1/info`
   says the same with `"cloud": true`.
 - Sent files (`/v1/files`) are only the account's devices' to fetch; another account's id is 404. A file is at

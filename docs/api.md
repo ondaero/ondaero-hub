@@ -32,9 +32,9 @@ front (Caddy, nginx, a Cloudflare Tunnel), keep `API_BIND=127.0.0.1`, and set `P
 
 A cloud hub (`ONDAERO_HUB_MODE=cloud`, see `docs/protocol.md`) serves REST on its one public port, next to the
 devices' requests, at `ONDAERO_HUB_PUBLIC_URL`; there is no separate API listener. MCP is at `/mcp` there
-too, with an API token (`odt_…`) the person made on a device; it reaches what the person does. There is **no OAuth**
-for now: `/oauth/*` and `/.well-known/oauth-*` are 404, so assistants that only sign in with OAuth cannot connect, and `ondaero-hub signin-code`
-refuses a cloud database. API tokens made on a device (`POST /api/v1/tokens`) work as anywhere.
+too (or at the address of `ONDAERO_HUB_MCP_URL`), with OAuth or an API token (`odt_…`) the person made on a device.
+`/oauth/authorize` sends the person to the website (`/connect`), where they choose what the client sees.
+`ondaero-hub signin-code` refuses a cloud database. See [mcp.md](mcp.md).
 
 What an account reaches is its own: `GET /api/v1/people` lists only the caller and the people they share a space
 with; a task, list, space, invite, token or attachment of another account answers as an unknown one.
@@ -287,7 +287,8 @@ writes one, nor anything a task says, to its log.
 | a device's own token | REST only | the device's person, read and write |
 
 Every operation checks that the task's space has the caller's person in it. Someone else's id answers 404, just
-like an id that does not exist. A read-only token gets 403 `insufficient_scope` when it tries to change
+like an id that does not exist, and so does one of a space this token was not given or the space's owner closed to
+integrations ([mcp.md](mcp.md#what-a-connection-may-do)). A read-only token gets 403 `insufficient_scope` when it tries to change
 something.
 
 Tokens are made on the hub's computer:
@@ -351,7 +352,69 @@ curl -s -X PATCH -H "$T" -H "$J" -H 'If-Match: "4"' $H/tasks/<id> -d '{"assignee
 
 Dates accept `today` and `tomorrow`. Times are `HH:MM` on the 24-hour clock. A reminder is
 `2026-12-23T10:00` in the hub's time zone, or RFC 3339 with an offset, and must be in the future.
-`DELETE /tasks/<id>` deletes a task for everyone who sees it and cannot be undone (REST only; assistants have no such tool).
+`DELETE /tasks/<id>` and MCP `delete_task(task_id)` delete one task for everyone who sees it. This cannot be undone.
+Both require `tasks:write` and edit access to the board. An integration shares one limit of 30 deletions per hour
+across REST and MCP. A task held by another agent cannot be deleted by the integration.
+
+## Integrations and agents
+
+Managed with a device's token only (403 for any other): an integration never widens its own rights.
+
+| Request | |
+|---|---|
+| `GET /integrations` | the person's connections and keys, each space's `policy` and `mine`, and `mcp_url` |
+| `PATCH /integrations/{id}` | `name`, `access` (`read`, `write`), and `all_spaces` or `spaces: [{space_id, list_id?, access}]`, `create_spaces`, `calendar` (`off`, `read`, `write`), `approval` (every change waits for the person) |
+| `DELETE /integrations/{id}` | ends it at once |
+| `GET /integrations/{id}/log` | what it did |
+| `GET`, `PUT /spaces/{space}/integrations` | `policy` (the owner's) and `mine`: `off`, `read` or `write` |
+
+With any token that sees the space:
+
+| Request | |
+|---|---|
+| `GET /agents` | the agents of the spaces the caller sees |
+| `GET /spaces/{space}/statistics` | the dashboard's numbers |
+| `PATCH /tasks/{id}/work` | `priority`, `acceptance`, `agent_id` |
+| `POST /tasks/{id}/status` | `status`, `reason` |
+| `POST`, `DELETE /tasks/{id}/claim` | take it (`lease_minutes`), give it back; for integrations |
+| `POST /tasks/{id}/links`, `/reports` | `kind`, `url`, `title`; `outcome`, `summary` |
+| `GET /tasks/{id}/history` | what agents did with it |
+
+`POST /tokens` also takes `spaces`, `all_spaces`, `create_spaces`, `calendar` and `approval`. A token with `approval` only
+reads over REST; its writes go through MCP, where they wait for the person.
+
+## Time zones
+
+`today`, `tomorrow 09:00` and times without an offset are read where the person is: the zone they chose
+(`PATCH /me` with `time_zone`, an IANA name; `null` goes back), else the one their device told, else the hub's
+(`ONDAERO_HUB_TZ`). `GET /me` says which (`time_zone_from`: `chosen`, `device`, `hub`). Dates without a time never move.
+
+## Calendars and approvals
+
+| Request | |
+|---|---|
+| `GET /calendars` | connected calendars; a device also sees the accounts |
+| `GET /calendars/events` | `start_date`, `end_date`, `calendar_ids`, `query`, `limit`, `cursor` |
+| `GET /calendars/events/{id}` | one event |
+| `POST /calendars/accounts` | `provider`: `caldav` (`address`, `username`, `password`), `ics` (`address`) or `google` (answers `open`, the page to go to) |
+| `POST /calendars/google/finish` | `state`, `code` as Google sent them back |
+| `DELETE /calendars/accounts/{id}`, `POST /calendars/sync` | forget an account; read all now |
+| `PATCH /calendars/{id}` | `shown`, `agents` (`off`, `read`, `write`) |
+| `GET /approvals`, `POST /approvals/{id}/approve`, `/reject` | what assistants ask for, and the person's answer |
+| `GET /tags` | tags in use, `space_id` to narrow |
+
+All but the reading of calendars, events and tags is for a device's token only. Events are made and changed through MCP:
+see [Calendars](mcp.md#calendars). Passwords and refresh tokens are kept encrypted (`ONDAERO_HUB_SECRETS_KEY`) and never
+given back.
+
+## Planning
+
+- `GET /api/v1/tasks` and `list_tasks` accept `column_id` with `list_id`. The first column
+  includes tasks with no explicit column. Filtering happens before pagination.
+- Subtasks may include `assignee_ids` for board editors. An empty array or null clears the assignment.
+  Older clients that omit the field keep existing owners for each retained step id.
+- [Planning through MCP](mcp.md#planning-through-mcp) documents batches, individual steps,
+  previews and the MCP Apps resource. These tools use the same connection permissions as single operations.
 
 ## MCP
 
@@ -369,11 +432,12 @@ Tools:
 | `update_list` | `list_id`, `name`, `columns` (all of them, in order; keep an `id` to keep that column) |
 | `delete_list` | `list_id`: the list and all its tasks go (never a person's default list) |
 | `list_people` | none: the caller, their spaces and the people in them |
-| `list_tasks` | `list_id`, `status`, `due_from`, `due_to`, `my_day`, `query`, `tag`, `pinned`, `assignee`, `sort`, `limit`, `cursor` |
+| `list_tasks` | `list_id`, `column_id`, `status`, `due_from`, `due_to`, `my_day`, `query`, `tag`, `pinned`, `assignee`, `sort`, `limit`, `cursor` |
 | `get_task` | `task_id` |
 | `create_task` | `title`, `note`, `list_id` or `list_name`, `due_date`, `due_time`, `my_day`, `reminder_at`, `reminder_repeat`, `pinned`, `tags`, `subtasks`, `assignee_ids`, `column_id`, `request_id` |
 | `update_task` | `task_id`, `expected_version`, and the fields to change (`null` clears) |
 | `complete_task`, `reopen_task` | `task_id` |
+| `delete_task` | `task_id` only. Returns `{"task_id":"…","deleted":true}`. A deleted or inaccessible task returns `not_found`. |
 | `set_my_day` | `task_id`, `date` (`null` takes it out) |
 | `set_reminder` | `task_id`, `at` (`null` takes it away), `repeat` |
 
@@ -437,11 +501,8 @@ Checked (`cargo test`, `tests/api.rs`, and a run on a copy of a real hub's datab
 
 Not checked:
 
-- Claude Code or claude.ai as the client. The Claude Code CLI on the test computer was not signed in, so it could
-  not be run.
+- claude.ai, ChatGPT and other cloud clients. (Claude Code and Codex signed in on 2026-12-19, see [mcp.md](mcp.md).)
 - Behind an HTTPS proxy.
-- claude.ai or another cloud client signing in with OAuth.
-- Fetching a real Client ID Metadata Document.
 - The Windows and Android apps themselves: their Tasks screens do not use the hub's lists, My day or reminders yet.
 
 ### Team operations and task views
@@ -456,3 +517,51 @@ Not checked:
 - Board invitations expire in seven days. They appear in `GET /api/v1/invites` with `list_id` and the board title in `space_name`. Use the existing acceptance and pending revocation endpoints with the encoded invite ID. Acceptance creates a board-specific group with ID `board:<list_id>` for navigation and role checks. It grants no rights to sibling lists or workspace administration. Existing workspace membership takes precedence.
 - Invite a person who already shares a space with you using `create_invite(space_id,person_id,role)` or REST `POST /api/v1/invites`; anyone else, like an unknown id, is not found (others are invited by email from a device). Role is editor or viewer. Membership changes only after that person accepts via `accept_invite(invite_id)` or `POST /api/v1/invites/{id}/accept`. Their `list_invites` or REST GET shows pending invites; the owner can revoke with `revoke_invite` or REST DELETE. This does not email the recipient.
 - For **your own** My Day in a shared workspace, use `list_personal_plan()` and `set_personal_plan(task_id,day)`, or REST `GET /api/v1/personal-plan` and `PUT /api/v1/personal-plan/{task_id}` with `{"day":"YYYY-MM-DD"}`. Pass `null` explicitly to clear a selection. The result lists task IDs and plan dates visible only to the caller. This does not change other members’ plans or the task’s deadline; `my_day` on the legacy task endpoints keeps its previous semantics.
+
+## Public roadmap (cloud only, schema 20)
+
+Disabled by default. The operator sets `ONDAERO_HUB_ROADMAP_SPACE_ID` to the single approved space ID.
+The space must also be named exactly **Ondaero Development Dashboard**. The request never selects a
+space. The configured ID has no fallback, including to a different space with the same name. A rename
+hides the feed until the original name returns. With the setting empty, the routes return 404.
+By default a task needs separate owner approval. Set `ONDAERO_HUB_ROADMAP_AUTO=1` to publish
+every live task on every live list in that space automatically, including future tasks. Manual
+copies are ignored and all three per-task publication methods return 404 in automatic mode.
+Moving out or deleting removes the card. Moving in publishes it. Disabling automatic mode
+restores manual approvals, so check any saved copies before switching modes.
+
+Automatic cards carry only controlled English and Russian topic labels (`title` and `title_ru`),
+a public ID derived with a private per-database salt, a stage, the UTC day of the last task
+update in `updated_ms` and fixed area and platform classifications (possibly no platforms).
+No description, source text, source IDs, links, people, or precise timestamps are returned.
+An unmatched subject gets a neutral product label. Activity counts and dates are public.
+
+* `GET /api/v1/roadmap` requires no authentication. Optional `area` and `platform` filters combine.
+  Use `offset` (default 0) and `limit` (1–100, default 40). The answer contains `cards`, `total`, `counts`
+  by stage, `next` (offset or null), `completed_7d` and `completed_30d`. Counts cover all matching
+  cards before the optional `stage` filter. This filter accepts planned, developing, testing and
+  released. It applies to cards, total and next. Completion counts use the current completed tasks with a recorded completion in the
+  rolling window, including completions before approval. Reopening or revoking removes them.
+  Each manually approved card has a separate random `id`, `title`, `description`, `area`, `platforms`, `status` and
+  `updated_ms` (Unix milliseconds of publication, public edit or task status/column change).
+  Done tasks or Done columns map to `released`, Review and Testing to `testing`, In Progress to
+  `developing`, everything else to `planned`. Column matching follows Hub status aliases.
+* `GET /api/v1/roadmap/events` is anonymous SSE. Each message says only `refresh`. Re-fetch the
+  current page on connect, reconnect and events. One worker checks the public snapshot every two
+  seconds while subscribed. The two public routes share 120 requests per minute per client address.
+  Configure trusted proxies correctly and proxy SSE without buffering. No CDN or disk cache. Use
+  the ETag in memory with If-None-Match. The Hub rechecks the current projection before replying 304.
+* `GET /api/v1/tasks/{id}/roadmap` returns `{"card":null}` or the approved copy. In manual mode only a device
+  session belonging to a space owner can read or change it. Outside this space and for other
+  members it returns 404. API keys and MCP clients cannot manage publication.
+  `PUT` replaces the approved copy and publishes it immediately. Supply only `title` (1–90),
+  `description` (1–360), `platforms` (one or more distinct Web, Windows, Linux, Android, Hub)
+  and `area` (workspace, devices, island, integrations, cloud). No private fields are copied.
+  `DELETE` revokes it. Moving to another list or deleting the task also revokes approval.
+  Owners must review public wording for privacy, security and commercial sensitivity. Validation
+  rejects unknown fields, links with a scheme and common credential markers, but cannot judge meaning.
+
+For rollback, disable the setting and restart Hub, verify 404 and remove the site link or revert Web.
+Leave the additive table in place. To permanently revoke, unpublish before disabling the endpoint.
+Take a database backup before migration. Older PostgreSQL binaries require their matching schema.
+Do not downgrade a live database or overwrite newer tasks with a backup.

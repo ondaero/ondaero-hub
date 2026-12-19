@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ondaero</title>
+<style>
+  :root {color-scheme:light dark;font:14px/1.45 system-ui,sans-serif;color:var(--color-text-primary,CanvasText)}
+  body {margin:0;padding:16px}
+  h1 {font-size:18px;margin:0}
+  h2 {font-size:15px;margin:0 0 8px;overflow-wrap:anywhere}
+  main {max-height:55vh;overflow:auto}
+  article {border-top:1px solid #8885;padding:12px 0}
+  dl {margin:0;display:grid;grid-template-columns:minmax(70px,1fr) minmax(0,3fr);gap:6px 12px}
+  dt {opacity:.8;overflow-wrap:anywhere}
+  dd {margin:0;white-space:pre-wrap;overflow-wrap:anywhere;unicode-bidi:plaintext}
+  del,ins {display:block;text-decoration:none;padding:3px 7px;border-radius:4px}
+  del {background:#de58581a;text-decoration:line-through}
+  ins {background:#00a77522}
+  button {font:inherit;font-weight:600;border:0;padding:10px 16px;border-radius:9px;background:#1559be;color:white;cursor:pointer}
+  button.quiet {background:none;color:inherit;border:1px solid #8886;margin-left:8px}
+  .warn {font-weight:600}
+  button:disabled {opacity:.55;cursor:default}
+  p {margin:6px 0 12px}
+</style>
+<h1>Ondaero</h1>
+<p role="status" id="status"></p>
+<main></main>
+<button type="button" id="apply" disabled hidden></button><button type="button" id="cancel" class="quiet" hidden></button>
+<script>
+const ru = navigator.language.startsWith("ru");
+const tr = (en, russian) => ru ? russian : en;
+document.documentElement.lang = ru ? "ru" : "en";
+const statusLine = document.querySelector("#status");
+const main = document.querySelector("main");
+const button = document.querySelector("#apply");
+const cancel = document.querySelector("#cancel");
+const send = data => window.parent.postMessage({jsonrpc:"2.0", ...data}, "*");
+const add = (parent, tag, value) => {
+  const element = document.createElement(tag);
+  element.textContent = value;
+  parent.append(element);
+  return element;
+};
+const show = v => typeof v === "string" && v ? v : JSON.stringify(v, null, 2);
+const labels = {title:"Название",due:"Срок",note:"Заметка",subtasks:"Подзадачи",tags:"Теги",assignee_ids:"Исполнители",my_day:"Мой день",
+  reminder:"Напоминание",pinned:"Закреплено",list_id:"Список",column_id:"Колонка",space_id:"Пространство",
+  description:"Описание",location:"Место",start:"Начало",end:"Конец",all_day:"Весь день",time_zone:"Часовой пояс",attendees:"Участники"};
+const hidden = ["id", "version"];
+const empty = v => v === null || v === undefined || v === "" || v === false || Array.isArray(v) && !v.length;
+const people = v => Array.isArray(v) && v.every(x => typeof x === "string") ? v.join(", ") : show(v);
+function change({action, title, calendar, recurring, before, after, invitations_to: told, overlaps}) {
+  const article = add(main,"article","");
+  const verb = action === "delete" ? tr("Delete: ","Удалить: ") : action === "create" ? tr("New: ","Новое: ") : "";
+  add(article,"h2",verb + title + (calendar ? " · " + calendar : ""));
+  if (recurring) add(article,"p",tr("Only this occurrence of a repeating event.","Только это повторение события."));
+  const list = add(article,"dl","");
+  for (const key of Object.keys(before ?? after ?? {})) {
+    const [was, will] = [before?.[key], after?.[key]];
+    if (hidden.includes(key) || JSON.stringify(was) === JSON.stringify(will) || !(before && after) && empty(was ?? will)) continue;
+    add(list,"dt",ru ? labels[key] ?? key : key.replaceAll("_"," "));
+    const row = add(list,"dd","");
+    if (before) add(row,"del",people(was));
+    if (after) add(row,"ins",people(will));
+  }
+  if (told?.length) add(article,"p",tr("Will be told: ","Получат уведомление: ") + told.join(", ")).className = "warn";
+  if (overlaps?.length) add(article,"p",tr("At the same time: ","В это же время: ") + overlaps.map(o => o.title).join(", ")).className = "warn";
+}
+let preview, sent = false;
+function render(data) {
+  if (sent || !data?.preview_id || !data.changes?.length) return;
+  preview = data.preview_id;
+  main.replaceChildren();
+  document.querySelector("h1").textContent = tr("Review changes", "Проверьте изменения");
+  statusLine.textContent = tr("Nothing saved yet. The preview expires in five minutes.", "Изменения пока не сохранены. Предпросмотр доступен пять минут.");
+  data.changes.forEach(change);
+  if (data.state === "waiting_for_person") {
+    // Decided in the Ondaero app, not by a button the assistant could press.
+    statusLine.textContent = tr("Waits for your approval in the Ondaero app: ","Ждёт вашего подтверждения в приложении Ondaero: ") + (data.approve_at ?? "");
+    return;
+  }
+  cancel.textContent = tr("Cancel","Отмена");
+  cancel.hidden = false;
+  button.textContent = tr("Apply all","Применить все") + " (" + data.changes.length + ")";
+  button.hidden = button.disabled = false;
+}
+button.onclick = () => {
+  if (sent || !preview) return;
+  sent = button.disabled = true;
+  statusLine.textContent = tr("Saving…","Сохранение…");
+  send({id:2, method:"tools/call",params:{name:"confirm_preview",arguments:{preview_id:preview,confirmed:true}}});
+};
+cancel.onclick = () => {
+  if (sent || !preview) return;
+  sent = button.hidden = cancel.hidden = true;
+  statusLine.textContent = tr("Cancelled. Nothing was changed.","Отменено. Ничего не изменено.");
+  send({id:3, method:"tools/call",params:{name:"cancel_preview",arguments:{preview_id:preview}}});
+};
+window.addEventListener("message", event => {
+  const m = event.data;
+  if (event.source !== window.parent || m?.jsonrpc !== "2.0") return;
+  if (m.method === "ping" || m.method === "ui/resource-teardown") send({id:m.id,result:{}});
+  else if (m.method === "ui/notifications/tool-result") render(m.params.structuredContent);
+  else if (m.id === 1 && m.result) send({method:"ui/notifications/initialized",params:{}});
+  else if (m.id === 2 && sent) {
+    button.hidden = cancel.hidden = true;
+    const result = m.result?.structuredContent;
+    statusLine.textContent = result?.applied && result.complete === false ? tr("Only a part was saved: ask what was not.","Сохранена только часть: спросите, что не удалось.") :
+      result?.applied ? tr("Saved.","Изменения сохранены.") :
+      result?.state === "waiting_for_person" ? tr("Now it waits for your approval in the Ondaero app.","Теперь ждёт вашего подтверждения в приложении Ondaero.") :
+      tr("Check the current data and request a fresh preview.","Проверьте текущие данные и запросите новый предпросмотр.");
+  }
+});
+send({id:1,method:"ui/initialize",params:{appInfo:{name:"Ondaero",version:"1.0.0"},appCapabilities:{},protocolVersion:"2026-01-26"}});
+</script>
+</html>

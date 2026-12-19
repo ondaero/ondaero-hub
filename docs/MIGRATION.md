@@ -40,6 +40,21 @@ ondaero-hub export-sqlite /data/back.db           # compared table by table too;
 
 What was written to PostgreSQL since the move is in it. Do not go back to the old `sync.db`: it is from before.
 
+### To a version before schema 19
+
+It starts on the newer schema, but knows nothing of what limits an API token to some spaces (`integration_grants`,
+`space_policy`, `person_space_policy`): **such a token would see everything its person sees.** Put back the copy made
+before the update, or, to keep what was written since, stop the hub and revoke those tokens first:
+
+```sql
+UPDATE api_tokens SET revoked_ms = CAST(strftime('%s','now') AS INTEGER) * 1000
+WHERE revoked_ms IS NULL AND (
+  id IN (SELECT id FROM integrations WHERE all_spaces = 0)
+  OR id IN (SELECT integration_id FROM integration_grants)
+  OR user_id IN (SELECT user_id FROM person_space_policy)
+  OR EXISTS (SELECT 1 FROM space_policy));
+```
+
 ## Moving production: the plan
 
 Steps 1 and 3 were done on 2026-12-19, the import on a copy too (step 6). Each step that changes production waits for the owner.
@@ -48,7 +63,7 @@ Steps 1 and 3 were done on 2026-12-19, the import on a copy too (step 6). Each s
 |---|---|---|
 | 1 | This version has all that production runs (448cfa1 on 2026-12-19): look again on the day. CI green | nothing has changed |
 | 2 | Staging from a copy of production's database: import, then every client signs in with its existing token | delete staging |
-| 3 | Update production **still on SQLite**: set `ONDAERO_HUB_DATABASE_BACKEND=sqlite` first, or the new version does not start. The schema goes from 16 to 18 | put back the volume's copy made before |
+| 3 | Update production **still on SQLite**: set `ONDAERO_HUB_DATABASE_BACKEND=sqlite` first, or the new version does not start. The schema goes from 16 to 19 | put back the volume's copy made before |
 | 4 | Watch it for a few days: errors, memory, mail | as 3 |
 | 5 | Add PostgreSQL beside it, with backups running and one restored | remove it |
 | 6 | `import-sqlite --dry-run` on a copy; note the time it takes | nothing has changed |

@@ -145,6 +145,10 @@ All optional, as environment variables:
 | `ONDAERO_HUB_BACKUP_STAMP` | none | a file the backup touches: its age is in the metrics |
 | `ONDAERO_HUB_FILES` | `local` | `s3`: files in a bucket (`ONDAERO_HUB_S3_ENDPOINT`, `_REGION`, `_BUCKET`, `_PREFIX`, `_ACCESS_KEY`, `_SECRET_KEY`; the keys also as `…_FILE`) |
 | `ONDAERO_HUB_FILES_TOTAL` | 4 TiB | bytes of files on their way at once |
+| `ONDAERO_HUB_SECRETS_KEY`, `…_FILE` | `secrets.key` in the data directory, made at the first start | 64 hex digits: encrypts the calendars' passwords in the database. Keep a copy of it apart from the database's; without it people connect their calendars again |
+| `ONDAERO_HUB_CALENDAR_PRIVATE` | `1`, on a cloud hub `0` | whether a calendar's address may be in a private network |
+| `ONDAERO_HUB_GOOGLE_CLIENT_ID`, `ONDAERO_HUB_GOOGLE_CLIENT_SECRET` (`…_FILE`) | none | Google Calendar: your own OAuth client with the Calendar API. Without them Google is not offered |
+| `ONDAERO_HUB_GOOGLE_REDIRECT` | `<app address>/app/calendar/google` | the redirect address given to Google |
 
 The database's are in [docs/DATABASE.md](docs/DATABASE.md). A self-hosted hub needs none of them: it keeps SQLite.
 
@@ -156,7 +160,7 @@ PostgreSQL 17 and external object storage are not implemented.
 `ONDAERO_HUB_MODE=cloud` runs the hub as a public service: accounts by e-mail, each seeing only its own devices
 and spaces ([docs/protocol.md](docs/protocol.md#a-cloud-hub)). It is meant for a hosting platform: plain HTTP on
 one port behind the platform's HTTPS proxy, mail required, no discovery, no setup code, no hub owner; MCP with
-an API token, no OAuth yet. A database keeps the mode it was first started in (`kv` `hub_mode`): a self-hosted hub's database
+OAuth or an API token. A database keeps the mode it was first started in (`kv` `hub_mode`): a self-hosted hub's database
 with devices does not start as a cloud one unless `ondaero-hub --force-mode` is given once.
 
 How it is built and run: [architecture](docs/ARCHITECTURE.md), [database](docs/DATABASE.md),
@@ -167,6 +171,7 @@ How it is built and run: [architecture](docs/ARCHITECTURE.md), [database](docs/D
 |---|---|---|
 | `ONDAERO_HUB_MODE` | `selfhost` | `cloud` for a cloud hub |
 | `ONDAERO_HUB_DATABASE_BACKEND` | — | **required**: `postgres` (with `ONDAERO_HUB_DATABASE_URL`), or `sqlite` for a cloud hub that still has its file |
+| `ONDAERO_HUB_MCP_URL` | `<PUBLIC_URL>/mcp` | the address MCP clients use, if it has a host of its own; that host must also reach `/oauth/*` and `/.well-known/oauth-*` |
 | `ONDAERO_HUB_PUBLIC_URL` | — | required: the hub's `https://` address, no path or query. Taken in one spelling (scheme and host in lower case, no `:443`, no trailing `/`): `/v1/info`'s `url` and the codes' proofs use that, so `https://Hub.example.com:443/` is `https://hub.example.com` |
 | `ONDAERO_HUB_APP_URL` | `ONDAERO_HUB_PUBLIC_URL` | the website's address, where links in invitation e-mails open (`<it>/join#<code>`) |
 | `ONDAERO_HUB_HTTP_PORT` | `8080` | the one plain port: devices, the socket and REST |
@@ -206,7 +211,8 @@ on the wire is in [docs/protocol.md](docs/protocol.md), under "Timer and tasks".
 Programs and AI assistants read and change the tasks over REST (`/api/v1`) and MCP (`/mcp`). Both share the
 devices' database, access rules and sync. Tokens are made with `ondaero-hub token add` (they only read unless
 made with `--write`). See [docs/api.md](docs/api.md): examples, connecting a client on this computer or from the
-cloud, and what has been checked.
+cloud, and what has been checked. Connecting ChatGPT, Codex, Claude and others, and what they may see:
+[docs/mcp.md](docs/mcp.md). Agents working together: [docs/ai-collaboration.md](docs/ai-collaboration.md).
 
 ## Security
 

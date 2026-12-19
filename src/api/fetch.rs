@@ -17,7 +17,7 @@ use tokio_rustls::TlsConnector;
 const LIMIT: usize = 16 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-fn public(address: IpAddr) -> bool {
+pub(crate) fn public(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(v4) => {
             let [a, b, ..] = v4.octets();
@@ -36,7 +36,18 @@ fn public(address: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return public(IpAddr::V4(v4));
             }
-            let first = v6.segments()[0];
+            let [first, second, third, .., high, low] = v6.segments();
+            // Addresses that carry an IPv4 one inside (NAT64, 6to4).
+            let inside = |high: u16, low: u16| {
+                let ([a, b], [c, d]) = (high.to_be_bytes(), low.to_be_bytes());
+                public(IpAddr::V4([a, b, c, d].into()))
+            };
+            if (first, second) == (0x64, 0xff9b) {
+                return inside(high, low);
+            }
+            if first == 0x2002 {
+                return inside(second, third);
+            }
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -141,6 +152,8 @@ mod tests {
             "fe80::1",
             "::ffff:192.168.0.1",
             "0.0.0.0",
+            "64:ff9b::a00:1",
+            "2002:7f00:1::1",
         ] {
             assert!(!public(private.parse().unwrap()), "{private}");
         }

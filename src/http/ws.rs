@@ -142,10 +142,11 @@ async fn welcome(hub: &Arc<Hub>, device_id: &str) -> crate::db::Result<Option<Ve
     };
     let mesh = hub.mesh_of(&device);
     let user = device.user_id.as_str();
-    let team = tasks::team_of(db, user).await.map_err(db_error)?;
+    let person = tasks::Actor::person(user, true, "");
+    let team = tasks::team_of(db, &person).await.map_err(db_error)?;
     let tasks = tasks::tasks_of(db, user).await.map_err(db_error)?;
     let tasks: Vec<Value> = tasks.iter().map(tasks::Task::wire).collect();
-    let layouts = tasks::list_layouts(db, user).await.map_err(db_error)?;
+    let layouts = tasks::list_layouts(db, &person).await.map_err(db_error)?;
     let lists = tasks::lists_of(db, user).await.map_err(db_error)?;
     let lists: Vec<Value> = lists.iter().map(tasks::List::wire).collect();
     let transfers = crate::transfers::list(db, user).await?;

@@ -54,11 +54,7 @@ fn fixture(name: &str) -> (tempfile::TempDir, PathBuf) {
 }
 
 fn actor_of(person: &str) -> tasks::Actor {
-    tasks::Actor {
-        user_id: person.into(),
-        write: true,
-        principal: format!("test:{person}"),
-    }
+    tasks::Actor::person(person, true, format!("test:{person}"))
 }
 
 const TASKS: usize = 1300;
@@ -124,7 +120,16 @@ async fn full(path: &Path) -> Vec<String> {
     tasks::set_personal_plan(db, &owner, &last, Some("2031-01-01"))
         .await
         .unwrap();
-    tasks::add_token(db, &anna, "script", true, None).await.unwrap();
+    tasks::add_token(
+        db,
+        &anna,
+        "script",
+        true,
+        None,
+        &ondaero_hub::agents::Grants::everything(),
+    )
+    .await
+    .unwrap();
     ondaero_hub::api::oauth::signin_code(db, &anna, true).await.unwrap();
     db.put("settings", &json!({"look": "Тёмный", "n": 1.5})).await.unwrap();
     // The rest by hand: here only the rows count.
@@ -190,6 +195,71 @@ async fn full(path: &Path) -> Vec<String> {
             "INSERT INTO sent_files (id, owner, name, size, sha256, created_ms) VALUES ('s', ?, 'f', 1, 'h', 1)",
             params![anna],
         ),
+        (
+            "INSERT INTO integrations (id, eyes, user_id, kind, name, access, created_ms) \
+             VALUES ('g', 'via:g', ?, 'oauth', 'Agent', 'write', 1)",
+            params![anna],
+        ),
+        (
+            "INSERT INTO integration_grants (integration_id, space_id, access) VALUES ('g', ?, 'read')",
+            params![space],
+        ),
+        (
+            "INSERT INTO space_policy (space_id, access, updated_by, updated_ms) VALUES (?, 'read', ?, 1)",
+            params![space, anna],
+        ),
+        (
+            "INSERT INTO person_space_policy (user_id, space_id, access) VALUES (?, ?, 'off')",
+            params![anna, space],
+        ),
+        (
+            "INSERT INTO integration_log (id, integration_id, user_id, action, created_ms) VALUES ('l', 'g', ?, 'connected', 1)",
+            params![anna],
+        ),
+        (
+            "INSERT INTO oauth_codes (code_hash, user_id, client_id, client_name, redirect_uri, challenge, scopes, resource, \
+             grants, expires_ms) VALUES ('h', ?, 'c', 'C', 'r', 'x', 'tasks:read', 'r', '{}', ?)",
+            params![anna, later],
+        ),
+        (
+            "INSERT INTO task_work (task_id, priority, acceptance, agent_id, claimed_ms, lease_until_ms, updated_ms) \
+             VALUES (?, 1, 'Готово', 'g', 1, ?, 1)",
+            params![last, later],
+        ),
+        (
+            "INSERT INTO task_links (id, task_id, kind, url, title, created_by, created_ms) \
+             VALUES ('k', ?, 'commit', 'https://example.test/', 'x', ?, 1)",
+            params![last, anna],
+        ),
+        (
+            "INSERT INTO roadmap_cards (task_id, list_id, space_id, public_id, headline, description, platforms, area, updated_ms) \
+             SELECT id, list_id, space_id, 'card', 'Calendar', 'Team calendar', '[\"Web\"]', 'workspace', 1 FROM tasks WHERE id = ?",
+            params![last],
+        ),
+        (
+            "INSERT INTO task_reports (id, task_id, outcome, summary, created_by, created_ms) \
+             VALUES ('r', ?, 'passed', 'x', ?, 1)",
+            params![last, anna],
+        ),
+        (
+            "INSERT INTO calendar_accounts (id, user_id, provider, name, address, secret, synced_ms, created_ms) \
+             VALUES ('ca', ?, 'caldav', 'Календарь', 'https://dav.test/', 'sealed', 1, 1)",
+            params![anna],
+        ),
+        (
+            "INSERT INTO calendars (id, account_id, user_id, remote, name, writable) VALUES ('cc', 'ca', ?, '/c', 'Work', 1)",
+            params![anna],
+        ),
+        (
+            "INSERT INTO calendar_events (id, calendar_id, remote, title, start_ms, end_ms, attendees) \
+             VALUES ('ce', 'cc', '/c/e', 'Встреча', 1, ?, '[{\"email\":\"a@b.test\"}]')",
+            params![later],
+        ),
+        (
+            "INSERT INTO pending_changes (id, integration_id, user_id, principal, tool, args, changes, fingerprint, \
+             by_person, created_ms, expires_ms) VALUES ('pc', 'g', ?, 'p', 'create_task', '{}', '[]', 'f', 1, 1, ?)",
+            params![anna, later],
+        ),
     ] {
         db.execute(query, args).await.unwrap();
     }
@@ -213,7 +283,7 @@ async fn a_full_file_is_imported_whole() {
         .await
         .unwrap();
     let mut db = database.acquire().await.unwrap();
-    for table in ["users", "tasks", "kv", "devices"] {
+    for table in ["users", "tasks", "kv", "devices", "roadmap_cards"] {
         let rows: i64 = db
             .query_row(&format!("SELECT COUNT(*) FROM {table}"), (), |row| row.get(0))
             .await
@@ -227,6 +297,7 @@ async fn a_full_file_is_imported_whole() {
         assert_eq!(report, &tried["tables"][table], "{table}");
     }
     assert_eq!(done["tables"]["tasks"]["rows"], TASKS);
+    assert_eq!(done["tables"]["roadmap_cards"]["rows"], 1);
     assert_eq!(std::fs::read(&path).unwrap(), before, "the file was changed");
     // What is kept of it is a whole database, of the version it was.
     let mut kept = common::raw(done["backup"].as_str().unwrap()).await;

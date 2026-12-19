@@ -27,33 +27,44 @@ use ring::digest::{SHA256, digest as sha256};
 use serde_json::{Value, json};
 
 use super::{Api, reply};
+use crate::agents::Grants;
+use crate::http::Address;
+use crate::joining::Window;
 use crate::store::{digest, now_ms};
 use crate::tasks::{self, Actor};
 
-const CODE_LIFE: Duration = Duration::from_secs(60);
+const CODE_LIFE_MS: i64 = 60 * 1000;
 const ACCESS_LIFE_MS: i64 = 3600 * 1000;
 const REFRESH_LIFE_MS: i64 = 30 * 24 * 3600 * 1000;
 const SIGNIN_LIFE_MS: i64 = 10 * 60 * 1000;
+/// A refresh token that comes back this soon after its use is a lost answer asked for again; later, a stolen one.
+const RETRY_MS: i64 = 30 * 1000;
 const CLIENTS_MAX: i64 = 200;
+/// On a cloud hub anyone may register a client: so many at all, and from one address in an hour. Those nobody signed in
+/// with are forgotten after a day.
+const CLOUD_CLIENTS_MAX: i64 = 50_000;
+const REGISTERED_AN_HOUR: usize = 30;
+const UNUSED_CLIENT_MS: i64 = 24 * 3600 * 1000;
 const FAILURES_MAX: usize = 10;
 const FAILURES_WINDOW: Duration = Duration::from_secs(600);
 
-/// What lives only while the hub runs: codes on their way to a client, wrong sign-ins, fetched client documents.
-#[derive(Default)]
+/// What lives only while the hub runs: wrong sign-ins, registrations counted, fetched client documents.
 pub struct Memory {
-    codes: HashMap<String, Grant>,
     failures: VecDeque<Instant>,
     documents: HashMap<String, (Instant, Client)>,
+    registered: Window,
+    looked_up: Window,
 }
 
-struct Grant {
-    user: String,
-    client_id: String,
-    redirect_uri: String,
-    challenge: String,
-    scopes: String,
-    resource: String,
-    until: Instant,
+impl Default for Memory {
+    fn default() -> Memory {
+        Memory {
+            failures: VecDeque::new(),
+            documents: HashMap::new(),
+            registered: Window::new(REGISTERED_AN_HOUR, 3600),
+            looked_up: Window::new(30, 60),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -69,10 +80,68 @@ pub fn routes() -> Router<Arc<Api>> {
         .route("/.well-known/oauth-protected-resource/mcp", get(resource_metadata))
         .route("/.well-known/oauth-authorization-server", get(server_metadata))
         .route("/oauth/register", post(register))
-        .route("/oauth/authorize", get(authorize).post(decide))
         .route("/oauth/token", post(token))
         .route("/oauth/revoke", post(revoke))
 }
+
+/// A person's own hub asks for a sign-in code on a page of its own.
+pub fn own_page() -> Router<Arc<Api>> {
+    Router::new().route("/oauth/authorize", get(authorize).post(decide))
+}
+
+/// A cloud hub sends the person to the website, where they are signed in and choose what the client may see
+/// (`integrations::decide`).
+pub fn app_page() -> Router<Arc<Api>> {
+    Router::new().route("/oauth/authorize", get(to_the_app))
+}
+
+/// Anyone may open the authorize page, and a client's document is fetched for it: so many a minute from one address.
+fn too_many(api: &Api, address: &str, params: &Params) -> Option<Response> {
+    (param(params, "client_id").starts_with("https://") && !api.memory().looked_up.take(address)).then(|| {
+        page(
+            "<h1>Ondaero Hub</h1><p>Too many requests. Try again in a minute.</p>",
+            StatusCode::TOO_MANY_REQUESTS,
+        )
+    })
+}
+
+async fn to_the_app(State(api): State<Arc<Api>>, Address(address): Address, uri: Uri) -> Response {
+    let params = crate::http::query(&uri);
+    if let Some(response) = too_many(&api, &address, &params) {
+        return response;
+    }
+    if let Err(response) = asked(&api, &params).await {
+        return response;
+    }
+    let app = api
+        .hub
+        .cloud()
+        .map_or(api.public_url.as_str(), |cloud| cloud.app_url.as_str());
+    let mut query = form_urlencoded::Serializer::new(String::new());
+    for key in REQUEST {
+        if let Some(value) = params.get(key) {
+            query.append_pair(key, value);
+        }
+    }
+    // After the #, so that no server on the way writes it down.
+    let mut response = Redirect::to(&format!("{app}/connect#{}", query.finish())).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// An authorization request's parameters.
+pub const REQUEST: [&str; 8] = [
+    "response_type",
+    "client_id",
+    "redirect_uri",
+    "state",
+    "code_challenge",
+    "code_challenge_method",
+    "scope",
+    "resource",
+];
 
 async fn resource_metadata(State(api): State<Arc<Api>>) -> Response {
     reply(
@@ -153,7 +222,14 @@ fn redirect_matches(client: &Client, given: &str) -> bool {
         .any(|registered| registered == given || loopback_any_port(registered))
 }
 
-async fn register(State(api): State<Arc<Api>>, bytes: Bytes) -> Response {
+async fn register(State(api): State<Arc<Api>>, Address(address): Address, bytes: Bytes) -> Response {
+    if api.hub.is_cloud() && !api.memory().registered.take(&address) {
+        return oauth_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "temporarily_unavailable",
+            "too many registrations from this address",
+        );
+    }
     let Ok(Value::Object(asked)) = serde_json::from_slice::<Value>(&bytes) else {
         return oauth_error(
             StatusCode::BAD_REQUEST,
@@ -199,11 +275,23 @@ async fn register(State(api): State<Arc<Api>>, bytes: Bytes) -> Response {
         let Ok(mut db) = api.hub.db().await else {
             return unavailable();
         };
+        let most = if api.hub.is_cloud() {
+            CLOUD_CLIENTS_MAX
+        } else {
+            CLIENTS_MAX
+        };
+        let _ = db
+            .execute(
+                "DELETE FROM oauth_clients WHERE created_ms < ? AND NOT EXISTS \
+                 (SELECT 1 FROM integrations i WHERE i.client_id = oauth_clients.client_id AND i.revoked_ms IS NULL)",
+                [now - UNUSED_CLIENT_MS],
+            )
+            .await;
         let count: i64 = db
             .query_row("SELECT COUNT(*) FROM oauth_clients", (), |row| row.get(0))
             .await
-            .unwrap_or(CLIENTS_MAX);
-        if count >= CLIENTS_MAX {
+            .unwrap_or(most);
+        if count >= most {
             return oauth_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_client_metadata",
@@ -242,9 +330,11 @@ async fn client(api: &Api, client_id: &str) -> Result<Client, String> {
         {
             return Ok(client.clone());
         }
-        let document = super::fetch::json(client_id)
-            .await
-            .map_err(|why| format!("the client's metadata document: {why}"))?;
+        let document = super::fetch::json(client_id).await.map_err(|why| {
+            // Which of the reasons it was would tell a stranger what this server can reach.
+            tracing::debug!("a client's metadata document: {why}");
+            "its metadata document could not be read".to_string()
+        })?;
         if document.get("client_id").and_then(Value::as_str) != Some(client_id) {
             return Err("the client's metadata document names another client_id".into());
         }
@@ -293,7 +383,7 @@ async fn client(api: &Api, client_id: &str) -> Result<Client, String> {
 }
 
 /// The request's parameters (the query, or the form posted back).
-type Params = IndexMap<String, String>;
+pub type Params = IndexMap<String, String>;
 
 fn form(bytes: &[u8]) -> Params {
     let mut values = Params::new();
@@ -308,13 +398,88 @@ fn param<'a>(params: &'a Params, key: &str) -> &'a str {
 }
 
 /// What a valid authorization request asks for.
-struct Asked {
+pub struct Asked {
     client: Client,
     redirect_uri: String,
     state: String,
     challenge: String,
-    write: bool,
+    pub write: bool,
     resource: String,
+}
+
+impl Asked {
+    pub fn client_name(&self) -> &str {
+        &self.client.name
+    }
+
+    pub fn client_id(&self) -> &str {
+        &self.client.id
+    }
+
+    /// Where the client comes back to, as a person reads it: a host, or an app's own scheme.
+    pub fn comes_back_to(&self) -> String {
+        url::Url::parse(&self.redirect_uri)
+            .map(|url| {
+                url.host_str()
+                    .map_or_else(|| format!("{}:", url.scheme()), str::to_string)
+            })
+            .unwrap_or_default()
+    }
+
+    /// The address that tells the client the person said no.
+    pub fn refused(&self, api: &Api) -> Option<String> {
+        let pairs = [
+            ("error", "access_denied"),
+            ("error_description", "the person said no"),
+            ("state", self.state.as_str()),
+        ];
+        back_to(&self.redirect_uri, &pairs, api)
+    }
+
+    /// The address that takes a one-time code to the client: `user` lets it in with `scopes` and `grants`.
+    pub async fn allowed(
+        &self,
+        api: &Api,
+        db: &mut Db,
+        user: &str,
+        scopes: &str,
+        grants: &Grants,
+    ) -> crate::db::Result<Option<String>> {
+        let code = crate::random::token_urlsafe(32);
+        db.execute(
+            "INSERT INTO oauth_codes (code_hash, user_id, client_id, client_name, redirect_uri, challenge, scopes, \
+             resource, grants, expires_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                digest(&code),
+                user,
+                self.client.id,
+                self.client.name,
+                self.redirect_uri,
+                self.challenge,
+                scopes,
+                self.resource,
+                grants.wire().to_string(),
+                now_ms() + CODE_LIFE_MS
+            ],
+        )
+        .await?;
+        Ok(back_to(
+            &self.redirect_uri,
+            &[("code", &code), ("state", &self.state)],
+            api,
+        ))
+    }
+}
+
+/// Reads a request the website passes on. `Err` is where to send the person, or `None` for one not to answer.
+pub async fn request(api: &Api, params: &Params) -> Result<Asked, Option<String>> {
+    asked(api, params).await.map_err(|response| {
+        response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    })
 }
 
 /// Checks an authorization request. Before the redirect address is known good, a failure is a page here;
@@ -373,9 +538,15 @@ async fn asked(api: &Api, params: &Params) -> Result<Asked, Response> {
 }
 
 fn to_client(redirect_uri: &str, pairs: &[(&str, &str)], api: &Api) -> Response {
-    let Ok(mut url) = url::Url::parse(redirect_uri) else {
-        return page_error("This app's address is not valid.");
-    };
+    match back_to(redirect_uri, pairs, api) {
+        Some(address) => Redirect::to(&address).into_response(),
+        None => page_error("This app's address is not valid."),
+    }
+}
+
+/// The client's address with what it is told.
+fn back_to(redirect_uri: &str, pairs: &[(&str, &str)], api: &Api) -> Option<String> {
+    let mut url = url::Url::parse(redirect_uri).ok()?;
     {
         let mut query = url.query_pairs_mut();
         for (key, value) in pairs {
@@ -385,7 +556,7 @@ fn to_client(redirect_uri: &str, pairs: &[(&str, &str)], api: &Api) -> Response 
         }
         query.append_pair("iss", &api.public_url);
     }
-    Redirect::to(url.as_str()).into_response()
+    Some(url.into())
 }
 
 fn escape(text: &str) -> String {
@@ -426,24 +597,15 @@ fn page_error(message: &str) -> Response {
 }
 
 fn sign_in_page(asked: &Asked, params: &Params, problem: Option<&str>) -> Response {
-    let hidden: String = [
-        "response_type",
-        "client_id",
-        "redirect_uri",
-        "state",
-        "code_challenge",
-        "code_challenge_method",
-        "scope",
-        "resource",
-    ]
-    .iter()
-    .map(|key| {
-        format!(
-            "<input type=\"hidden\" name=\"{key}\" value=\"{}\">",
-            escape(param(params, key))
-        )
-    })
-    .collect();
+    let hidden: String = REQUEST
+        .iter()
+        .map(|key| {
+            format!(
+                "<input type=\"hidden\" name=\"{key}\" value=\"{}\">",
+                escape(param(params, key))
+            )
+        })
+        .collect();
     let host = url::Url::parse(&asked.redirect_uri)
         .ok()
         .and_then(|url| url.host_str().map(str::to_string))
@@ -475,8 +637,11 @@ fn sign_in_page(asked: &Asked, params: &Params, problem: Option<&str>) -> Respon
     )
 }
 
-async fn authorize(State(api): State<Arc<Api>>, uri: Uri) -> Response {
+async fn authorize(State(api): State<Arc<Api>>, Address(address): Address, uri: Uri) -> Response {
     let params = crate::http::query(&uri);
+    if let Some(response) = too_many(&api, &address, &params) {
+        return response;
+    }
     match asked(&api, &params).await {
         Ok(asked) => sign_in_page(&asked, &params, None),
         Err(response) => response,
@@ -487,10 +652,17 @@ async fn authorize(State(api): State<Arc<Api>>, uri: Uri) -> Response {
 async fn credential_user(db: &mut Db, credential: &str) -> crate::db::Result<Option<(String, bool)>> {
     let credential = credential.trim();
     if credential.starts_with("odt_") {
-        return Ok(tasks::token_user(db, credential)
+        let found = tasks::token_user(db, credential)
+            .await
+            .map_err(super::super::hub::db_error)?;
+        let Some((id, user, write)) = found else {
+            return Ok(None);
+        };
+        // A token that was given less than everything cannot let in a client that gets everything.
+        return Ok(crate::agents::uncut(db, &id)
             .await
             .map_err(super::super::hub::db_error)?
-            .map(|(_, user, write)| (user, write)));
+            .map(|all| (user, write && all)));
     }
     let normal: String = credential
         .chars()
@@ -590,27 +762,32 @@ async fn decide(State(api): State<Arc<Api>>, bytes: Bytes) -> Response {
     } else {
         tasks::READ.into()
     };
-    let code = crate::random::token_urlsafe(32);
-    {
-        let mut memory = api.memory();
-        memory.codes.retain(|_, grant| grant.until > Instant::now());
-        memory.codes.insert(
-            digest(&code),
-            Grant {
-                user,
-                client_id: asked.client.id.clone(),
-                redirect_uri: asked.redirect_uri.clone(),
-                challenge: asked.challenge.clone(),
-                scopes,
-                resource: asked.resource.clone(),
-                until: Instant::now() + CODE_LIFE,
-            },
-        );
+    let address = match api.hub.db().await {
+        // The person's own hub: the client sees what they see, until they cut it in the app.
+        Ok(mut db) => {
+            asked
+                .allowed(&api, &mut db, &user, &scopes, &Grants::everything())
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    match address {
+        Ok(Some(address)) => Redirect::to(&address).into_response(),
+        Ok(None) => page_error("This app's address is not valid."),
+        Err(_) => unavailable(),
     }
-    to_client(&asked.redirect_uri, &[("code", &code), ("state", &asked.state)], &api)
 }
 
-async fn issue(db: &mut Db, user: &str, client: &str, scopes: &str, resource: &str) -> crate::db::Result<Value> {
+/// Whose tokens these are: an integration of a person, and what they may do where.
+struct Holder {
+    integration: String,
+    user: String,
+    client: String,
+    scopes: String,
+    resource: String,
+}
+
+async fn issue(db: &mut Db, holder: &Holder) -> crate::db::Result<Value> {
     let now = now_ms();
     db.execute("DELETE FROM oauth_tokens WHERE expires_ms < ?", [now])
         .await?;
@@ -621,9 +798,18 @@ async fn issue(db: &mut Db, user: &str, client: &str, scopes: &str, resource: &s
         (&refresh, "refresh", REFRESH_LIFE_MS),
     ] {
         db.execute(
-            "INSERT INTO oauth_tokens (token_hash, kind, user_id, client_id, scopes, resource, expires_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-            params![digest(token), kind, user, client, scopes, resource, now + life],
+            "INSERT INTO oauth_tokens (token_hash, kind, user_id, client_id, scopes, resource, expires_ms, integration_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                digest(token),
+                kind,
+                holder.user,
+                holder.client,
+                holder.scopes,
+                holder.resource,
+                now + life,
+                holder.integration
+            ],
         )
         .await?;
     }
@@ -632,9 +818,209 @@ async fn issue(db: &mut Db, user: &str, client: &str, scopes: &str, resource: &s
         "token_type": "Bearer",
         "expires_in": ACCESS_LIFE_MS / 1000,
         "refresh_token": refresh,
-        "scope": scopes,
+        "scope": holder.scopes,
     }))
 }
+
+/// What a code or a refresh token is answered with: the new pair, or why not.
+type Given = std::result::Result<Value, (&'static str, &'static str)>;
+
+/// Swaps a one-time code for tokens, and only then makes the integration. A code that comes back was seen by someone
+/// else: what it gave is taken back.
+async fn from_code(db: &mut Db, params: &Params) -> tasks::Result<Given> {
+    let hash = digest(param(params, "code"));
+    let mut tx = db.begin().await?;
+    let now = now_ms();
+    let taken = tx
+        .execute(
+            "UPDATE oauth_codes SET used_ms = ? WHERE code_hash = ? AND used_ms IS NULL AND expires_ms > ?",
+            params![now, hash, now],
+        )
+        .await?;
+    if taken == 0 {
+        let earlier: Option<Option<String>> = tx
+            .query_row(
+                "SELECT integration_id FROM oauth_codes WHERE code_hash = ? AND used_ms IS NOT NULL",
+                [&hash],
+                |row| row.get(0),
+            )
+            .await
+            .optional()?;
+        if let Some(Some(integration)) = earlier {
+            crate::agents::end(&mut tx, &integration).await?;
+        }
+        tx.commit().await?;
+        return Ok(Err(("invalid_grant", "the code is unknown, used or expired")));
+    }
+    let (user, client, name, redirect_uri, challenge, scopes, resource, grants): Code = tx
+        .query_row(
+            "SELECT user_id, client_id, client_name, redirect_uri, challenge, scopes, resource, grants \
+             FROM oauth_codes WHERE code_hash = ?",
+            [&hash],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            },
+        )
+        .await?;
+    let verifier = param(params, "code_verifier");
+    let computed =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha256(&SHA256, verifier.as_bytes()).as_ref());
+    let asked_for = param(params, "resource").trim_end_matches('/');
+    let wrong = if client != param(params, "client_id") || redirect_uri != param(params, "redirect_uri") {
+        Some(("invalid_grant", "another client or redirect_uri"))
+    } else if verifier.len() < 43 || computed != challenge {
+        Some(("invalid_grant", "the PKCE verifier does not match"))
+    } else if !asked_for.is_empty() && asked_for != resource {
+        Some(("invalid_target", "another resource than authorized"))
+    } else {
+        None
+    };
+    if let Some(wrong) = wrong {
+        // The code stays used: one try.
+        tx.commit().await?;
+        return Ok(Err(wrong));
+    }
+    let given: Value = serde_json::from_str(&grants).unwrap_or_default();
+    // What the person may give is asked again: it may have changed since they said yes.
+    let grants = match given.as_object() {
+        Some(given) => match crate::agents::grants_of(&mut tx, &user, given).await {
+            Ok(grants) => grants,
+            Err(tasks::Error::Db(error)) => return Err(error.into()),
+            Err(_) => {
+                return Ok(Err((
+                    "invalid_grant",
+                    "what was allowed is no longer the person's to give",
+                )));
+            }
+        },
+        None => Grants::default(),
+    };
+    let holder = Holder {
+        integration: crate::random::id(),
+        user,
+        client,
+        scopes,
+        resource,
+    };
+    let new = crate::agents::NewIntegration {
+        id: &holder.integration,
+        person: &holder.user,
+        kind: "oauth",
+        client_id: Some(&holder.client),
+        name: &name,
+        access: if holder.scopes.split(' ').any(|scope| scope == tasks::WRITE) {
+            "write"
+        } else {
+            "read"
+        },
+    };
+    crate::agents::add(&mut tx, &new, &grants).await?;
+    crate::agents::noted(&mut tx, &holder.integration, &holder.user, "connected", None, None).await?;
+    tx.execute(
+        "UPDATE oauth_codes SET integration_id = ? WHERE code_hash = ?",
+        [&holder.integration, &hash],
+    )
+    .await?;
+    let tokens = issue(&mut tx, &holder).await?;
+    tx.commit().await?;
+    Ok(Ok(tokens))
+}
+
+/// A code's row: person, client, its name, redirect address, challenge, scopes, resource, grants.
+type Code = (String, String, String, String, String, String, String, String);
+
+/// Swaps a refresh token for a new pair, once. One that comes back long after its use was copied: the integration ends,
+/// and the person signs in again.
+async fn from_refresh(db: &mut Db, params: &Params) -> tasks::Result<Given> {
+    let hash = digest(param(params, "refresh_token"));
+    let mut tx = db.begin().await?;
+    let lock = tx.for_update();
+    let found: Option<Refresh> = tx
+        .query_row(
+            &format!(
+                "SELECT user_id, client_id, scopes, resource, expires_ms, integration_id, used_ms FROM oauth_tokens \
+                 WHERE token_hash = ? AND kind = 'refresh'{lock}"
+            ),
+            [&hash],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .await
+        .optional()?;
+    let now = now_ms();
+    let Some((user, client, scopes, resource, _, Some(integration), used)) = found.filter(|found| found.4 > now) else {
+        return Ok(Err(("invalid_grant", "the refresh token is unknown or expired")));
+    };
+    if client != param(params, "client_id") {
+        return Ok(Err(("invalid_grant", "another client")));
+    }
+    if let Some(used) = used {
+        if now - used > RETRY_MS {
+            crate::agents::end(&mut tx, &integration).await?;
+            crate::agents::noted(&mut tx, &integration, &user, "ended_token_reused", None, None).await?;
+            tx.commit().await?;
+        }
+        return Ok(Err(("invalid_grant", "the refresh token was used")));
+    }
+    let asked_for = param(params, "resource").trim_end_matches('/');
+    if !asked_for.is_empty() && asked_for != resource {
+        return Ok(Err(("invalid_target", "another resource than authorized")));
+    }
+    // Narrower scopes may be asked; never more.
+    let scopes = match param(params, "scope") {
+        "" => scopes,
+        asked => {
+            if asked
+                .split_whitespace()
+                .any(|scope| !scopes.split(' ').any(|had| had == scope))
+            {
+                return Ok(Err(("invalid_scope", "more than was granted")));
+            }
+            asked.split_whitespace().collect::<Vec<_>>().join(" ")
+        }
+    };
+    // Of two requests with it at once, one gets the new pair.
+    let taken = tx
+        .execute(
+            "UPDATE oauth_tokens SET used_ms = ? WHERE token_hash = ? AND used_ms IS NULL",
+            params![now, hash],
+        )
+        .await?;
+    if taken != 1 {
+        return Ok(Err(("invalid_grant", "the refresh token was used")));
+    }
+    let holder = Holder {
+        integration,
+        user,
+        client,
+        scopes,
+        resource,
+    };
+    let tokens = issue(&mut tx, &holder).await?;
+    tx.commit().await?;
+    Ok(Ok(tokens))
+}
+
+/// A refresh token's row: person, client, scopes, resource, end, integration, when it was used.
+type Refresh = (String, String, String, String, i64, Option<String>, Option<i64>);
 
 async fn token(State(api): State<Arc<Api>>, headers: HeaderMap, bytes: Bytes) -> Response {
     let form_type = headers
@@ -649,143 +1035,84 @@ async fn token(State(api): State<Arc<Api>>, headers: HeaderMap, bytes: Bytes) ->
         );
     }
     let params = form(&bytes);
-    let client_id = param(&params, "client_id");
-    match param(&params, "grant_type") {
-        "authorization_code" => {
-            let grant = api.memory().codes.remove(&digest(param(&params, "code")));
-            let Some(grant) = grant.filter(|grant| grant.until > Instant::now()) else {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_grant",
-                    "the code is unknown, used or expired",
-                );
-            };
-            if grant.client_id != client_id || grant.redirect_uri != param(&params, "redirect_uri") {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_grant",
-                    "another client or redirect_uri",
-                );
-            }
-            let verifier = param(&params, "code_verifier");
-            let computed =
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha256(&SHA256, verifier.as_bytes()).as_ref());
-            if verifier.len() < 43 || computed != grant.challenge {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_grant",
-                    "the PKCE verifier does not match",
-                );
-            }
-            let resource = param(&params, "resource").trim_end_matches('/');
-            if !resource.is_empty() && resource != grant.resource {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_target",
-                    "another resource than authorized",
-                );
-            }
-            let Ok(mut db) = api.hub.db().await else {
-                return unavailable();
-            };
-            match issue(&mut db, &grant.user, &grant.client_id, &grant.scopes, &grant.resource).await {
-                Ok(tokens) => reply(StatusCode::OK, &tokens),
-                Err(_) => oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "not stored"),
-            }
-        }
-        "refresh_token" => {
-            let Ok(mut db) = api.hub.db().await else {
-                return unavailable();
-            };
-            let hash = digest(param(&params, "refresh_token"));
-            let found: Option<(String, String, String, String, i64)> = db
-                .query_row(
-                    "SELECT user_id, client_id, scopes, resource, expires_ms FROM oauth_tokens \
-                     WHERE token_hash = ? AND kind = 'refresh'",
-                    [&hash],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-                )
-                .await
-                .optional()
-                .unwrap_or(None);
-            let Some((user, client, scopes, resource, until)) = found.filter(|found| found.4 > now_ms()) else {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_grant",
-                    "the refresh token is unknown or expired",
-                );
-            };
-            let _ = until;
-            if client != client_id {
-                return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "another client");
-            }
-            // Narrower scopes may be asked; never more.
-            let scopes = match param(&params, "scope") {
-                "" => scopes,
-                asked => {
-                    if asked
-                        .split_whitespace()
-                        .any(|scope| !scopes.split(' ').any(|had| had == scope))
-                    {
-                        return oauth_error(StatusCode::BAD_REQUEST, "invalid_scope", "more than was granted");
-                    }
-                    asked.split_whitespace().collect::<Vec<_>>().join(" ")
+    let Ok(mut db) = api.hub.db().await else {
+        return unavailable();
+    };
+    let given = match param(&params, "grant_type") {
+        "authorization_code" => from_code(&mut db, &params).await,
+        "refresh_token" => from_refresh(&mut db, &params).await,
+        _ => Ok(Err(("unsupported_grant_type", "authorization_code or refresh_token"))),
+    };
+    match given {
+        Ok(Ok(tokens)) => reply(StatusCode::OK, &tokens),
+        Ok(Err((error, description))) => oauth_error(StatusCode::BAD_REQUEST, error, description),
+        Err(error) => {
+            if let tasks::Error::Db(error) = &error {
+                tracing::error!("oauth database: {error}");
+                if error.is_unavailable() {
+                    return unavailable();
                 }
-            };
-            // Used once: of two requests with it at once, one gets the new pair.
-            if db
-                .execute("DELETE FROM oauth_tokens WHERE token_hash = ?", [&hash])
-                .await
-                .ok()
-                != Some(1)
-            {
-                return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "the refresh token was used");
             }
-            match issue(&mut db, &user, &client, &scopes, &resource).await {
-                Ok(tokens) => reply(StatusCode::OK, &tokens),
-                Err(_) => oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "not stored"),
-            }
+            oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "not stored")
         }
-        _ => oauth_error(
-            StatusCode::BAD_REQUEST,
-            "unsupported_grant_type",
-            "authorization_code or refresh_token",
-        ),
     }
 }
 
-/// RFC 7009: the token is forgotten (an unknown one too: the answer does not tell).
+/// RFC 7009. A refresh token ends the whole integration; an access token only itself. An unknown one is fine too: the
+/// answer does not tell.
 async fn revoke(State(api): State<Arc<Api>>, bytes: Bytes) -> Response {
     let params = form(&bytes);
     let Ok(mut db) = api.hub.db().await else {
         return unavailable();
     };
-    let _ = db
-        .execute(
-            "DELETE FROM oauth_tokens WHERE token_hash = ?",
-            [digest(param(&params, "token"))],
-        )
-        .await;
-    StatusCode::OK.into_response()
+    let hash = digest(param(&params, "token"));
+    let done = async {
+        let found: Option<(String, Option<String>)> = db
+            .query_row(
+                "SELECT kind, integration_id FROM oauth_tokens WHERE token_hash = ?",
+                [&hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .await
+            .optional()?;
+        match found {
+            Some((kind, Some(integration))) if kind == "refresh" => {
+                let mut tx = db.begin().await?;
+                crate::agents::end(&mut tx, &integration).await?;
+                tx.commit().await?;
+            }
+            Some(_) => {
+                db.execute("DELETE FROM oauth_tokens WHERE token_hash = ?", [&hash])
+                    .await?;
+            }
+            None => {}
+        }
+        tasks::Result::Ok(())
+    }
+    .await;
+    match done {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(_) => unavailable(),
+    }
 }
 
-/// Whose an MCP client's access token is, if it is valid and was issued for `resource`.
-pub async fn access(db: &mut Db, token: &str, resource: &str) -> crate::db::Result<Option<Actor>> {
-    let found: Option<(String, String, String, String, i64)> = db
+/// Who an MCP client's access token is, if it is valid and was issued for `resource`.
+pub async fn access(db: &mut Db, token: &str, resource: &str) -> tasks::Result<Option<Actor>> {
+    let found: Option<(Option<String>, String, String, i64)> = db
         .query_row(
-            "SELECT user_id, client_id, scopes, resource, expires_ms FROM oauth_tokens WHERE token_hash = ? AND kind = 'access'",
+            "SELECT integration_id, scopes, resource, expires_ms FROM oauth_tokens \
+             WHERE token_hash = ? AND kind = 'access'",
             [digest(token)],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-        ).await
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .await
         .optional()?;
-    Ok(found
-        .filter(|(_, _, _, audience, until)| audience == resource && *until > now_ms())
-        .map(|(user, client, scopes, _, _)| Actor {
-            principal: format!(
-                "oauth:{}:{user}",
-                hex::encode(&sha256(&SHA256, client.as_bytes()).as_ref()[..8])
-            ),
-            user_id: user,
-            write: scopes.split(' ').any(|scope| scope == tasks::WRITE),
-        }))
+    let Some((Some(integration), scopes, audience, until)) = found else {
+        return Ok(None);
+    };
+    if audience != resource || until <= now_ms() {
+        return Ok(None);
+    }
+    let write = scopes.split(' ').any(|scope| scope == tasks::WRITE);
+    crate::agents::caller(db, &integration, write, format!("oauth:{integration}")).await
 }

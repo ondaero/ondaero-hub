@@ -51,7 +51,17 @@ async fn token(hub: &TestHub, person: Option<&str>) -> String {
         Some(person) => person.to_string(),
         None => db.first_user().await.unwrap(),
     };
-    tasks::add_token(&mut db, &user, "test", true, None).await.unwrap().1
+    tasks::add_token(
+        &mut db,
+        &user,
+        "test",
+        true,
+        None,
+        &ondaero_hub::agents::Grants::everything(),
+    )
+    .await
+    .unwrap()
+    .1
 }
 
 async fn call(client: &Client, method: &str, path: &str, token: &str, body: Option<Value>) -> common::Reply {
@@ -583,11 +593,7 @@ async fn personal_plan_stays_private_on_shared_tasks_and_survives_reconnect() {
     let (shared, personal) = {
         let mut db = hub.hub.db().await.unwrap();
         let db = &mut db;
-        let actor = tasks::Actor {
-            user_id: db.first_user().await.unwrap(),
-            write: true,
-            principal: "alice".into(),
-        };
+        let actor = tasks::Actor::person(&db.first_user().await.unwrap(), true, "alice");
         let (team, list) = tasks::create_space(db, &actor, "Team").await.unwrap();
         tasks::set_member(db, &actor, &team, &bob, "viewer").await.unwrap();
         let shared = tasks::NewTask {
@@ -640,20 +646,12 @@ async fn personal_plan_stays_private_on_shared_tasks_and_survives_reconnect() {
     );
     let mut db = hub.hub.db().await.unwrap();
     let db = &mut db;
-    let bob_actor = tasks::Actor {
-        user_id: bob,
-        write: true,
-        principal: "bob".into(),
-    };
+    let bob_actor = tasks::Actor::person(&bob, true, "bob");
     let kept = tasks::get_task(db, &bob_actor, &shared.id).await.unwrap();
     assert_eq!(kept.due_date, shared.due_date);
     assert_eq!(kept.plan_day, shared.plan_day);
     assert_eq!(kept.version, shared.version);
-    let owner_actor = tasks::Actor {
-        user_id: db.first_user().await.unwrap(),
-        write: true,
-        principal: "alice".into(),
-    };
+    let owner_actor = tasks::Actor::person(&db.first_user().await.unwrap(), true, "alice");
     tasks::remove_member(db, &owner_actor, &shared.space_id, &bob_actor.user_id)
         .await
         .unwrap();
