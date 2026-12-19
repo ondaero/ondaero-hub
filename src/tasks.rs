@@ -26,6 +26,7 @@ use crate::store::{CLOCK_AHEAD_MS, TOMBSTONE_MS, now_ms};
 
 pub const TITLE_MAX: usize = 500;
 pub const NOTE_MAX: usize = 60_000;
+const RANK_MAX: usize = 200;
 pub const TAGS_MAX: usize = 20;
 pub const TAG_MAX: usize = 32;
 pub const SUBTASKS_MAX: usize = 100;
@@ -379,6 +380,145 @@ pub async fn set_layout(db: &mut Db, actor: &Actor, list: &str, layout: &str) ->
     )
     .await?;
     Ok(json!({"t":"team_layout_changed","list_id":list,"layout":layout}))
+}
+
+/// The view of `member_view_sort` that is not a list.
+pub const MY_DAY: &str = "my_day";
+
+/// A place in an order made by hand: texts compared byte by byte. One ending in `0` has no place just before it.
+pub fn valid_rank(text: &str) -> bool {
+    (1..=RANK_MAX).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric()) && !text.ends_with('0')
+}
+
+fn rank_field(text: &str) -> Result<String> {
+    if valid_rank(text) {
+        Ok(text.into())
+    } else {
+        Err(invalid("rank", "1 to 200 of 0-9, A-Z and a-z, not ending in 0"))
+    }
+}
+
+/// Puts a task somewhere else: among its list's tasks, in another column or another list. Only these fields change, so
+/// it needs no version: whoever edits the task meanwhile loses nothing, and the last of two moves counts.
+pub async fn move_task(db: &mut Db, actor: &Actor, id: &str, to: &Place) -> Result<Changed> {
+    let mut tx = db.begin().await?;
+    let db = &mut *tx;
+    let before = task_to_change(db, actor, id).await?;
+    let mut task = before.clone();
+    if let Some(list_id) = to.list_id.as_deref().filter(|list| *list != task.list_id) {
+        let list = list_to_fill(db, list_id).await?.ok_or(Error::NotFound("list"))?;
+        write_board(db, actor, &list.id).await?;
+        task.list_id = list.id;
+        task.space_id = list.space_id;
+        task.column_id = None;
+        step_owners(db, &mut task, &before.subtasks, false).await?;
+    }
+    match &to.column_id {
+        Change::Keep => {}
+        Change::Clear => task.column_id = None,
+        Change::Set(column) => task.column_id = Some(column_field(db, &task.list_id, column).await?),
+    }
+    match &to.rank {
+        Change::Keep => {}
+        Change::Clear => task.rank = None,
+        Change::Set(rank) => task.rank = Some(rank_field(rank)?),
+    }
+    let changed = finish(db, actor, &before, task).await?;
+    tx.commit().await?;
+    Ok(changed)
+}
+
+/// Where `move_task` puts a task.
+#[derive(Clone, Debug, Default)]
+pub struct Place {
+    pub rank: Change<String>,
+    pub list_id: Option<String>,
+    pub column_id: Change<String>,
+}
+
+impl Place {
+    pub fn of(args: &Object) -> Result<Place> {
+        Ok(Place {
+            rank: Change::of(args, "rank")?,
+            list_id: match Change::of(args, "list_id")? {
+                Change::Keep => None,
+                Change::Set(list) => Some(list),
+                Change::Clear => return Err(invalid("list_id", "a task stays in a list")),
+            },
+            column_id: Change::of(args, "column_id")?,
+        })
+    }
+}
+
+/// How the person has things in order, for themselves only: `{sorts: {view: sort}, day_ranks: {task: rank}}`.
+pub async fn personal_order(db: &mut Db, actor: &Actor) -> Result<Value> {
+    let view = lists_view(&actor.eyes);
+    let sorts = format!(
+        "SELECT p.view, p.sort FROM member_view_sort p WHERE p.person_id = ?1 AND (p.view = '{MY_DAY}' \
+         OR EXISTS (SELECT 1 FROM {view} a WHERE a.user_id = ?2 AND a.list_id = p.view))"
+    );
+    let ranks = format!(
+        "SELECT p.task_id, p.rank FROM member_task_rank p JOIN tasks t ON t.id = p.task_id AND t.deleted = 0 \
+         JOIN {view} a ON a.list_id = t.list_id AND a.user_id = ?2 WHERE p.person_id = ?1"
+    );
+    let mut found = Vec::new();
+    for query in [sorts, ranks] {
+        let rows: Vec<(String, String)> = db
+            .query_map(&query, [&actor.user_id, &actor.eyes], |r| Ok((r.get(0)?, r.get(1)?)))
+            .await?;
+        found.push(Value::Object(
+            rows.into_iter().map(|(key, value)| (key, json!(value))).collect(),
+        ));
+    }
+    let ranks = found.pop();
+    Ok(json!({"sorts": found.pop(), "day_ranks": ranks}))
+}
+
+/// Whether the person sees a list (or My day) in the order made by hand.
+pub async fn set_sort(db: &mut Db, actor: &Actor, view: &str, sort: &str) -> Result<Value> {
+    if !actor.write {
+        return Err(Error::Scope);
+    }
+    if view != MY_DAY {
+        list_role(db, &actor.eyes, view).await?.ok_or(Error::NotFound("list"))?;
+    }
+    if !matches!(sort, "auto" | "manual") {
+        return Err(invalid("sort", "expected auto or manual"));
+    }
+    db.execute(
+        "INSERT INTO member_view_sort (person_id, view, sort) VALUES (?, ?, ?) \
+         ON CONFLICT(person_id, view) DO UPDATE SET sort = excluded.sort",
+        params![actor.user_id, view, sort],
+    )
+    .await?;
+    Ok(json!({"t": "team_order_changed", "view": view, "sort": sort}))
+}
+
+/// Where the person has a task in their own My day: its list, the task and everyone else's day stay as they are, so a
+/// viewer may too.
+pub async fn set_day_rank(db: &mut Db, actor: &Actor, task_id: &str, rank: Option<&str>) -> Result<Value> {
+    if !actor.write {
+        return Err(Error::Scope);
+    }
+    get_task(db, actor, task_id).await?;
+    match rank {
+        Some(rank) => {
+            db.execute(
+                "INSERT INTO member_task_rank (person_id, task_id, rank) VALUES (?, ?, ?) \
+                 ON CONFLICT(person_id, task_id) DO UPDATE SET rank = excluded.rank",
+                params![actor.user_id, task_id, rank_field(rank)?],
+            )
+            .await?
+        }
+        None => {
+            db.execute(
+                "DELETE FROM member_task_rank WHERE person_id = ? AND task_id = ?",
+                [&actor.user_id, task_id],
+            )
+            .await?
+        }
+    };
+    Ok(json!({"t": "team_order_changed", "task_id": task_id, "rank": rank}))
 }
 
 pub(crate) async fn write_board(db: &mut Db, actor: &Actor, list: &str) -> Result<()> {
@@ -2272,6 +2412,8 @@ pub struct Task {
     pub attachments: Vec<Value>,
     /// Its board column: one of its list's columns, else `None` (shown in the first one).
     pub column_id: Option<String>,
+    /// Where it was put by hand among its list's tasks (`valid_rank`); `None`: where its making puts it.
+    pub rank: Option<String>,
     pub version: i64,
 }
 
@@ -2340,6 +2482,7 @@ fn task_of(row: &Row) -> crate::db::Result<Task> {
         assignees: string_column(row, "assignees")?,
         attachments: json_column(row, "attachments")?,
         column_id: text_column(row, "column_id")?,
+        rank: text_column(row, "rank")?,
         version: int_column(row, "version")?.unwrap_or(1),
     })
 }
@@ -2403,8 +2546,8 @@ async fn save(db: &mut Db, task: &Task) -> Result<()> {
     db.execute(
         "INSERT INTO tasks (id, title, done, done_at_ms, created_ms, updated_ms, deleted, due_ms, list_id, space_id, \
          created_by, note, due_date, due_time, plan_day, remind_at_ms, remind_sent_ms, remind_devices, version, \
-         remind_repeat, remind_by, pinned, tags, subtasks, assignees, attachments, column_id) \
-         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET \
+         remind_repeat, remind_by, pinned, tags, subtasks, assignees, attachments, column_id, rank) \
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET \
          title = excluded.title, done = excluded.done, done_at_ms = excluded.done_at_ms, \
          updated_ms = excluded.updated_ms, deleted = 0, due_ms = excluded.due_ms, list_id = excluded.list_id, \
          space_id = excluded.space_id, note = excluded.note, due_date = excluded.due_date, \
@@ -2412,7 +2555,7 @@ async fn save(db: &mut Db, task: &Task) -> Result<()> {
          remind_sent_ms = excluded.remind_sent_ms, remind_devices = excluded.remind_devices, version = excluded.version, \
          remind_repeat = excluded.remind_repeat, remind_by = excluded.remind_by, pinned = excluded.pinned, \
          tags = excluded.tags, subtasks = excluded.subtasks, assignees = excluded.assignees, \
-         attachments = excluded.attachments, column_id = excluded.column_id",
+         attachments = excluded.attachments, column_id = excluded.column_id, rank = excluded.rank",
         params![
             task.id,
             task.title,
@@ -2440,6 +2583,7 @@ async fn save(db: &mut Db, task: &Task) -> Result<()> {
             json_text(task.assignees.clone()),
             json_text(task.attachments.clone()),
             task.column_id,
+            task.rank,
         ],
     ).await?;
     Ok(())
@@ -2469,6 +2613,7 @@ impl Task {
             "assignee_ids": self.assignees,
             "attachments": self.attachments,
             "column_id": self.column_id,
+            "rank": self.rank,
             "version": self.version,
         })
     }
@@ -2511,6 +2656,7 @@ impl Task {
             "assignee_ids": self.assignees,
             "attachments": self.attachments,
             "column_id": self.column_id,
+            "rank": self.rank,
             "created_at": utc(self.created_ms),
             "updated_at": utc(self.updated_ms),
             "version": self.version,
@@ -3722,6 +3868,13 @@ pub async fn device_put(db: &mut Db, user: &str, clock: &Clock, put: &Object) ->
             _ => None,
         };
     }
+    if let Some(rank) = put.get("rank") {
+        match rank.as_str() {
+            Some(text) if valid_rank(text) => task.rank = Some(text.into()),
+            None if rank.is_null() => task.rank = None,
+            _ => {}
+        }
+    }
     if put.contains_key("due_date") {
         // A device of the Tasks screen: the date and time as they are.
         let date = put.get("due_date").and_then(Value::as_str).and_then(valid_date);
@@ -4019,6 +4172,7 @@ async fn erase_list(tx: &mut Db, id: &str, space: String, updated: i64) -> Resul
         "INSERT INTO retired_objects VALUES ('list', ?) ON CONFLICT DO NOTHING",
         "DELETE FROM comments WHERE task_id IN (SELECT id FROM tasks WHERE list_id = ?)",
         "DELETE FROM tasks WHERE list_id = ?",
+        "DELETE FROM member_view_sort WHERE view = ?",
         "DELETE FROM lists WHERE id = ?",
     ] {
         tx.execute(sql, [id]).await?;
@@ -4494,7 +4648,9 @@ pub async fn delete_account(db: &mut Db, person: &str) -> Result<Option<DeletedA
                 format!("DELETE FROM attachments WHERE task_id {in_space}"),
                 format!("DELETE FROM comments WHERE task_id {in_space}"),
                 format!("DELETE FROM member_task_plan WHERE task_id {in_space}"),
+                format!("DELETE FROM member_task_rank WHERE task_id {in_space}"),
                 "DELETE FROM tasks WHERE space_id = ?".to_string(),
+                "DELETE FROM member_view_sort WHERE view IN (SELECT id FROM lists WHERE space_id = ?)".to_string(),
                 "DELETE FROM lists WHERE space_id = ?".to_string(),
                 "DELETE FROM space_invites WHERE space_id = ?".to_string(),
                 "DELETE FROM email_space_invites WHERE space_id = ?".to_string(),
@@ -4600,6 +4756,8 @@ pub async fn delete_account(db: &mut Db, person: &str) -> Result<Option<DeletedA
         "DELETE FROM external_identity_bindings WHERE person_id = ?1",
         "DELETE FROM person_state WHERE person_id = ?1",
         "DELETE FROM member_task_plan WHERE person_id = ?1",
+        "DELETE FROM member_task_rank WHERE person_id = ?1",
+        "DELETE FROM member_view_sort WHERE person_id = ?1",
         "DELETE FROM users WHERE id = ?1",
     ] {
         tx.execute(sql, [person]).await?;
@@ -4643,6 +4801,7 @@ pub async fn export(db: &mut Db, actor: &Actor, clock: &Clock) -> Result<Value> 
         "tasks": tasks.iter().map(|task| task.api(clock)).collect::<Vec<_>>(),
         "comments": comments,
         "plan": plan,
+        "order": personal_order(db, actor).await?,
         "attachments": attachments,
     }))
 }

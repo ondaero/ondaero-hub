@@ -1551,6 +1551,29 @@ impl Hub {
                     self.send_users(&self.lock(), std::slice::from_ref(&actor.user_id), &event);
                     Ok(event)
                 }
+                "sort_set" => {
+                    let event = tasks::set_sort(db, &actor, field("view")?, field("sort")?).await?;
+                    self.send_users(&self.lock(), std::slice::from_ref(&actor.user_id), &event);
+                    Ok(event)
+                }
+                "day_rank_set" => {
+                    let rank = match message.get("rank") {
+                        Some(Value::Null) => None,
+                        Some(Value::String(rank)) => Some(rank.as_str()),
+                        _ => return Err(tasks::invalid("rank", "provide a rank or null")),
+                    };
+                    let event = tasks::set_day_rank(db, &actor, field("task_id")?, rank).await?;
+                    self.send_users(&self.lock(), std::slice::from_ref(&actor.user_id), &event);
+                    Ok(event)
+                }
+                "task_move" => {
+                    let place = tasks::Place::of(message)?;
+                    let changed = tasks::move_task(db, &actor, field("task_id")?, &place).await?;
+                    if !changed.same {
+                        self.task_changed(db, &changed).await;
+                    }
+                    Ok(json!({"task": changed.task.wire()}))
+                }
                 "plan_set" => {
                     let task_id = field("task_id")?;
                     let day = match message.get("day") {

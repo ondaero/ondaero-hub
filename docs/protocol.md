@@ -340,6 +340,7 @@ token from the header only.
 | `me` | `person_id`, `name`, `email` | this device's person changed their name or e-mail (on any of their devices, or over REST); the spaces they are in get a `member` put with the new name |
 | `device_signed_in` | `device`, `person_id`, `person_name`, `via` (`email` or `invite`) | to owners: a device came in at once with an e-mailed code or a person invite |
 | `team_plan_changed` | `task_id`, `day` (`YYYY-MM-DD` or `null`) | this device's person changed their own My day for a task (on any of their devices) |
+| `team_order_changed` | `task_id`, `rank` or `view`, `sort` | this device's person changed their own order ([task-order.md](task-order.md)) |
 | `team_invites_changed` | — | this device's person was invited to a space, or accepted an invite: ask `invites_list` again |
 | `assistant_chat_result` | `request_id`, `ok`, `messages` or `error` | the answer to `assistant_chat`, to the asking device only |
 
@@ -421,6 +422,7 @@ A task, as the hub sends it, has protocol 2's seven fields and then those of the
   task.
 - `attachments` (`[{id, name, size, mime, created_ms, by}]`): kept by the hub; a put's `attachments` is ignored.
 - `column_id`: its board column (see Board columns below).
+- `rank`: its place in the order made by hand, or `null` ([task-order.md](task-order.md)).
 - A note may be 60,000 characters long.
 
 A device sees, and is told about, only the tasks of the spaces its person is in (the person picked when the device was let in;
@@ -467,6 +469,8 @@ this, so a device keeps these features off:
 
 - `team`: the `team` message below, and `team_result` / `team_invites_changed`.
 - `personal_plan`: `plan_list` and `plan_set`, and `team_plan_changed` ([personal-plan.md](personal-plan.md)).
+- `task_order`: `rank` on tasks, `welcome.order`, and the ops `task_move`, `day_rank_set` and `sort_set`
+  ([task-order.md](task-order.md)).
 - `list_delete`: a device may delete lists (`list` `op: "delete"`); show "Delete list" only when it is there.
 - `board_columns`: lists have board columns and tasks a `column_id` (see Board columns below). Send `columns` and
   `column_id` only when it is there.

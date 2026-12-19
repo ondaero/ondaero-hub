@@ -147,6 +147,7 @@ async fn welcome(hub: &Arc<Hub>, device_id: &str) -> crate::db::Result<Option<Ve
     let tasks = tasks::tasks_of(db, user).await.map_err(db_error)?;
     let tasks: Vec<Value> = tasks.iter().map(tasks::Task::wire).collect();
     let layouts = tasks::list_layouts(db, &person).await.map_err(db_error)?;
+    let order = tasks::personal_order(db, &person).await.map_err(db_error)?;
     let lists = tasks::lists_of(db, user).await.map_err(db_error)?;
     let lists: Vec<Value> = lists.iter().map(tasks::List::wire).collect();
     let transfers = crate::transfers::list(db, user).await?;
@@ -175,6 +176,7 @@ async fn welcome(hub: &Arc<Hub>, device_id: &str) -> crate::db::Result<Option<Ve
             "team": true,
             "personal_plan": true,
             "list_layouts": true,
+            "task_order": true,
             "list_delete": true,
             "space_manage": true,
             "board_columns": true,
@@ -197,6 +199,7 @@ async fn welcome(hub: &Arc<Hub>, device_id: &str) -> crate::db::Result<Option<Ve
         "timer": st.mesh(&mesh).timer.state(now_ms()),
         "tasks": tasks,
         "layouts": layouts,
+        "order": order,
         "lists": lists,
         "me": team["me"],
         "spaces": team["spaces"],
