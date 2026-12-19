@@ -2447,7 +2447,14 @@ async fn roadmap_automatic_projects_only_the_pinned_space() {
     assert_eq!(card["title_ru"], "Подключение по Bluetooth");
     assert_eq!(card["updated_ms"].as_i64().unwrap() % 86_400_000, 0);
     assert_eq!(card["platforms"], json!(["Windows"]));
-    assert_eq!(card.as_object().unwrap().len(), 7);
+    assert_eq!(card.as_object().unwrap().len(), 9);
+    assert!(card["description"].as_str().unwrap().contains("wireless devices"));
+    assert!(
+        card["description_ru"]
+            .as_str()
+            .unwrap()
+            .contains("беспроводные устройства")
+    );
     for private in [&id, &hidden, &list, "demo-space", "SECRET", "example.test", "Demo"] {
         assert!(!initial.text().contains(private));
     }
@@ -2517,12 +2524,31 @@ async fn roadmap_titles_distinguish_meanings_before_filters_and_pagination() {
     ] {
         task(&c, &device, &list, private).await;
     }
+    hub.db()
+        .await
+        .execute("UPDATE tasks SET note=? WHERE list_id=?", ["PRIVATE_NOTE", &list])
+        .await
+        .unwrap();
     let response = c.get(path, None).await;
+    assert!(!response.text().contains("PRIVATE_NOTE"));
     assert!(!response.text().contains("SECRET"));
     assert!(!response.text().contains("example.test"));
     let all = response.json();
     let cards = all["cards"].as_array().unwrap();
     assert_eq!(cards.len(), 10);
+    let earbuds = cards
+        .iter()
+        .find(|v| v["title_ru"] == "Заряд левого и правого наушника по отдельности")
+        .unwrap();
+    assert_eq!(
+        earbuds["description_ru"],
+        "Помочь заметить, если один наушник разряжается быстрее другого."
+    );
+    for card in cards {
+        for key in ["description", "description_ru"] {
+            assert!(!card[key].as_str().unwrap().is_empty());
+        }
+    }
     for key in ["title", "title_ru"] {
         let labels: std::collections::HashSet<_> = cards.iter().map(|v| v[key].as_str().unwrap()).collect();
         assert_eq!(labels.len(), cards.len());

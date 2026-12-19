@@ -533,7 +533,7 @@ restores manual approvals, so check any saved copies before switching modes.
 Automatic cards carry only controlled English and Russian titles (`title` and `title_ru`),
 a public ID derived with a private per-database salt, a stage, the UTC day of the last task
 update in `updated_ms` and fixed area and platform classifications (possibly no platforms).
-No description, source text, source IDs, links, people, or precise timestamps are returned.
+Automatic descriptions (`description` and `description_ru`, up to 160 characters) come from the same public vocabulary. No source text, source IDs, links, people, or precise timestamps are returned.
 Hub matches words locally against the bilingual vocabulary in src/api/roadmap/titles.rs.
 The most specific matching rule wins. No internal text is interpolated or sent to another service.
 For overlapping titles Hub uses predefined platform and activity details where available, then

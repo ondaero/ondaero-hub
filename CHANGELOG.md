@@ -10,6 +10,7 @@
   was done instead of an error.
 - Dates and times are read in the person's own time zone, which they can choose (`PATCH /me` with `time_zone`).
 - `create_list` invites people to the new board (`members`); `list_tags` and `GET /tags`.
+- Public roadmap cards include short English and Russian explanations chosen without reading task notes.
 - Automatic roadmap titles distinguish individual tasks in both languages and stay consistent across pages and filters.
 - Cloud operators may opt in to automatic roadmap cards with fixed bilingual topics, stages and UTC dates. Added stage filtering.
 - Schema 20 adds an opt-in public roadmap for cloud hubs. Only space owners can approve or revoke separate public text.
