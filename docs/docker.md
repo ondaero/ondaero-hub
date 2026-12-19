@@ -1,25 +1,21 @@
 # Ondaero Hub on Linux
 
-Use Docker Engine and Compose v2 on linux/amd64 or linux/arm64, including a Raspberry Pi with
+Use Docker Engine and Compose v2 or later on linux/amd64 or linux/arm64, including a Raspberry Pi with
 a 64-bit OS. No separate database or Redis is needed. [Cloud operators](cloud.md) use a different
 Compose file with the same binary.
 
 ## New self-hosted installation
 
-Save [compose.yaml](../compose.yaml) in a new, empty directory. This example uses the development
-build from [Docker Hub](https://hub.docker.com/r/jokertrup/ondaero-hub). To use
-[GHCR](https://github.com/ondaero/ondaero-hub/pkgs/container/ondaero-hub), substitute
-`ghcr.io/ondaero/ondaero-hub:develop` in the second command.
-Use the same directory and Compose project name for subsequent commands so the volume stays the same.
+In an empty directory, run this command to download [compose.yaml](../compose.yaml) and
+start the **latest stable release** from [Docker Hub](https://hub.docker.com/r/jokertrup/ondaero-hub).
 
 ```sh
-curl -fSsL https://raw.githubusercontent.com/ondaero/ondaero-hub/main/compose.yaml -o compose.yaml
-echo 'HUB_IMAGE=docker.io/jokertrup/ondaero-hub:develop' > .env
-docker compose up -d --wait
-docker compose logs hub
+curl -fsSL https://raw.githubusercontent.com/ondaero/ondaero-hub/main/compose.yaml -o compose.yaml && HUB_IMAGE=docker.io/jokertrup/ondaero-hub:latest docker compose up -d --pull always --wait
 ```
 
-Keep the setup code private. Choose **Set up a new hub** on a device on this LAN.
+Use the same directory and Compose project name for subsequent commands so the volume stays the same.
+Run `docker compose logs hub` to find the setup code. Keep it private.
+Choose **Set up a new hub** on a device on this LAN and enter the code.
 The device connects over TLS on TCP 47801. Host networking allows discovery on UDP 47802.
 Allow these ports only on trusted networks. If discovery is unavailable, enter the host address.
 The local API listens on 127.0.0.1:47803. The Compose probe runs
@@ -34,14 +30,24 @@ the existing certificate before reconnecting devices. Never start two hubs again
 
 ## Select an image
 
-After the first stable release, remove the development override to use the Compose default
-`docker.io/jokertrup/ondaero-hub:latest`. For a stable image from GHCR, put
+Compose defaults to `docker.io/jokertrup/ondaero-hub:latest`. To use the same stable image
+from [GHCR](https://github.com/ondaero/ondaero-hub/pkgs/container/ondaero-hub), put
 `HUB_IMAGE=ghcr.io/ondaero/ondaero-hub:latest` in `.env`. Use the full version tag or
 `HUB_IMAGE=docker.io/jokertrup/ondaero-hub@sha256:…` with the verified **index** digest to pin
 a deployment. Check registry visibility and [verify the signature](container-releases.md) first.
 
-For development or before a registry release, from a checkout run
-`docker build -t ondaero-hub:local .` and set `HUB_IMAGE=ondaero-hub:local` in `.env`.
+**Switching an existing hub to stable?** Back up first and check that the stable version
+supports your current database schema. Remove only the `HUB_IMAGE` override from `.env` and
+unset it in your shell. Keep `HUB_DATA` and all other settings. Follow the update steps below.
+
+## For developers
+
+The `develop` tag tracks `main`. To test it, use a separate directory with its own
+`compose.yaml` and a disposable data volume. Set `HUB_IMAGE=docker.io/jokertrup/ondaero-hub:develop`
+in that test project's `.env`. Keep development builds away from your production database.
+
+To build from a local checkout, run `docker build -t ondaero-hub:local .` and set
+`HUB_IMAGE=ondaero-hub:local` in the test project's `.env`.
 The Dockerfile builds the locked release binary in Alpine. The scratch stage contains that binary,
 the CA bundle and an empty writable data directory. Rustls also uses bundled web PKI roots.
 There is no shell. Logs go to Docker and SIGTERM reaches the hub directly.

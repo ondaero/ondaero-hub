@@ -20,12 +20,13 @@ For example, add `- ./secrets/smtp:/run/secrets/smtp:ro` to the service's volume
 Never commit the password. Account signup defaults to closed. Review the [Cloud settings](../README.md#a-cloud-hub)
 before opening it. Readiness checks SQLite, so also test mail delivery independently.
 
-After a registry release (or with [a locally built HUB_IMAGE](docker.md)):
+The Cloud Compose file defaults to the stable `docker.io/jokertrup/ondaero-hub:latest` image.
+Once the required settings above are in place, start the hub and check readiness.
 
 ```sh
 export COMPOSE_FILE=compose.cloud.yaml
 docker compose config -q
-docker compose up -d --wait
+docker compose up -d --pull always --wait
 curl -fsS http://127.0.0.1:8080/healthz
 ```
 
