@@ -1,7 +1,7 @@
 # Linux host networking enables LAN discovery. Set HUB_IMAGE to pin a release or digest.
 services:
   hub:
-    image: ${HUB_IMAGE:-docker.io/ondaero/ondaero-hub:latest}
+    image: ${HUB_IMAGE:-docker.io/jokertrup/ondaero-hub:latest}
     restart: unless-stopped
     network_mode: host
     read_only: true

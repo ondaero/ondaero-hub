@@ -9,7 +9,7 @@ import tomllib
 
 from layout import INDEX, read, check, validate
 
-REPOS = ("docker.io/ondaero/ondaero-hub", "ghcr.io/ondaero/ondaero-hub")
+REPOS = ("docker.io/jokertrup/ondaero-hub", "ghcr.io/ondaero/ondaero-hub")
 ISSUER = "https://token.actions.githubusercontent.com"
 IDENTITY = (r"^https://github\.com/ondaero/ondaero-hub/\.github/workflows/"
             r"docker-publish\.yml@refs/(heads/main|tags/v?[0-9][0-9A-Za-z.-]*)$")

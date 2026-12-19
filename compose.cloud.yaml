@@ -1,7 +1,7 @@
 # One instance, behind an HTTPS reverse proxy on this host.
 services:
   hub:
-    image: ${HUB_IMAGE:-docker.io/ondaero/ondaero-hub:latest}
+    image: ${HUB_IMAGE:-docker.io/jokertrup/ondaero-hub:latest}
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]

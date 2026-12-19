@@ -2,8 +2,8 @@
 
 ## Provision once
 
-1. Confirm control of the Docker Hub namespace `ondaero` and create the repository
-   `ondaero/ondaero-hub`. Grant the publishing account a scoped write token with read access
+1. Confirm control of the Docker Hub namespace `jokertrup` and create the repository
+   `jokertrup/ondaero-hub`. Grant the publishing account a scoped write token with read access
    and no delete permission. Save `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` only in
    [Actions secrets](https://github.com/ondaero/ondaero-hub/settings/secrets/actions).
 2. Allow the repository to create the GHCR package or grant it write access to the existing

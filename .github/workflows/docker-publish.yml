@@ -83,7 +83,7 @@ jobs:
           LATEST: ${{ needs.promote.outputs.latest }}
         run: |
           export DOCKER_CONFIG="$(mktemp -d)"
-          for repo in docker.io/ondaero/ondaero-hub ghcr.io/ondaero/ondaero-hub; do
+          for repo in docker.io/jokertrup/ondaero-hub ghcr.io/ondaero/ondaero-hub; do
             docker pull "$repo:$TAG"
             docker image inspect "$repo:$TAG" -f '{{json .RepoDigests}}' | jq -e --arg d "@$DIGEST" 'any(.[]; endswith($d))'
             bash .github/scripts/smoke.sh "$repo@$DIGEST"

@@ -58,7 +58,7 @@ jobs:
         id: meta
         with:
           images: |
-            docker.io/ondaero/ondaero-hub
+            docker.io/jokertrup/ondaero-hub
             ghcr.io/ondaero/ondaero-hub
           tags: type=sha
           labels: |
@@ -69,7 +69,7 @@ jobs:
           context: .
           platforms: linux/${{ matrix.arch }}
           # BuildKit derives in-toto subjects from the image name, even for local OCI output.
-          tags: docker.io/ondaero/ondaero-hub:${{ steps.meta.outputs.version }}
+          tags: docker.io/jokertrup/ondaero-hub:${{ steps.meta.outputs.version }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=oci,dest=${{ matrix.arch }},tar=false
           cache-from: type=gha,scope=hub-${{ matrix.arch }}

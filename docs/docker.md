@@ -30,9 +30,9 @@ the existing certificate before reconnecting devices. Never start two hubs again
 
 ## Select an image
 
-The default is `docker.io/ondaero/ondaero-hub:latest`. For GHCR, put
+The default is `docker.io/jokertrup/ondaero-hub:latest`. For GHCR, put
 `HUB_IMAGE=ghcr.io/ondaero/ondaero-hub:latest` in `.env`. Use the full version tag or
-`HUB_IMAGE=docker.io/ondaero/ondaero-hub@sha256:…` with the verified **index** digest to pin
+`HUB_IMAGE=docker.io/jokertrup/ondaero-hub@sha256:…` with the verified **index** digest to pin
 a deployment. Check registry visibility and [verify the signature](container-releases.md) first.
 
 For development or before a registry release, from a checkout run
