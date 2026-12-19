@@ -820,7 +820,13 @@ async fn mcp_follows_the_transport_rules() {
             "add_task_link",
             "add_test_report",
             "get_task_history",
-            "get_statistics"
+            "get_statistics",
+            "create_lists",
+            "create_tasks",
+            "update_task_preview",
+            "create_subtasks",
+            "update_subtask",
+            "confirm_preview"
         ]
     );
     // The current one: discover, and headers that must say what the body says.
@@ -865,7 +871,25 @@ async fn mcp_follows_the_transport_rules() {
     )
     .await;
     assert_eq!(unknown.json()["error"]["code"], -32602);
-    let missing = mcp(&api, &writer, "resources/list", json!({}), true).await;
+    let resources = mcp(&api, &writer, "resources/list", json!({}), true).await.json();
+    let uri = &resources["result"]["resources"][0]["uri"];
+    let preview = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "update_task_preview")
+        .unwrap();
+    assert_eq!(uri, &preview["_meta"]["ui"]["resourceUri"]);
+    let view = mcp(&api, &writer, "resources/read", json!({"uri":uri}), true)
+        .await
+        .json();
+    assert!(
+        view["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("confirm_preview")
+    );
+    let missing = mcp(&api, &writer, "unknown/method", json!({}), true).await;
     assert_eq!(
         (missing.status, missing.json()["error"]["code"].clone()),
         (404, json!(-32601))

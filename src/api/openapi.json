@@ -20,7 +20,7 @@
     },
     "schemas": {
       "Tags": {"type": ["array", "null"], "maxItems": 20, "items": {"type": "string", "maxLength": 32}, "description": "All its tags: trimmed, each once (letter case aside). A change replaces them; null: none."},
-      "Subtasks": {"type": ["array", "null"], "maxItems": 100, "items": {"type": "object", "required": ["id", "title"], "properties": {"id": {"type": "string", "description": "The caller's id for the step."}, "title": {"type": "string"}, "done": {"type": "boolean"}, "position": {"type": "integer"}}}, "description": "All its steps. A change replaces them; null: none."},
+      "Subtasks": {"type": ["array", "null"], "maxItems": 100, "items": {"type": "object", "required": ["id", "title"], "properties": {"id": {"type": "string", "description": "The caller's id for the step."}, "title": {"type": "string"}, "done": {"type": "boolean"}, "position": {"type": "integer"}, "assignee_ids": {"type": ["array", "null"], "items": {"type": "string"}}}}, "description": "All its steps. A change replaces them; null: none."},
       "Assignees": {"type": ["array", "null"], "items": {"type": "string"}, "description": "Person ids of people who may change tasks in its space (GET /spaces). A change replaces them; null: nobody. The newly assigned get a note."},
       "Repeat": {"type": ["string", "null"], "enum": ["daily", "weekly", "monthly", "yearly", null], "description": "The reminder repeats: when it goes off it moves on to the next day, week, month or year on the hub's wall clock. It needs a reminder; null: once."},
       "Error": {
@@ -197,6 +197,7 @@
         "summary": "Find tasks, a page at a time",
         "parameters": [
           {"name": "list_id", "in": "query", "schema": {"type": "string"}},
+          {"name": "column_id", "in": "query", "schema": {"type": "string"}, "description": "Requires list_id. The first column also includes tasks with no column."},
           {"name": "status", "in": "query", "schema": {"type": "string", "enum": ["open", "done", "all"], "default": "open"}},
           {"name": "due_from", "in": "query", "schema": {"type": "string"}, "description": "Due on or after (YYYY-MM-DD, today, tomorrow)."},
           {"name": "due_to", "in": "query", "schema": {"type": "string"}},

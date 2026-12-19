@@ -382,6 +382,15 @@ With any token that sees the space:
 
 `POST /tokens` also takes `spaces`, `all_spaces` and `create_spaces`.
 
+## Planning
+
+- `GET /api/v1/tasks` and `list_tasks` accept `column_id` with `list_id`. The first column
+  includes tasks with no explicit column. Filtering happens before pagination.
+- Subtasks may include `assignee_ids` for board editors. An empty array or null clears the assignment.
+  Older clients that omit the field keep existing owners for each retained step id.
+- [Planning through MCP](mcp.md#planning-through-mcp) documents batches, individual steps,
+  previews and the MCP Apps resource. These tools use the same connection permissions as single operations.
+
 ## MCP
 
 Streamable HTTP at `<PUBLIC_URL>/mcp`. Each answer is one JSON object. Supported revisions:
@@ -398,7 +407,7 @@ Tools:
 | `update_list` | `list_id`, `name`, `columns` (all of them, in order; keep an `id` to keep that column) |
 | `delete_list` | `list_id`: the list and all its tasks go (never a person's default list) |
 | `list_people` | none: the caller, their spaces and the people in them |
-| `list_tasks` | `list_id`, `status`, `due_from`, `due_to`, `my_day`, `query`, `tag`, `pinned`, `assignee`, `sort`, `limit`, `cursor` |
+| `list_tasks` | `list_id`, `column_id`, `status`, `due_from`, `due_to`, `my_day`, `query`, `tag`, `pinned`, `assignee`, `sort`, `limit`, `cursor` |
 | `get_task` | `task_id` |
 | `create_task` | `title`, `note`, `list_id` or `list_name`, `due_date`, `due_time`, `my_day`, `reminder_at`, `reminder_repeat`, `pinned`, `tags`, `subtasks`, `assignee_ids`, `column_id`, `request_id` |
 | `update_task` | `task_id`, `expected_version`, and the fields to change (`null` clears) |

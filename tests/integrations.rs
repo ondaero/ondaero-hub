@@ -1275,3 +1275,178 @@ async fn what_the_security_review_found_stays_fixed() {
     let link = json!({"task_id": task, "kind": "other", "url": "https://:github.com@evil.example/"});
     assert!(tool(&client, token, "add_task_link", link).await.is_err());
 }
+
+#[tokio::test]
+async fn planning_batches_steps_and_confirmation() {
+    let hub = cloud().await;
+    let c = hub.client();
+    let (owner, device) = person(&hub, "planner@example.test").await;
+    let (space_id, list) = space(&c, &device, "Planning").await;
+    let (closed, private) = space(&c, &device, "Private").await;
+    let secret = task(&c, &device, &private, "Hidden").await;
+    let grants = json!({"write":true,"spaces":[{"space_id":space_id,"access":"write"}]});
+    let (me, _, _) = connect(&c, &device, "Planning", grants.clone()).await;
+    let (other, _, _) = connect(&c, &device, "Another", grants).await;
+    for (name, args) in [
+        (
+            "create_subtasks",
+            json!({"task_id":secret,"expected_version":1,"subtasks":[{"title":"X"}]}),
+        ),
+        (
+            "update_subtask",
+            json!({"task_id":secret,"expected_version":1,"subtask_id":"s","done":true}),
+        ),
+        (
+            "update_task_preview",
+            json!({"tasks":[{"task_id":secret,"expected_version":1,"title":"No"}]}),
+        ),
+        (
+            "create_lists",
+            json!({"lists":[{"space_id":space_id,"name":"Rollback"},{"space_id":closed,"name":"No"}]}),
+        ),
+        (
+            "create_tasks",
+            json!({"tasks":[{"list_id":list,"title":"Rollback"},{"list_id":private,"title":"No"}]}),
+        ),
+    ] {
+        let error = tool(&c, &me, name, args).await.unwrap_err();
+        assert_eq!(error["error"]["code"], "not_found", "{name} {error}");
+    }
+    assert!(
+        !tool(&c, &me, "list_lists", json!({}))
+            .await
+            .unwrap()
+            .to_string()
+            .contains("Rollback")
+    );
+    assert_eq!(
+        tool(&c, &me, "list_tasks", json!({})).await.unwrap()["tasks"],
+        json!([])
+    );
+    let lists = tool(&c, &me, "list_lists", json!({})).await.unwrap();
+    let all = lists["lists"].as_array().unwrap();
+    let col = &all.iter().find(|l| l["id"] == list.as_str()).unwrap()["columns"][1]["id"];
+    assert!(col.is_string(), "{lists}");
+    let rows = json!({"tasks":[{"list_id":list,"title":"First","request_id":"first"},{"list_id":list,"title":"Second","column_id":col,"request_id":"second"}]});
+    let tasks = tool(&c, &me, "create_tasks", rows.clone()).await.unwrap();
+    let first = &tasks["tasks"][0]["task_id"];
+    let second = &tasks["tasks"][1]["task_id"];
+    let again = tool(&c, &me, "create_tasks", rows).await.unwrap();
+    assert_eq!(again["tasks"][0]["changed"], false);
+    let filtered = tool(&c, &me, "list_tasks", json!({"list_id":list,"column_id":col}))
+        .await
+        .unwrap();
+    assert_eq!(filtered["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(&filtered["tasks"][0]["id"], second);
+    let steps = tool(
+        &c,
+        &me,
+        "create_subtasks",
+        json!({"task_id":first,"expected_version":1,
+        "subtasks":[{"title":"Keep"},{"title":"Other","assignee_ids":[owner]}]}),
+    )
+    .await
+    .unwrap();
+    let step = &steps["task"]["subtasks"][1]["id"];
+    let change = json!({"task_id":first,"expected_version":2,"subtask_id":step,"done":true});
+    tool(&c, &me, "update_subtask", change.clone()).await.unwrap();
+    assert!(tool(&c, &me, "update_subtask", change).await.is_err());
+    let now = tool(&c, &me, "get_task", json!({"task_id":first})).await.unwrap();
+    assert_eq!(now["subtasks"][0]["title"], "Keep");
+    assert_eq!(now["subtasks"][1]["done"], true);
+    assert_eq!(now["subtasks"][1]["assignee_ids"], json!([owner]));
+    let edits = json!({"tasks":[{"task_id":first,"expected_version":3,"title":"New"},{"task_id":second,"expected_version":1,"title":"Two"}]});
+    let preview = tool(&c, &me, "update_task_preview", edits.clone()).await.unwrap();
+    assert_eq!(preview["changes"][0]["after"]["title"], "New");
+    let apply = json!({"preview_id":preview["preview_id"],"confirmed":true});
+    assert!(tool(&c, &other, "confirm_preview", apply.clone()).await.is_err());
+    assert_eq!(
+        tool(&c, &me, "get_task", json!({"task_id":first})).await.unwrap()["title"],
+        "First"
+    );
+    tool(&c, &me, "complete_task", json!({"task_id":second})).await.unwrap();
+    assert!(tool(&c, &me, "confirm_preview", apply).await.is_err());
+    assert_eq!(
+        tool(&c, &me, "get_task", json!({"task_id":first})).await.unwrap()["title"],
+        "First"
+    );
+    let done = tool(&c, &me, "list_tasks", json!({"done_from":"today","done_to":"today"}))
+        .await
+        .unwrap();
+    assert_eq!(&done["tasks"][0]["id"], second);
+    let preview = tool(&c, &me, "update_task_preview", json!({"tasks":[edits["tasks"][0]]}))
+        .await
+        .unwrap();
+    let apply = json!({"preview_id":preview["preview_id"],"confirmed":true});
+    tool(&c, &me, "confirm_preview", apply.clone()).await.unwrap();
+    assert!(tool(&c, &me, "confirm_preview", apply).await.is_err());
+    assert_eq!(
+        tool(&c, &me, "get_task", json!({"task_id":first})).await.unwrap()["title"],
+        "New"
+    );
+}
+
+#[tokio::test]
+async fn personal_planning_and_access_withdrawn_before_confirmation() {
+    let hub = cloud().await;
+    let c = hub.client();
+    let (_, device) = person(&hub, "personal@example.test").await;
+    let (me, _, _) = connect(&c, &device, "Personal", json!({"write":true,"all_spaces":true})).await;
+    let personal = tool(&c, &me, "list_lists", json!({})).await.unwrap();
+    let space = &personal["lists"][0]["space_id"];
+    let created = tool(
+        &c,
+        &me,
+        "create_lists",
+        json!({"lists":[{"name":"Groceries","space_id":space},{"name":"Home","space_id":space}]}),
+    )
+    .await
+    .unwrap();
+    let list = &created["lists"][0]["id"];
+    // Asked again, also twice in one go, it makes no second board of a name.
+    let again = json!({"lists":[{"name":"groceries","space_id":space},{"name":"New","space_id":space},{"name":"New","space_id":space}]});
+    let again = tool(&c, &me, "create_lists", again).await.unwrap();
+    assert_eq!(&again["lists"][0]["id"], list);
+    assert_eq!(again["lists"][1]["id"], again["lists"][2]["id"]);
+    let made: Vec<_> = again["lists"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["created"] == true)
+        .collect();
+    assert_eq!(made, [false, true, false]);
+    let tasks = tool(
+        &c,
+        &me,
+        "create_tasks",
+        json!({"tasks":[{"list_id":list,"title":"Milk"},{"list_id":list,"title":"Tea"}]}),
+    )
+    .await
+    .unwrap();
+    let id = &tasks["tasks"][0]["task_id"];
+    let set = tool(
+        &c,
+        &me,
+        "set_reminder",
+        json!({"task_id":id,"at":"2035-01-02T12:00","repeat":"weekly"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(set["task"]["reminder"]["repeat"], "weekly");
+    let preview = tool(
+        &c,
+        &me,
+        "update_task_preview",
+        json!({"tasks":[{"task_id":id,"expected_version":set["version"],"title":"Bread"}]}),
+    )
+    .await
+    .unwrap();
+    let path = format!("/api/v1/spaces/{}/integrations", space.as_str().unwrap());
+    ok(&c, "PUT", &path, &device, json!({"policy":"read"})).await;
+    let confirm = json!({"preview_id":preview["preview_id"],"confirmed":true});
+    assert!(tool(&c, &me, "confirm_preview", confirm).await.is_err());
+    assert_eq!(
+        tool(&c, &me, "get_task", json!({"task_id":id})).await.unwrap()["title"],
+        "Milk"
+    );
+}

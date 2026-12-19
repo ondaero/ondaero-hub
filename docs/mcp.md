@@ -54,6 +54,24 @@ connection. Discovery: `/.well-known/oauth-protected-resource/mcp` and `/.well-k
 Clients introduce themselves with a Client ID Metadata Document or `POST /oauth/register`. `POST /oauth/revoke` ends a
 token.
 
+## Planning through MCP
+
+| Tool | Arguments |
+|---|---|
+| `create_tasks` | `tasks`: 1 to 25 objects as for `create_task`, each with a `request_id` of its own |
+| `create_lists` | `lists`: 1 to 25 of `name` and `space_id`. One of that name already there is answered with `created: false` |
+| `create_subtasks` | `task_id`, `expected_version`, `subtasks` with `title`, and if wanted `done`, `assignee_ids` |
+| `update_subtask` | `task_id`, `expected_version`, `subtask_id` and what changes |
+| `update_task_preview` | `tasks`: 1 to 25 objects as for `update_task`, each with its `expected_version` |
+| `confirm_preview` | `preview_id`, `confirmed: true` |
+
+All of a batch is done or nothing. Owners of a step must be people who can edit the board.
+
+A preview changes nothing. It lives five minutes or until the hub restarts, works once, only for the connection that
+made it, and is refused if a right, a version or the result has changed since. A client with MCP Apps shows it from
+`ui://ondaero/preview.html` with a button. In a client without them the assistant itself calls `confirm_preview` after
+asking: **the hub cannot tell whether a person said yes.** `update_task` still changes a task directly.
+
 ## Tools for shared work
 
 | Tool | |

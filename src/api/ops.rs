@@ -35,7 +35,7 @@ macro_rules! changing {
     }};
 }
 
-async fn visible_space(db: &mut Db, actor: &Actor, list: &str) -> Result<String> {
+pub(super) async fn visible_space(db: &mut Db, actor: &Actor, list: &str) -> Result<String> {
     Ok(db
         .query_row(
             &format!(
@@ -121,6 +121,23 @@ pub async fn lists(api: &Api, actor: &Actor) -> Result<Value> {
     })
 }
 
+/// The board of this name an agent already has in the space.
+pub(super) async fn known_list(
+    db: &mut Db,
+    actor: &Actor,
+    name: &str,
+    space: Option<&str>,
+) -> Result<Option<tasks::List>> {
+    let (true, Some(space)) = (actor.limited, space) else {
+        return Ok(None);
+    };
+    let wanted = crate::py::clean(name, tasks::LIST_NAME_MAX).to_lowercase();
+    Ok(tasks::lists_of(db, &actor.eyes)
+        .await?
+        .into_iter()
+        .find(|list| list.space_id == space && list.name.to_lowercase() == wanted))
+}
+
 pub async fn create_list(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
     only(args, &["name", "space_id", "columns"])?;
     let name = required(args, "name")?;
@@ -133,15 +150,9 @@ pub async fn create_list(api: &Api, actor: &Actor, args: &Object) -> Result<Valu
         return Err(invalid("columns", "a list of {name}"));
     }
     // An agent that asks again gets the board it has, not a second one of the same name.
-    if actor.limited {
-        let wanted = crate::py::clean(&name, tasks::LIST_NAME_MAX).to_lowercase();
-        let known = tasks::lists_of(db, &actor.eyes).await?.into_iter().find(|list| {
-            space.as_ref().is_some_and(|space| *space == list.space_id) && list.name.to_lowercase() == wanted
-        });
-        if let Some(list) = known {
-            return Ok(json!({"id": list.id, "name": list.name, "space_id": list.space_id,
-                             "columns": list.columns_wire(), "created": false}));
-        }
+    if let Some(list) = known_list(db, actor, &name, space.as_deref()).await? {
+        return Ok(json!({"id": list.id, "name": list.name, "space_id": list.space_id,
+                         "columns": list.columns_wire(), "created": false}));
     }
     let mut list = tasks::create_list(db, actor, &name, space.as_deref()).await?;
     api.hub.list_changed(db, &list).await;
@@ -436,7 +447,8 @@ pub async fn add_comment(api: &Api, actor: &Actor, id: &str, args: &Object) -> R
     agents::did(db, actor, "commented", Some(&seen.list_id), Some(id)).await?;
     Ok(comment)
 }
-pub const QUERY_FIELDS: [&str; 19] = [
+pub const QUERY_FIELDS: [&str; 20] = [
+    "column_id",
     "list_id",
     "space_id",
     "status",
@@ -462,6 +474,7 @@ pub fn query_of(args: &Object) -> Result<Query> {
     only(args, &QUERY_FIELDS)?;
     let limit = integer(args, "limit")?;
     Ok(Query {
+        column_id: text(args, "column_id")?,
         list_id: text(args, "list_id")?,
         space_id: text(args, "space_id")?,
         status: text(args, "status")?,
@@ -729,11 +742,25 @@ pub const CREATE_FIELDS: [&str; 14] = [
 
 /// A new task: its answer, and whether it is an earlier one given back (the same request again).
 pub async fn create_task(api: &Api, actor: &Actor, args: &Object, key: Option<&str>) -> Result<(Value, bool)> {
-    only(args, &[&CREATE_FIELDS[..], &["request_id"]].concat())?;
-    let list_name = text(args, "list_name")?;
     let mut db = api.hub.db().await?;
     let db = &mut db;
-    let clock = api.hub.config.clock.clone();
+    let clock = &api.hub.config.clock;
+    let new = new_task(db, actor, args).await?;
+    let mut created = tasks::create_task(db, actor, clock, &new, key).await?;
+    if !created.replayed {
+        let (list, id) = (created.task.list_id.clone(), created.task.id.clone());
+        agents::did(db, actor, "created", Some(&list), Some(&id)).await?;
+        api.hub
+            .task_changed(db, &tasks::Changed::of(None, created.task.clone(), &actor.user_id))
+            .await;
+    }
+    created.task.space_id = visible_space(db, actor, &created.task.list_id).await?;
+    Ok((written(&created.task, clock, !created.replayed), created.replayed))
+}
+
+pub(super) async fn new_task(db: &mut Db, actor: &Actor, args: &Object) -> Result<NewTask> {
+    only(args, &[&CREATE_FIELDS[..], &["request_id"]].concat())?;
+    let list_name = text(args, "list_name")?;
     let list_id = match (text(args, "list_id")?, list_name) {
         (Some(_), Some(_)) => return Err(invalid("list_name", "give list_id or list_name, not both")),
         (Some(id), None) => Some(id),
@@ -755,20 +782,11 @@ pub async fn create_task(api: &Api, actor: &Actor, args: &Object, key: Option<&s
         assignees: args.get("assignee_ids").cloned(),
         column_id: text(args, "column_id")?,
     };
-    let mut created = tasks::create_task(db, actor, &clock, &new, key).await?;
-    if !created.replayed {
-        let (list, id) = (created.task.list_id.clone(), created.task.id.clone());
-        agents::did(db, actor, "created", Some(&list), Some(&id)).await?;
-        api.hub
-            .task_changed(db, &tasks::Changed::of(None, created.task.clone(), &actor.user_id))
-            .await;
-    }
-    created.task.space_id = visible_space(db, actor, &created.task.list_id).await?;
-    Ok((written(&created.task, &clock, !created.replayed), created.replayed))
+    Ok(new)
 }
 
 /// What a change gives back: the task's id, whether anything changed, and the task as it is now.
-fn written(task: &tasks::Task, clock: &Clock, changed: bool) -> Value {
+pub(super) fn written(task: &tasks::Task, clock: &Clock, changed: bool) -> Value {
     json!({"task_id": task.id, "changed": changed, "version": task.version, "task": task.api(clock)})
 }
 

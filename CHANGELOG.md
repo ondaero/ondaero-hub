@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- MCP makes up to 25 tasks or lists at once (`create_tasks`, `create_lists`), changes single steps (`create_subtasks`,
+  `update_subtask`) and shows task edits before they are applied (`update_task_preview`, `confirm_preview`). Steps may
+  have owners (`assignee_ids`). `column_id` filters tasks by board column, on REST too.
 - MCP `delete_task(task_id)` deletes one task for everyone. It uses the same permissions, agent claims and
   hourly limit as REST. The tool is marked destructive.
 

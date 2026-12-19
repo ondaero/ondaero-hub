@@ -25,6 +25,7 @@ mod integrations;
 mod mcp;
 pub mod oauth;
 pub mod ops;
+mod planning;
 mod rest;
 mod team;
 
@@ -43,6 +44,7 @@ pub struct Api {
     pub oauth: Mutex<oauth::Memory>,
     /// How often each integration asks, and deletes.
     limits: Mutex<Limits>,
+    previews: Mutex<planning::Previews>,
 }
 
 /// An integration's requests a minute, and the tasks it may delete in an hour: one gone wrong neither floods the hub
@@ -69,6 +71,7 @@ impl Api {
             public_url,
             origins,
             oauth: Mutex::new(oauth::Memory::default()),
+            previews: Mutex::default(),
             limits: Mutex::new(Limits {
                 calls: Window::new(CALLS_A_MINUTE, 60),
                 deletes: Window::new(DELETES_AN_HOUR, 3600),

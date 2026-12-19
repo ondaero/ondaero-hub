@@ -1000,7 +1000,7 @@ async fn remove_guest(db: &mut Db, actor: &Actor, list: &str, person: &str) -> R
 async fn unassign(db: &mut Db, tasks: Vec<Task>, person: &str) -> Result<Vec<Task>> {
     let mut changed = Vec::new();
     for mut task in tasks {
-        if task.assignees.iter().any(|assigned| assigned == person) {
+        if remove_step_owner(&mut task, person) || task.assignees.iter().any(|assigned| assigned == person) {
             task.assignees.retain(|assigned| assigned != person);
             task.touched();
             save(db, &task).await?;
@@ -2564,6 +2564,7 @@ pub async fn forget_old(db: &mut Db) -> Result<()> {
 
 #[derive(Clone, Debug, Default)]
 pub struct Query {
+    pub column_id: Option<String>,
     pub list_id: Option<String>,
     /// Only those of this space (or `board:<list>`).
     pub space_id: Option<String>,
@@ -2652,11 +2653,21 @@ pub async fn list_tasks(db: &mut Db, actor: &Actor, clock: &Clock, query: &Query
         }
         None => None,
     };
+    let mut first_column = false;
+    if query.column_id.is_some() && query.list_id.is_none() {
+        return Err(invalid("column_id", "also give list_id"));
+    }
     if let Some(list) = &query.list_id {
         let found = list_row(db, list).await?.ok_or(Error::NotFound("list"))?;
         list_role(db, &actor.eyes, &found.id)
             .await?
             .ok_or(Error::NotFound("list"))?;
+        if let Some(column) = &query.column_id {
+            first_column = found.columns.first().is_some_and(|c| c.id == *column);
+            if !found.columns.iter().any(|c| c.id == *column) {
+                return Err(invalid("column_id", "unknown board column"));
+            }
+        }
     }
     if let Some(space) = &query.space_id
         && !spaces(db, &actor.eyes).await?.iter().any(|(id, _, _)| id == space)
@@ -2675,6 +2686,14 @@ pub async fn list_tasks(db: &mut Db, actor: &Actor, clock: &Clock, query: &Query
             filter += &format!(" AND {column} = ?");
             args.extend(params![value]);
         }
+    }
+    if let Some(column) = &query.column_id {
+        filter += if first_column {
+            " AND (t.column_id = ? OR t.column_id IS NULL)"
+        } else {
+            " AND t.column_id = ?"
+        };
+        args.extend(params![column]);
     }
     if status != "all" {
         filter += " AND t.done = ?";
@@ -2943,6 +2962,7 @@ pub async fn create_task(
         version: 1,
         ..Task::default()
     };
+    step_owners(&mut tx, &mut task, &[], true).await?;
     task.set_due(clock, due_date, due_time);
     save(&mut tx, &task).await?;
     remember(&mut tx, actor, &key, &fingerprint, &task.id, now).await?;
@@ -3131,7 +3151,11 @@ pub fn clean_subtasks(value: &Value) -> Option<Vec<Value>> {
             break;
         }
         let position = py::int(item.get("position")).unwrap_or(index as i64);
-        kept.push(json!({"id": id, "title": title, "done": py::truthy_of(item, "done"), "position": position}));
+        let mut step = json!({"id": id, "title": title, "done": py::truthy_of(item, "done"), "position": position});
+        if let Some(ids) = item.get("assignee_ids") {
+            step["assignee_ids"] = ids.clone();
+        }
+        kept.push(step);
     }
     Some(kept)
 }
@@ -3156,6 +3180,53 @@ async fn assignees_field(db: &mut Db, list: &str, value: &Value) -> Result<Vec<S
         Some(_) => Err(invalid("assignee_ids", format!("at most {ASSIGNEES_MAX}"))),
         None => Ok(kept),
     }
+}
+
+fn remove_step_owner(task: &mut Task, person: &str) -> bool {
+    let mut changed = false;
+    for step in &mut task.subtasks {
+        if let Some(ids) = step.get_mut("assignee_ids").and_then(Value::as_array_mut) {
+            let len = ids.len();
+            ids.retain(|id| id != person);
+            changed |= ids.len() != len;
+        }
+    }
+    changed
+}
+
+/// Old clients omit owners when sending the complete checklist. Preserve them
+/// by step id. Explicit assignments require board write access for every owner.
+async fn step_owners(db: &mut Db, task: &mut Task, previous: &[Value], strict: bool) -> Result<()> {
+    let mut allowed = None;
+    for step in &mut task.subtasks {
+        let explicit = step.get("assignee_ids");
+        let ids = explicit.or_else(|| {
+            previous
+                .iter()
+                .find(|old| old["id"] == step["id"])
+                .and_then(|old| old.get("assignee_ids"))
+        });
+        let Some(ids) = ids else { continue };
+        let people = person_ids(ids).unwrap_or_default();
+        if allowed.is_none() {
+            let query = "SELECT user_id FROM list_access WHERE list_id=? AND role <> 'viewer'";
+            allowed = Some(db.query_map(query, [&task.list_id], |r| r.get::<_, String>(0)).await?);
+        }
+        let mut kept = Vec::new();
+        for id in &people {
+            if kept.len() < ASSIGNEES_MAX && allowed.as_ref().unwrap().contains(id) && !kept.contains(id) {
+                kept.push(id.clone());
+            }
+        }
+        if strict && explicit.is_some() && !ids.is_null() && ids.as_array().map(Vec::len) != Some(kept.len()) {
+            return Err(invalid(
+                "assignee_ids",
+                "give distinct ids of people who can edit the board",
+            ));
+        }
+        step["assignee_ids"] = json!(kept);
+    }
+    Ok(())
 }
 
 /// Person ids as given (strings only). Null: none. Not a list: `None`.
@@ -3242,6 +3313,9 @@ pub async fn update_task(
     }
     if let Some(subtasks) = &patch.subtasks {
         task.subtasks = subtasks_field(subtasks)?;
+    }
+    if patch.subtasks.is_some() || task.list_id != before.list_id {
+        step_owners(db, &mut task, &before.subtasks, patch.subtasks.is_some()).await?;
     }
     if let Some(assignees) = &patch.assignees {
         task.assignees = assignees_field(db, &task.list_id, assignees).await?;
@@ -3577,6 +3651,13 @@ pub async fn device_put(db: &mut Db, user: &str, clock: &Clock, put: &Object) ->
     }
     // Those who may not change tasks here (any more) are dropped without a word.
     task.assignees = keep_assignees(db, &task.list_id, &task.assignees).await?;
+    step_owners(
+        db,
+        &mut task,
+        before.as_ref().map_or(&[], |t| t.subtasks.as_slice()),
+        false,
+    )
+    .await?;
     task.version += 1;
     task.updated_ms = updated;
     save(db, &task).await?;
@@ -4313,12 +4394,13 @@ pub async fn delete_account(db: &mut Db, person: &str) -> Result<Option<DeletedA
     // What they left in the spaces others keep, deleted tasks too: by no one known, and assigned to them no more.
     let marked = format!("%{person}%");
     let touched: Vec<Task> = {
-        let query = "SELECT * FROM tasks WHERE created_by = ?1 OR remind_by = ?1 OR assignees LIKE ?2 OR attachments LIKE ?2 ORDER BY id";
+        let query = "SELECT * FROM tasks WHERE created_by = ?1 OR remind_by = ?1 OR assignees LIKE ?2 OR subtasks LIKE ?2 OR attachments LIKE ?2 ORDER BY id";
         let query = &format!("{query}{}", tx.for_update());
         tx.query_map(query, params![person, marked], task_of).await?
     };
     let now = now_ms();
     for mut task in touched {
+        remove_step_owner(&mut task, person);
         task.assignees.retain(|assigned| assigned != person);
         for attachment in &mut task.attachments {
             if attachment.get("by").and_then(Value::as_str) == Some(person) {
@@ -4334,12 +4416,13 @@ pub async fn delete_account(db: &mut Db, person: &str) -> Result<Option<DeletedA
         task.version += 1;
         task.updated_ms = now.max(task.updated_ms + 1);
         tx.execute(
-            "UPDATE tasks SET created_by = ?, remind_by = ?, assignees = ?, attachments = ?, version = ?, \
+            "UPDATE tasks SET created_by = ?, remind_by = ?, assignees = ?, subtasks = ?, attachments = ?, version = ?, \
              updated_ms = ? WHERE id = ?",
             params![
                 task.created_by,
                 task.remind_by,
                 json_text(task.assignees.clone()),
+                json_text(task.subtasks.clone()),
                 json_text(task.attachments.clone()),
                 task.version,
                 task.updated_ms,
