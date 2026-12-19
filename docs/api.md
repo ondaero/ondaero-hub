@@ -363,7 +363,7 @@ Managed with a device's token only (403 for any other): an integration never wid
 | Request | |
 |---|---|
 | `GET /integrations` | the person's connections and keys, each space's `policy` and `mine`, and `mcp_url` |
-| `PATCH /integrations/{id}` | `name`, `access` (`read`, `write`), and `all_spaces` or `spaces: [{space_id, list_id?, access}]`, `create_spaces` |
+| `PATCH /integrations/{id}` | `name`, `access` (`read`, `write`), and `all_spaces` or `spaces: [{space_id, list_id?, access}]`, `create_spaces`, `calendar` (`off`, `read`, `write`), `approval` (every change waits for the person) |
 | `DELETE /integrations/{id}` | ends it at once |
 | `GET /integrations/{id}/log` | what it did |
 | `GET`, `PUT /spaces/{space}/integrations` | `policy` (the owner's) and `mine`: `off`, `read` or `write` |
@@ -380,7 +380,32 @@ With any token that sees the space:
 | `POST /tasks/{id}/links`, `/reports` | `kind`, `url`, `title`; `outcome`, `summary` |
 | `GET /tasks/{id}/history` | what agents did with it |
 
-`POST /tokens` also takes `spaces`, `all_spaces` and `create_spaces`.
+`POST /tokens` also takes `spaces`, `all_spaces`, `create_spaces`, `calendar` and `approval`. A token with `approval` only
+reads over REST; its writes go through MCP, where they wait for the person.
+
+## Time zones
+
+`today`, `tomorrow 09:00` and times without an offset are read where the person is: the zone they chose
+(`PATCH /me` with `time_zone`, an IANA name; `null` goes back), else the one their device told, else the hub's
+(`ONDAERO_HUB_TZ`). `GET /me` says which (`time_zone_from`: `chosen`, `device`, `hub`). Dates without a time never move.
+
+## Calendars and approvals
+
+| Request | |
+|---|---|
+| `GET /calendars` | connected calendars; a device also sees the accounts |
+| `GET /calendars/events` | `start_date`, `end_date`, `calendar_ids`, `query`, `limit`, `cursor` |
+| `GET /calendars/events/{id}` | one event |
+| `POST /calendars/accounts` | `provider`: `caldav` (`address`, `username`, `password`), `ics` (`address`) or `google` (answers `open`, the page to go to) |
+| `POST /calendars/google/finish` | `state`, `code` as Google sent them back |
+| `DELETE /calendars/accounts/{id}`, `POST /calendars/sync` | forget an account; read all now |
+| `PATCH /calendars/{id}` | `shown`, `agents` (`off`, `read`, `write`) |
+| `GET /approvals`, `POST /approvals/{id}/approve`, `/reject` | what assistants ask for, and the person's answer |
+| `GET /tags` | tags in use, `space_id` to narrow |
+
+All but the reading of calendars, events and tags is for a device's token only. Events are made and changed through MCP:
+see [Calendars](mcp.md#calendars). Passwords and refresh tokens are kept encrypted (`ONDAERO_HUB_SECRETS_KEY`) and never
+given back.
 
 ## Planning
 

@@ -58,19 +58,63 @@ token.
 
 | Tool | Arguments |
 |---|---|
-| `create_tasks` | `tasks`: 1 to 25 objects as for `create_task`, each with a `request_id` of its own |
+| `create_tasks` | `tasks`: 1 to 25 objects as for `create_task`, each best with a `request_id` of its own: without one, the same request within ten minutes gives back the first task |
 | `create_lists` | `lists`: 1 to 25 of `name` and `space_id`. One of that name already there is answered with `created: false` |
 | `create_subtasks` | `task_id`, `expected_version`, `subtasks` with `title`, and if wanted `done`, `assignee_ids` |
 | `update_subtask` | `task_id`, `expected_version`, `subtask_id` and what changes |
 | `update_task_preview` | `tasks`: 1 to 25 objects as for `update_task`, each with its `expected_version` |
 | `confirm_preview` | `preview_id`, `confirmed: true` |
+| `cancel_preview` | `preview_id` |
 
 All of a batch is done or nothing. Owners of a step must be people who can edit the board.
 
-A preview changes nothing. It lives five minutes or until the hub restarts, works once, only for the connection that
-made it, and is refused if a right, a version or the result has changed since. A client with MCP Apps shows it from
+`create_list` also takes `members: [{person_id, role}]` (`editor` or `viewer`, people from `list_people`): the board and
+the in-app invitations are made together or not at all, and a person sees the board once they accept. `list_tags` gives
+the tags in use with how many tasks are open and done.
+
+A shopping list needs no tools of its own: `create_lists`, `create_tasks` for the items, `complete_task` for what is
+bought, `list_tasks` for what is left.
+
+A preview changes nothing. It lives five minutes, works once, only for the connection that
+made it, and is refused if a right, a version or the result has changed since. Confirmed again (the answer was lost), it
+gives back what was done, with `already: true`. A client with MCP Apps shows it from
 `ui://ondaero/preview.html` with a button. In a client without them the assistant itself calls `confirm_preview` after
 asking: **the hub cannot tell whether a person said yes.** `update_task` still changes a task directly.
+
+### When every change needs the person's yes
+
+In Settings a person can have a connection ask before every change. Then each tool that writes answers
+`{"applied": false, "state": "waiting_for_person", "preview_id", "approve_at"}` and changes nothing: the person sees it in
+Ondaero under Approvals and approves or rejects it there, within 24 hours. The connection cannot approve it, REST
+refuses its writes (403), and `confirm_preview` only tells how it stands. Approved, it is done with the rights the
+connection has at that moment; if those were taken away or the task was edited since, nothing is done. Connections have
+this off unless the person turns it on, so those there are work as before.
+
+## Calendars
+
+A person connects their calendars in Ondaero (Settings, Calendars): CalDAV (iCloud, Nextcloud, Fastmail and others),
+Google if the hub's operator set it up, or an iCal link, which is only read. A connection sees a calendar only if both
+the connection (`calendar`: `off` at first, `read`, `write`) and the calendar itself allow it.
+
+| Tool | Arguments |
+|---|---|
+| `get_connected_calendars` | none |
+| `get_events_for_date_range` | `start_date`, `end_date` (both included, where the person is), `calendar_ids`, `query`, `limit`, `cursor` |
+| `get_calendar_event` | `event_id`, `include_emails` (addresses are left out unless asked for) |
+| `create_calendar_events` | `events`: each `title`, `start`, `end` and a `request_id`; `all_day`, `time_zone`, `calendar_id`, `attendees`, `send_invitations` |
+| `update_calendar_events_preview` | `events`: `event_id`, `expected_version` and what changes |
+| `delete_calendar_events_preview` | `events`: `event_id`, `expected_version` |
+
+- A time without an offset is in the event's `time_zone`, else the person's own, else the hub's. An all-day event has
+  dates only, its `end` is its last day, and it never moves with time zones.
+- Nobody is written to unless `send_invitations` is true, and then only after a preview that names them. Some CalDAV
+  servers write to people by themselves: there an event with people is refused without `send_invitations: true`.
+- The same `request_id` never makes a second event. An event changed at the provider since it was shown gives
+  `calendar_conflict`. A batch at a provider cannot be undone as one: each event has its own `state`, and after a failure
+  the rest are `not_tried` (`complete: false`).
+- The hub keeps events from 60 days back to 400 days ahead, reads them every few minutes, and says in an answer which
+  calendars are not up to date (`not_up_to_date`) and which days it covers.
+- An invitation from someone else is only read. Of a repeating event only single occurrences are changed, not the series.
 
 ## Tools for shared work
 

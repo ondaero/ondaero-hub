@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Calendars: a person connects CalDAV, Google or an iCal link; the hub reads them and gives their events to the person's
+  apps and, where the person allows it, to assistants (six MCP tools, `GET /calendars…`). Changes and invitations are
+  shown first. Migration 20.
+- A connection can be made to ask the person before every change (`approval`): they decide in Ondaero, with no way
+  around over MCP or REST. Previews outlive a restart, can be cancelled, and a repeated `confirm_preview` gives back what
+  was done instead of an error.
+- Dates and times are read in the person's own time zone, which they can choose (`PATCH /me` with `time_zone`).
+- `create_list` invites people to the new board (`members`); `list_tags` and `GET /tags`.
 - MCP makes up to 25 tasks or lists at once (`create_tasks`, `create_lists`), changes single steps (`create_subtasks`,
   `update_subtask`) and shows task edits before they are applied (`update_task_preview`, `confirm_preview`). Steps may
   have owners (`assignee_ids`). `column_id` filters tasks by board column, on REST too.

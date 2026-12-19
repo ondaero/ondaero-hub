@@ -145,6 +145,10 @@ All optional, as environment variables:
 | `ONDAERO_HUB_BACKUP_STAMP` | none | a file the backup touches: its age is in the metrics |
 | `ONDAERO_HUB_FILES` | `local` | `s3`: files in a bucket (`ONDAERO_HUB_S3_ENDPOINT`, `_REGION`, `_BUCKET`, `_PREFIX`, `_ACCESS_KEY`, `_SECRET_KEY`; the keys also as `…_FILE`) |
 | `ONDAERO_HUB_FILES_TOTAL` | 4 TiB | bytes of files on their way at once |
+| `ONDAERO_HUB_SECRETS_KEY`, `…_FILE` | `secrets.key` in the data directory, made at the first start | 64 hex digits: encrypts the calendars' passwords in the database. Keep a copy of it apart from the database's; without it people connect their calendars again |
+| `ONDAERO_HUB_CALENDAR_PRIVATE` | `1`, on a cloud hub `0` | whether a calendar's address may be in a private network |
+| `ONDAERO_HUB_GOOGLE_CLIENT_ID`, `ONDAERO_HUB_GOOGLE_CLIENT_SECRET` (`…_FILE`) | none | Google Calendar: your own OAuth client with the Calendar API. Without them Google is not offered |
+| `ONDAERO_HUB_GOOGLE_REDIRECT` | `<app address>/app/calendar/google` | the redirect address given to Google |
 
 The database's are in [docs/DATABASE.md](docs/DATABASE.md). A self-hosted hub needs none of them: it keeps SQLite.
 
