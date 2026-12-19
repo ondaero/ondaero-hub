@@ -42,7 +42,7 @@ pub const WRITE: &str = "tasks:write";
 
 // The hub's calendar
 
-/// The hub's time zone: wall-clock times (a due time) and "today" are in it.
+/// A time zone to read wall-clock times and "today" in: a person's own (`clock_of`), else the hub's.
 #[derive(Clone, Debug)]
 pub struct Clock {
     pub zone: TimeZone,
@@ -66,6 +66,18 @@ impl Clock {
             zone: TimeZone::UTC,
             name: "UTC".into(),
         }
+    }
+
+    /// The zone `name`, or this one if it is none.
+    pub fn in_zone(&self, name: Option<&str>) -> Clock {
+        name.and_then(|name| TimeZone::get(name).ok().map(|zone| (zone, name)))
+            .map_or_else(
+                || self.clone(),
+                |(zone, name)| Clock {
+                    zone,
+                    name: name.to_string(),
+                },
+            )
     }
 
     pub fn today(&self) -> Date {
@@ -144,12 +156,23 @@ impl Clock {
         }
     }
 
-    /// A moment given as text: RFC 3339 with an offset or `Z`, or a wall-clock `YYYY-MM-DDTHH:MM[:SS]` taken
-    /// as here.
+    /// A moment given as text: RFC 3339 with an offset or `Z`; with a zone of its own
+    /// (`2027-03-28T09:00[Europe/Kyiv]`); or a wall-clock `YYYY-MM-DDTHH:MM[:SS]` or `tomorrow 09:00` taken as here. A
+    /// time the clocks skip in spring is as much later; one they go through twice in autumn is the first.
     pub fn parse_moment(&self, text: &str) -> Option<i64> {
         let text = text.trim();
         if let Ok(at) = text.parse::<Timestamp>() {
             return Some(at.as_millisecond());
+        }
+        if let Some((local, zone)) = text.strip_suffix(']').and_then(|text| text.split_once('[')) {
+            let zone = TimeZone::get(zone).ok()?;
+            let local: jiff::civil::DateTime = local.parse().ok()?;
+            return Some(local.to_zoned_datetime(zone).ok()?.timestamp().as_millisecond());
+        }
+        if let Some((day, time)) = text.split_once([' ', 'T'])
+            && matches!(day, "today" | "tomorrow")
+        {
+            return self.moment(&self.parse_date(day)?, Some(time));
         }
         let local: jiff::civil::DateTime = text.parse().ok()?;
         Some(
@@ -1648,15 +1671,53 @@ pub fn valid_time_zone(name: &str) -> bool {
     name.len() <= 64 && jiff::tz::TimeZone::get(name).is_ok()
 }
 
-/// A person's own time zone, from their device. It is kept for when "today" becomes each person's; until then the
-/// hub's clock counts.
+/// A person's own time zone, from their device: kept unless they chose one themselves.
 pub async fn set_time_zone(db: &mut Db, person: &str, zone: &str) -> Result<()> {
     if !valid_time_zone(zone) {
         return Err(invalid("tz", "an IANA time zone"));
     }
-    db.execute("UPDATE users SET time_zone = ? WHERE id = ?", params![zone, person])
-        .await?;
+    db.execute(
+        "UPDATE users SET time_zone = ? WHERE id = ? AND time_zone_chosen = 0",
+        params![zone, person],
+    )
+    .await?;
     Ok(())
+}
+
+/// The person chooses their time zone; `None`: again as their devices say.
+pub async fn choose_time_zone(db: &mut Db, person: &str, zone: Option<&str>) -> Result<()> {
+    if zone.is_some_and(|zone| !valid_time_zone(zone)) {
+        return Err(invalid("time_zone", "an IANA time zone, such as Europe/Kyiv"));
+    }
+    db.execute(
+        "UPDATE users SET time_zone = COALESCE(?, time_zone), time_zone_chosen = ? WHERE id = ?",
+        params![zone, i64::from(zone.is_some()), person],
+    )
+    .await?;
+    Ok(())
+}
+
+/// A person's time zone and whose word it is: `chosen`, `device`, or `hub` when neither is known.
+pub async fn person_zone(db: &mut Db, hub: &Clock, person: &str) -> Result<(Clock, &'static str)> {
+    let kept: Option<(Option<String>, i64)> = db
+        .query_row(
+            "SELECT time_zone, time_zone_chosen FROM users WHERE id = ?",
+            [person],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .await
+        .optional()?;
+    Ok(match kept {
+        Some((Some(zone), chosen)) if valid_time_zone(&zone) => {
+            (hub.in_zone(Some(&zone)), if chosen != 0 { "chosen" } else { "device" })
+        }
+        _ => (hub.clone(), "hub"),
+    })
+}
+
+/// The clock a person reads: in their own time zone, else the hub's.
+pub async fn clock_of(db: &mut Db, hub: &Clock, person: &str) -> Result<Clock> {
+    Ok(person_zone(db, hub, person).await?.0)
 }
 
 /// Whether the operator blocked the person (`users.disabled_ms`).
@@ -2444,7 +2505,12 @@ impl Task {
         self.updated_ms = now_ms().max(self.updated_ms + 1);
     }
 
+    /// `clock` is that of whoever changes it. The same date and time given again keep their moment: someone elsewhere
+    /// who edits the title does not move it.
     fn set_due(&mut self, clock: &Clock, date: Option<String>, time: Option<String>) {
+        if self.due_ms.is_some() && date.is_some() && (&self.due_date, &self.due_time) == (&date, &time) {
+            return;
+        }
         self.due_ms = date.as_deref().and_then(|date| clock.moment(date, time.as_deref()));
         self.due_date = date;
         self.due_time = time;
@@ -4512,4 +4578,51 @@ pub async fn export(db: &mut Db, actor: &Actor, clock: &Clock) -> Result<Value> 
         "plan": plan,
         "attachments": attachments,
     }))
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::{Clock, utc};
+
+    fn at(clock: &Clock, text: &str) -> String {
+        utc(clock.parse_moment(text).unwrap()).as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_time_is_read_where_the_person_is() {
+        let kyiv = Clock::utc().in_zone(Some("Europe/Kyiv"));
+        assert_eq!(kyiv.name, "Europe/Kyiv");
+        assert_eq!(at(&kyiv, "2027-01-10T09:00"), "2027-01-10T07:00:00.000Z");
+        assert_eq!(at(&kyiv, "2027-07-10T09:00"), "2027-07-10T06:00:00.000Z");
+        // The zone in the text wins, and so does an offset.
+        assert_eq!(
+            at(&kyiv, "2027-01-10T09:00[America/New_York]"),
+            "2027-01-10T14:00:00.000Z"
+        );
+        assert_eq!(at(&kyiv, "2027-01-10T09:00+05:00"), "2027-01-10T04:00:00.000Z");
+        assert!(kyiv.parse_moment("2027-01-10T09:00[Nowhere/Here]").is_none());
+        assert!(kyiv.parse_moment("tomorrow at nine").is_none());
+        let day = kyiv.today().tomorrow().unwrap();
+        assert_eq!(
+            kyiv.parse_moment("tomorrow 09:00"),
+            kyiv.moment(&day.to_string(), Some("09:00"))
+        );
+        // Unknown: as the hub.
+        assert_eq!(Clock::utc().in_zone(Some("Nowhere/Here")).name, "UTC");
+        assert_eq!(Clock::utc().in_zone(None).name, "UTC");
+    }
+
+    #[test]
+    fn the_change_of_summer_time() {
+        let kyiv = Clock::utc().in_zone(Some("Europe/Kyiv"));
+        // 2027-03-28 03:00 becomes 04:00: 03:30 is not on the clock, and is taken as 04:30.
+        assert_eq!(at(&kyiv, "2027-03-28T03:30"), "2027-03-28T01:30:00.000Z");
+        // 2027-10-31 04:00 becomes 03:00: 03:30 comes twice, the first is meant.
+        assert_eq!(at(&kyiv, "2027-10-31T03:30"), "2027-10-31T00:30:00.000Z");
+        // A daily nine o'clock stays nine o'clock.
+        let start = kyiv.parse_moment("2027-03-27T09:00").unwrap();
+        let next = kyiv.next(start, "daily", start).unwrap();
+        assert_eq!(kyiv.split(next), Some(("2027-03-28".into(), "09:00".into())));
+        assert_eq!(next - start, 23 * 3600 * 1000);
+    }
 }

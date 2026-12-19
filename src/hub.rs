@@ -1094,7 +1094,11 @@ impl Hub {
         for (at, task) in due {
             let (people, first) = self.reminded_people(&mut tx, &task).await?;
             let devices = self.reached(&people, first);
-            let clock = &self.config.clock;
+            // A daily one at 9:00 stays at 9:00 where the person who set it is.
+            let setter = task.remind_by.as_deref().unwrap_or(&task.created_by);
+            let clock = &tasks::clock_of(&mut tx, &self.config.clock, setter)
+                .await
+                .map_err(db_error)?;
             // A repeating reminder moved on: the devices learn its next time.
             moved.extend(
                 tasks::reminded(&mut tx, clock, &task, at, now, devices)
@@ -2047,7 +2051,9 @@ impl Hub {
     }
 
     async fn task(self: &Arc<Self>, db: &mut Db, device: &Device, message: &Object) -> crate::db::Result<()> {
-        let clock = self.config.clock.clone();
+        let clock = tasks::clock_of(db, &self.config.clock, &device.user_id)
+            .await
+            .map_err(db_error)?;
         if message.get("op").and_then(Value::as_str) == Some("delete") {
             let task_id = py::text_of(message, "id", "");
             let updated = py::int_or(message, "updated_ms", now_ms());

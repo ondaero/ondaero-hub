@@ -66,8 +66,8 @@ pub async fn create_lists(api: &Api, actor: &Actor, args: &Object) -> Result<Val
 
 pub async fn create_tasks(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
     let rows = items(args, "tasks")?;
-    let clock = &api.hub.config.clock;
     let mut db = api.hub.db().await?;
+    let clock = &tasks::clock_of(&mut db, &api.hub.config.clock, &actor.user_id).await?;
     let mut tx = db.begin().await?;
     let mut made = Vec::new();
     let mut out = Vec::new();
@@ -199,8 +199,8 @@ pub async fn confirm(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
 }
 
 async fn change(api: &Api, actor: &Actor, args: &Object, expected: Option<&[u8]>) -> Result<Value> {
-    let clock = &api.hub.config.clock;
     let mut db = api.hub.db().await?;
+    let clock = &tasks::clock_of(&mut db, &api.hub.config.clock, &actor.user_id).await?;
     let mut tx = db.begin().await?;
     let mut notify = Vec::new();
     let changes = edit_tasks(&mut tx, actor, clock, args, &mut notify).await?;

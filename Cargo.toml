@@ -38,6 +38,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 url = "2"
 webpki-roots = "1.0.12"
+rrule = "0.14.0"
+roxmltree = "0.21.3"
+chrono = { version = "0.4.46", default-features = false }
 
 [dev-dependencies]
 http-body-util = "0.1"

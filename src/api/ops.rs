@@ -14,10 +14,10 @@ use crate::work;
 
 /// Reads with a database connection of its own.
 macro_rules! reading {
-    ($api:expr, |$db:ident, $clock:tt| $work:expr) => {{
+    ($api:expr, $actor:expr, |$db:ident, $clock:tt| $work:expr) => {{
         let mut held = $api.hub.db().await?;
         let $db = &mut held;
-        let $clock = &$api.hub.config.clock;
+        let $clock = &tasks::clock_of($db, &$api.hub.config.clock, &$actor.user_id).await?;
         $work
     }};
 }
@@ -28,7 +28,7 @@ macro_rules! changing {
         let mut held = $api.hub.db().await?;
         let result = {
             let $db = &mut held;
-            let $clock = &$api.hub.config.clock;
+            let $clock = &tasks::clock_of($db, &$api.hub.config.clock, &$actor.user_id).await?;
             $work
         };
         told($api, &mut held, $actor, $action, result).await
@@ -112,9 +112,9 @@ fn today(clock: &Clock) -> Value {
     json!({"date": day.to_string(), "weekday": day.strftime("%A").to_string(), "time_zone": clock.name})
 }
 
-/// The lists the caller sees, with today's date in the hub's time zone.
+/// The lists the caller sees, with today's date in their time zone.
 pub async fn lists(api: &Api, actor: &Actor) -> Result<Value> {
-    reading!(api, |db, clock| {
+    reading!(api, actor, |db, clock| {
         Ok(
             json!({"lists": tasks::list_lists(db, actor).await?, "layouts":tasks::list_layouts(db, actor).await?, "today": today(clock)}),
         )
@@ -214,24 +214,24 @@ async fn seen_people(db: &mut Db, actor: &Actor) -> Result<Value> {
 pub async fn people(api: &Api, actor: &Actor) -> Result<Value> {
     if actor.limited {
         // An integration: only the people of the spaces it sees.
-        return reading!(api, |db, _| seen_people(db, actor).await);
+        return reading!(api, actor, |db, _| seen_people(db, actor).await);
     }
     if api.hub.is_cloud() {
         if agents::id_of(actor).is_some() {
             // Nor anyone of a space its owner closed to integrations.
-            return reading!(api, |db, _| seen_people(db, actor).await);
+            return reading!(api, actor, |db, _| seen_people(db, actor).await);
         }
         // A cloud hub: only the caller and the people they share a space with.
-        return reading!(api, |db, _| {
+        return reading!(api, actor, |db, _| {
             Ok(json!({"people": tasks::people_of(db, &actor.user_id).await?}))
         });
     }
-    reading!(api, |db, _| Ok(json!({"people": tasks::people(db).await?})))
+    reading!(api, actor, |db, _| Ok(json!({"people": tasks::people(db).await?})))
 }
 
 /// The caller's spaces and their people.
 pub async fn spaces(api: &Api, actor: &Actor) -> Result<Value> {
-    let mut team = reading!(api, |db, _| tasks::team_of(db, actor).await)?;
+    let mut team = reading!(api, actor, |db, _| tasks::team_of(db, actor).await)?;
     if actor.limited {
         // Who it acts for, not how to write to them.
         team["me"]["email"] = Value::Null;
@@ -243,8 +243,10 @@ pub async fn spaces(api: &Api, actor: &Actor) -> Result<Value> {
 pub async fn team_overview(api: &Api, actor: &Actor, space: &str, args: &Object) -> Result<Value> {
     only(args, &["days"])?;
     let days = integer(args, "days")?;
-    reading!(api, |db, clock| super::team::overview(db, actor, clock, space, days)
-        .await)
+    reading!(api, actor, |db, clock| super::team::overview(
+        db, actor, clock, space, days
+    )
+    .await)
 }
 
 pub async fn create_space(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
@@ -300,7 +302,7 @@ pub async fn remove_member(api: &Api, actor: &Actor, space: &str, person: &str) 
 }
 
 pub async fn list_personal_plan(api: &Api, actor: &Actor) -> Result<Value> {
-    reading!(api, |db, clock| {
+    reading!(api, actor, |db, clock| {
         let tasks: Vec<Value> = tasks::personal_plan(db, actor)
             .await?
             .into_iter()
@@ -340,7 +342,7 @@ pub async fn set_personal_plan(api: &Api, actor: &Actor, id: &str, args: &Object
 }
 pub async fn invite_list(api: &Api, actor: &Actor) -> Result<Value> {
     agents::not_limited(actor)?;
-    reading!(api, |db, _| Ok(
+    reading!(api, actor, |db, _| Ok(
         json!({"invites": tasks::space_invites(db, actor).await?})
     ))
 }
@@ -409,7 +411,7 @@ pub async fn invite_revoke(api: &Api, actor: &Actor, invite: &str) -> Result<Val
     Ok(json!({}))
 }
 pub async fn list_comments(api: &Api, actor: &Actor, id: &str) -> Result<Value> {
-    reading!(api, |db, _| {
+    reading!(api, actor, |db, _| {
         tasks::get_task(db, actor, id).await?;
         let comments = tasks::comments_of(db, &actor.user_id, id)
             .await?
@@ -513,7 +515,7 @@ fn yes(args: &Object, key: &str) -> Result<Option<bool>> {
 /// The tasks `args` (`QUERY_FIELDS`) ask for, each with the work on it.
 pub async fn list_tasks(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
     let mut query = query_of(args)?;
-    reading!(api, |db, clock| {
+    reading!(api, actor, |db, clock| {
         if yes(args, "overdue")? == Some(true) {
             if query.due_to.is_some() || query.status.as_deref().is_some_and(|status| status != "open") {
                 return Err(invalid(
@@ -574,7 +576,7 @@ fn with_work(mut task: Value, work: Option<&work::Work>) -> Value {
 
 /// A task with everything of the work on it: its links and test reports too.
 pub async fn get_task(api: &Api, actor: &Actor, id: &str) -> Result<(Value, i64)> {
-    reading!(api, |db, clock| {
+    reading!(api, actor, |db, clock| {
         let mut task = tasks::get_task(db, actor, id).await?;
         task.space_id = visible_space(db, actor, &task.list_id).await?;
         let work = work::of(db, &actor.eyes, Some(id)).await?;
@@ -601,7 +603,7 @@ async fn worked(api: &Api, actor: &Actor, action: &str, task: &tasks::Task) -> R
 
 pub async fn set_details(api: &Api, actor: &Actor, id: &str, args: &Object) -> Result<Value> {
     only(args, &["priority", "acceptance", "agent_id"])?;
-    let task = reading!(api, |db, _| work::set_details(db, actor, id, args).await)?;
+    let task = reading!(api, actor, |db, _| work::set_details(db, actor, id, args).await)?;
     worked(api, actor, "details_changed", &task).await
 }
 
@@ -609,19 +611,19 @@ pub async fn set_details(api: &Api, actor: &Actor, id: &str, args: &Object) -> R
 pub async fn claim_task(api: &Api, actor: &Actor, id: &str, args: &Object) -> Result<Value> {
     only(args, &["lease_minutes"])?;
     let minutes = integer(args, "lease_minutes")?;
-    let task = reading!(api, |db, _| work::claim(db, actor, id, minutes).await)?;
+    let task = reading!(api, actor, |db, _| work::claim(db, actor, id, minutes).await)?;
     move_to(api, actor, &task, "in_progress", false).await?;
     worked(api, actor, "claimed", &task).await
 }
 
 pub async fn release_task(api: &Api, actor: &Actor, id: &str) -> Result<Value> {
-    let task = reading!(api, |db, _| work::release(db, actor, id).await)?;
+    let task = reading!(api, actor, |db, _| work::release(db, actor, id).await)?;
     worked(api, actor, "released", &task).await
 }
 
 /// Moves a task to the column that stands for `status`; without one it is an error only if `needed`.
 async fn move_to(api: &Api, actor: &Actor, task: &tasks::Task, status: &str, needed: bool) -> Result<()> {
-    let list = reading!(api, |db, _| Ok::<_, Error>(
+    let list = reading!(api, actor, |db, _| Ok::<_, Error>(
         tasks::lists_of(db, &actor.eyes)
             .await?
             .into_iter()
@@ -669,7 +671,7 @@ pub async fn set_status(api: &Api, actor: &Actor, id: &str, args: &Object) -> Re
     {
         return Err(invalid("reason", format!("at most {} characters", work::TEXT_MAX)));
     }
-    let task = reading!(api, |db, _| {
+    let task = reading!(api, actor, |db, _| {
         work::not_anothers(db, actor, id).await?;
         work::changeable(db, actor, id).await
     })?;
@@ -690,7 +692,7 @@ pub async fn set_status(api: &Api, actor: &Actor, id: &str, args: &Object) -> Re
             |db, _| tasks::set_done(db, actor, id, status == "done").await
         )?;
     }
-    reading!(api, |db, _| {
+    reading!(api, actor, |db, _| {
         work::set_blocked(db, id, reason.as_deref().filter(|_| status == "blocked")).await
     })?;
     worked(api, actor, &format!("status_{status}"), &task).await
@@ -700,27 +702,29 @@ pub async fn add_link(api: &Api, actor: &Actor, id: &str, args: &Object) -> Resu
     only(args, &["kind", "url", "title"])?;
     let (kind, url) = (required(args, "kind")?, required(args, "url")?);
     let title = text(args, "title")?.unwrap_or_default();
-    let task = reading!(api, |db, _| work::add_link(db, actor, id, &kind, &url, &title).await)?;
+    let task = reading!(api, actor, |db, _| work::add_link(db, actor, id, &kind, &url, &title)
+        .await)?;
     worked(api, actor, "link_added", &task).await
 }
 
 pub async fn add_report(api: &Api, actor: &Actor, id: &str, args: &Object) -> Result<Value> {
     only(args, &["outcome", "summary"])?;
     let (outcome, summary) = (required(args, "outcome")?, required(args, "summary")?);
-    let task = reading!(api, |db, _| work::add_report(db, actor, id, &outcome, &summary).await)?;
+    let task = reading!(api, actor, |db, _| work::add_report(db, actor, id, &outcome, &summary)
+        .await)?;
     worked(api, actor, "tests_reported", &task).await
 }
 
 pub async fn list_agents(api: &Api, actor: &Actor) -> Result<Value> {
-    reading!(api, |db, _| work::agents(db, actor).await)
+    reading!(api, actor, |db, _| work::agents(db, actor).await)
 }
 
 pub async fn task_history(api: &Api, actor: &Actor, id: &str) -> Result<Value> {
-    reading!(api, |db, _| agents::history(db, actor, id).await)
+    reading!(api, actor, |db, _| agents::history(db, actor, id).await)
 }
 
 pub async fn statistics(api: &Api, actor: &Actor, space: &str) -> Result<Value> {
-    reading!(api, |db, clock| work::statistics(db, actor, clock, space).await)
+    reading!(api, actor, |db, clock| work::statistics(db, actor, clock, space).await)
 }
 
 pub const CREATE_FIELDS: [&str; 14] = [
@@ -744,7 +748,7 @@ pub const CREATE_FIELDS: [&str; 14] = [
 pub async fn create_task(api: &Api, actor: &Actor, args: &Object, key: Option<&str>) -> Result<(Value, bool)> {
     let mut db = api.hub.db().await?;
     let db = &mut db;
-    let clock = &api.hub.config.clock;
+    let clock = &tasks::clock_of(db, &api.hub.config.clock, &actor.user_id).await?;
     let new = new_task(db, actor, args).await?;
     let mut created = tasks::create_task(db, actor, clock, &new, key).await?;
     if !created.replayed {
@@ -835,19 +839,27 @@ pub fn patch_of(args: &Object, extra: &[&str]) -> Result<Patch> {
 
 pub async fn update_task(api: &Api, actor: &Actor, id: &str, patch: &Patch, version: Option<i64>) -> Result<Value> {
     if patch.list_id.is_some() || !matches!(patch.column_id, Change::Keep) {
-        reading!(api, |db, _| work::not_anothers(db, actor, id).await)?;
+        reading!(api, actor, |db, _| work::not_anothers(db, actor, id).await)?;
     }
     let changed = changing!(api, actor, "edited", |db, clock| {
         tasks::update_task(db, actor, clock, id, patch, version).await
     })?;
-    Ok(written(&changed.task, &api.hub.config.clock, !changed.same))
+    reading!(api, actor, |_db, clock| Ok(written(
+        &changed.task,
+        clock,
+        !changed.same
+    )))
 }
 
 pub async fn set_done(api: &Api, actor: &Actor, id: &str, done: bool) -> Result<Value> {
-    reading!(api, |db, _| work::not_anothers(db, actor, id).await)?;
+    reading!(api, actor, |db, _| work::not_anothers(db, actor, id).await)?;
     let action = if done { "completed" } else { "reopened" };
     let changed = changing!(api, actor, action, |db, _| tasks::set_done(db, actor, id, done).await)?;
-    Ok(written(&changed.task, &api.hub.config.clock, !changed.same))
+    reading!(api, actor, |_db, clock| Ok(written(
+        &changed.task,
+        clock,
+        !changed.same
+    )))
 }
 
 /// Deletes a task for everyone who sees it.
@@ -872,7 +884,11 @@ pub async fn set_my_day(api: &Api, actor: &Actor, id: &str, date: Option<&str>) 
         db, actor, clock, id, date
     )
     .await)?;
-    Ok(written(&changed.task, &api.hub.config.clock, !changed.same))
+    reading!(api, actor, |_db, clock| Ok(written(
+        &changed.task,
+        clock,
+        !changed.same
+    )))
 }
 
 pub async fn set_reminder(
@@ -885,12 +901,16 @@ pub async fn set_reminder(
     let changed = changing!(api, actor, "reminder_set", |db, clock| {
         tasks::set_reminder(db, actor, clock, id, at, repeat).await
     })?;
-    Ok(written(&changed.task, &api.hub.config.clock, !changed.same))
+    reading!(api, actor, |_db, clock| Ok(written(
+        &changed.task,
+        clock,
+        !changed.same
+    )))
 }
 
 /// The caller and what it may do.
 pub async fn me(api: &Api, actor: &Actor) -> Result<Value> {
-    reading!(api, |db, clock| {
+    reading!(api, actor, |db, clock| {
         let spaces: Vec<Value> = tasks::spaces(db, &actor.eyes)
             .await?
             .into_iter()
@@ -907,6 +927,7 @@ pub async fn me(api: &Api, actor: &Actor) -> Result<Value> {
             "integration_id": agents::id_of(actor),
             "scopes": scopes,
             "spaces": spaces,
+            "time_zone_from": tasks::person_zone(db, clock, &actor.user_id).await?.1,
             "today": today(clock),
         }))
     })
@@ -919,10 +940,11 @@ pub async fn update_me(api: &Api, actor: &Actor, args: &Object) -> Result<Value>
     if api.hub.is_cloud() {
         return update_me_cloud(api, actor, args).await;
     }
-    only(args, &["name", "email"])?;
+    only(args, &["name", "email", "time_zone"])?;
     if !actor.write {
         return Err(Error::Scope);
     }
+    choose_zone(api, actor, args).await?;
     let (name, email) = (text(args, "name")?, text(args, "email")?);
     {
         let mut db = api.hub.db().await?;
@@ -1015,11 +1037,11 @@ pub async fn create_token(api: &Api, actor: &Actor, args: &Object) -> Result<Val
 pub async fn tokens(api: &Api, actor: &Actor) -> Result<Value> {
     if let Some(id) = actor.principal.strip_prefix("token:").filter(|_| actor.limited) {
         // A token is told of itself, not of the person's others.
-        let mut all = reading!(api, |db, _| tasks::tokens(db, Some(&actor.user_id)).await)?;
+        let mut all = reading!(api, actor, |db, _| tasks::tokens(db, Some(&actor.user_id)).await)?;
         all.retain(|token| token["id"] == id);
         return Ok(json!({"tokens": all}));
     }
-    reading!(api, |db, _| {
+    reading!(api, actor, |db, _| {
         Ok(json!({"tokens": tasks::tokens(db, Some(&actor.user_id)).await?}))
     })
 }
@@ -1030,7 +1052,7 @@ pub async fn revoke_token(api: &Api, actor: &Actor, id: &str) -> Result<()> {
     if !own && !actor.principal.starts_with("device:") {
         return Err(Error::Forbidden("other tokens are revoked from a device".into()));
     }
-    reading!(api, |db, _| {
+    reading!(api, actor, |db, _| {
         if tasks::revoke_token(db, Some(&actor.user_id), id).await? {
             Ok(())
         } else {
@@ -1039,10 +1061,19 @@ pub async fn revoke_token(api: &Api, actor: &Actor, id: &str) -> Result<()> {
     })
 }
 
+/// `time_zone` of `PATCH /api/v1/me`: an IANA name, or null to follow the devices again.
+async fn choose_zone(api: &Api, actor: &Actor, args: &Object) -> Result<()> {
+    if !args.contains_key("time_zone") {
+        return Ok(());
+    }
+    let zone = text(args, "time_zone")?;
+    tasks::choose_time_zone(&mut api.hub.db().await?, &actor.user_id, zone.as_deref()).await
+}
+
 /// `PATCH /api/v1/me` on a cloud hub: the name as anywhere; a new `email` gets a code by mail first (`pending:
 /// "email"`), which `email_code` then confirms (`Hub::email_change`).
 async fn update_me_cloud(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
-    only(args, &["name", "email", "email_code"])?;
+    only(args, &["name", "email", "email_code", "time_zone"])?;
     if agents::id_of(actor).is_some() && (args.contains_key("email") || args.contains_key("email_code")) {
         return Err(Error::Forbidden(
             "the address one signs in with is changed in an Ondaero app".into(),
@@ -1051,6 +1082,7 @@ async fn update_me_cloud(api: &Api, actor: &Actor, args: &Object) -> Result<Valu
     if !actor.write {
         return Err(Error::Scope);
     }
+    choose_zone(api, actor, args).await?;
     let (name, email, code) = (text(args, "name")?, text(args, "email")?, text(args, "email_code")?);
     let change = {
         let mut db = api.hub.db().await?;
@@ -1075,5 +1107,5 @@ pub async fn export(api: &Api, actor: &Actor) -> Result<Value> {
     if !actor.principal.starts_with("device:") {
         return Err(Error::Scope);
     }
-    reading!(api, |db, clock| tasks::export(db, actor, clock).await)
+    reading!(api, actor, |db, clock| tasks::export(db, actor, clock).await)
 }

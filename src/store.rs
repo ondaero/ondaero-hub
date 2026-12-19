@@ -229,6 +229,9 @@ async fn migrate_postgres(db: &mut Db) -> Result<()> {
         if number == 18 {
             integration_columns(&mut tx).await?;
         }
+        if number == 19 {
+            planning_columns(&mut tx).await?;
+        }
         tx.execute("INSERT INTO schema_version VALUES (?, ?)", [number + 1, now_ms()])
             .await?;
     }
@@ -509,7 +512,7 @@ impl Db {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 19] = [
+const MIGRATIONS: [&str; 20] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -867,6 +870,87 @@ const MIGRATIONS: [&str; 19] = [
     );
     CREATE INDEX IF NOT EXISTS task_reports_task ON task_reports (task_id);
     ",
+    // 20: calendars people connect (`calendar`), what integrations ask to be allowed (`planning`), and, in
+    // `planning_columns`, what an integration may do with them and a time zone a person chose.
+    "
+    CREATE TABLE IF NOT EXISTS calendar_accounts (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL CHECK(provider IN ('caldav','google','ics')),
+        name TEXT NOT NULL,
+        address TEXT NOT NULL,
+        username TEXT NOT NULL DEFAULT '',
+        secret TEXT NOT NULL DEFAULT '',
+        invites INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL DEFAULT 'ok' CHECK(state IN ('ok','sign_in','failing')),
+        synced_ms INTEGER,
+        next_ms INTEGER NOT NULL DEFAULT 0,
+        failures INTEGER NOT NULL DEFAULT 0,
+        created_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS calendar_accounts_user ON calendar_accounts (user_id);
+    CREATE INDEX IF NOT EXISTS calendar_accounts_next ON calendar_accounts (next_ms);
+    CREATE TABLE IF NOT EXISTS calendars (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL REFERENCES calendar_accounts(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        remote TEXT NOT NULL,
+        name TEXT NOT NULL,
+        color TEXT,
+        time_zone TEXT,
+        writable INTEGER NOT NULL DEFAULT 0,
+        shown INTEGER NOT NULL DEFAULT 1,
+        agents TEXT NOT NULL DEFAULT 'write' CHECK(agents IN ('off','read','write')),
+        mark TEXT NOT NULL DEFAULT '',
+        from_ms INTEGER NOT NULL DEFAULT 0,
+        to_ms INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(account_id, remote)
+    );
+    CREATE INDEX IF NOT EXISTS calendars_user ON calendars (user_id);
+    CREATE TABLE IF NOT EXISTS calendar_events (
+        id TEXT PRIMARY KEY,
+        calendar_id TEXT NOT NULL REFERENCES calendars(id) ON DELETE CASCADE,
+        remote TEXT NOT NULL,
+        instance TEXT NOT NULL DEFAULT '',
+        etag TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        location TEXT NOT NULL DEFAULT '',
+        all_day INTEGER NOT NULL DEFAULT 0,
+        start_ms INTEGER NOT NULL,
+        end_ms INTEGER NOT NULL,
+        time_zone TEXT,
+        attendees TEXT NOT NULL DEFAULT '[]',
+        organizer TEXT,
+        mine INTEGER NOT NULL DEFAULT 1,
+        busy INTEGER NOT NULL DEFAULT 1,
+        recurring INTEGER NOT NULL DEFAULT 0,
+        version INTEGER NOT NULL DEFAULT 1,
+        UNIQUE(calendar_id, remote, instance),
+        CHECK(start_ms <= end_ms)
+    );
+    CREATE INDEX IF NOT EXISTS calendar_events_when ON calendar_events (calendar_id, start_ms);
+    CREATE TABLE IF NOT EXISTS pending_changes (
+        id TEXT PRIMARY KEY,
+        integration_id TEXT NOT NULL REFERENCES integrations(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        principal TEXT NOT NULL,
+        tool TEXT NOT NULL,
+        args TEXT NOT NULL,
+        changes TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        by_person INTEGER NOT NULL,
+        state TEXT NOT NULL DEFAULT 'waiting'
+            CHECK(state IN ('waiting','applying','applied','rejected','cancelled','failed')),
+        result TEXT,
+        created_ms INTEGER NOT NULL,
+        expires_ms INTEGER NOT NULL,
+        decided_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS pending_changes_user ON pending_changes (user_id, state);
+    CREATE INDEX IF NOT EXISTS pending_changes_integration ON pending_changes (integration_id);
+    CREATE INDEX IF NOT EXISTS pending_changes_expires ON pending_changes (expires_ms);
+    ",
 ];
 
 /// Migration 19, after its text and the columns `integration_columns` adds: the tokens there are become integrations,
@@ -938,6 +1022,7 @@ async fn migrate(db: &mut Db) -> Result<()> {
             16 => attachment_digests(&mut tx).await?,
             17 => device_installs(&mut tx).await?,
             18 => integration_columns(&mut tx).await?,
+            19 => planning_columns(&mut tx).await?,
             _ => {}
         }
         tx.execute_batch(&format!("PRAGMA user_version = {}", number + 1))
@@ -1062,6 +1147,29 @@ async fn integration_columns(db: &mut Db) -> Result<()> {
         }
     }
     db.execute_batch(INTEGRATIONS).await
+}
+
+/// Migration 20, after its text: each column added only if it is missing. An integration from before sees no calendar
+/// and asks for no approval.
+async fn planning_columns(db: &mut Db) -> Result<()> {
+    for (table, column) in [
+        (
+            "integrations",
+            "calendar TEXT NOT NULL DEFAULT 'off' CHECK(calendar IN ('off','read','write'))",
+        ),
+        ("integrations", "approval INTEGER NOT NULL DEFAULT 0"),
+        ("users", "time_zone_chosen INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        let name = column.split(' ').next().unwrap_or_default();
+        if db.postgres() {
+            let sql = format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column}");
+            db.execute_batch(&postgres(&sql)).await?;
+        } else if !columns(db, table).await?.iter().any(|kept| kept == name) {
+            db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column}"))
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 /// Migration 18: `install` of a device (a digest of what it says of itself at sign-in, '' where it never did); a person

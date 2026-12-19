@@ -204,8 +204,8 @@ fn check_headers(headers: &HeaderMap, id: &Value, method: &str, params: &Object)
 }
 
 const INSTRUCTIONS: &str = "Ondaero tasks of the signed-in person. Call list_lists first: it gives the lists with \
-their ids and today's date and weekday in the hub's time zone, so 'Friday' can be turned into a date. Dates are \
-YYYY-MM-DD and never shift with time zones; a due time is HH:MM on the hub's clock. The due date, the day in My day \
+their ids and today's date, weekday and time zone of the person, so 'Friday' can be turned into a date. Dates are \
+YYYY-MM-DD and never shift with time zones; a due time is HH:MM in the person's time zone. The due date, the day in My day \
 and the reminder are three separate things. Writes give back the task's id and its new state; pass request_id to \
 create_task so a retry does not make a second task. A reminder's state 'saved' means only the time is stored. \
 For how a team is doing (who has what, what is late, what was done) call list_spaces, then team_overview; for more \
@@ -286,7 +286,7 @@ fn repeat() -> Value {
            "description": "The reminder repeats: when it goes off it moves on to the next day, week, month or year (the due date stays). Null: once."})
 }
 
-const DATE: &str = "A date as YYYY-MM-DD (or 'today', 'tomorrow' in the hub's time zone).";
+const DATE: &str = "A date as YYYY-MM-DD (or 'today', 'tomorrow' in the person's time zone).";
 
 /// What is only for a person, or a token of theirs that may do all they may (`agents::not_limited`).
 const UNLIMITED: [&str; 5] = [
@@ -486,7 +486,7 @@ fn tools() -> Vec<Value> {
         json!({
             "name": "list_lists",
             "title": "List lists",
-            "description": "The lists the person can see, with their ids, spaces, the person's role, the open task count and board columns; and today's date and weekday in the hub's time zone.",
+            "description": "The lists the person can see, with their ids, spaces, the person's role, the open task count and board columns; and today's date, weekday and time zone of the person.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
             "annotations": read,
         }),
@@ -596,9 +596,9 @@ fn tools() -> Vec<Value> {
                     "list_id": string("The list's id (from list_lists). Default: the person's default list."),
                     "list_name": string("Or the list's exact name, if no other list has it."),
                     "due_date": string(&format!("When it is due. {DATE}")),
-                    "due_time": string("The due time as HH:MM on the hub's clock; needs due_date."),
+                    "due_time": string("The due time as HH:MM in the person's time zone; needs due_date."),
                     "my_day": string(&format!("Put it in My day of this date. {DATE}")),
-                    "reminder_at": string("A reminder at this moment: 2026-12-23T09:00 (the hub's time zone) or with an offset."),
+                    "reminder_at": string("A reminder at this moment: 2026-12-23T09:00 (the person's time zone), 'tomorrow 09:00', with an offset, or with a zone: 2026-12-23T09:00[Europe/Kyiv]."),
                     "reminder_repeat": repeat(),
                     "pinned": {"type": "boolean", "description": "Pinned: it stays in My day day after day."},
                     "tags": tags(),
@@ -679,7 +679,7 @@ fn tools() -> Vec<Value> {
             "description": "Sets the task's reminder (apart from its due date), or takes it away with null. The answer's reminder.state is 'saved' until the time comes; then the hub sends a note to the devices online ('sent') and does not learn whether it was shown.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"task_id": task_id, "at": nullable("2026-12-23T09:00 (the hub's time zone) or with an offset; null takes it away (with its repeat)."), "repeat": repeat()},
+                "properties": {"task_id": task_id, "at": nullable("2026-12-23T09:00 (the person's time zone), 'tomorrow 09:00', with an offset, or with a zone: 2026-12-23T09:00[Europe/Kyiv]; null takes it away (with its repeat)."), "repeat": repeat()},
                 "required": ["task_id", "at"],
                 "additionalProperties": false,
             },
