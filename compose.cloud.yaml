@@ -1,0 +1,28 @@
+# One instance, behind an HTTPS reverse proxy on this host.
+services:
+  hub:
+    image: ${HUB_IMAGE:-docker.io/ondaero/ondaero-hub:latest}
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - cloud-data:/data
+    environment:
+      ONDAERO_HUB_MODE: cloud
+      ONDAERO_HUB_PUBLIC_URL: ${HUB_PUBLIC_URL:?Set the public HTTPS URL}
+      ONDAERO_HUB_SMTP_HOST: ${SMTP_HOST:?Set the SMTP relay}
+      ONDAERO_HUB_SMTP_FROM: ${SMTP_FROM:?Set the sender}
+      ONDAERO_HUB_SMTP_USERNAME: ${SMTP_USERNAME:-}
+      ONDAERO_HUB_SMTP_PASSWORD_FILE: ${SMTP_PASSWORD_FILE:-}
+      ONDAERO_HUB_TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+    healthcheck:
+      test: ["CMD", "/ondaero-hub", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+volumes:
+  cloud-data:

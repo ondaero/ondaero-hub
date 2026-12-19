@@ -55,7 +55,7 @@ pub fn cloud_routes(hub: Arc<Hub>) -> Router {
 }
 
 /// `GET /healthz`: `ok` while the database answers; nothing else.
-async fn healthz(axum::extract::State(hub): axum::extract::State<AppState>) -> Answer {
+pub(crate) async fn healthz(axum::extract::State(hub): axum::extract::State<AppState>) -> Answer {
     let st = hub.lock();
     st.store
         .connection()

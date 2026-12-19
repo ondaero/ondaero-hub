@@ -1806,7 +1806,7 @@ fn case_of(path: &str) -> Option<Case> {
 
 #[test]
 fn every_route_and_message_has_an_isolation_case() {
-    let this = include_str!("cloud.rs");
+    let this = include_str!("cloud.rs").replace("\r\n", "\n");
     let mut seen = Vec::new();
     for source in SOURCES {
         for (path, _) in routes_in(source) {
