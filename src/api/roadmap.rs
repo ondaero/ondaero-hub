@@ -148,7 +148,20 @@ async fn manage(
         )
         .await
         .optional()?;
+    let development = if ideas && method == Method::PUT && tx.idea_boards.is_some() {
+        let task = tasks::get_task(&mut tx, &who, &id).await.map_err(fail(&api))?;
+        tasks::start_development(&mut tx, &who, &task)
+            .await
+            .map_err(fail(&api))?
+    } else {
+        None
+    };
     tx.commit().await?;
+    if let Some(task) = development {
+        api.hub
+            .task_changed(&mut db, &tasks::Changed::of(None, task, &who.user_id))
+            .await;
+    }
     let mut result = json!({"card":card});
     if ideas {
         result["idea"] = json!(true);
@@ -312,6 +325,7 @@ async fn automatic_rows(api: &Api, space: &str) -> Result<Rows, Problem> {
          JOIN spaces s ON s.id=t.space_id
          WHERE s.id=? AND s.name=? AND t.deleted=0 AND l.deleted=0
          AND NOT EXISTS(SELECT 1 FROM roadmap_ideas i WHERE i.task_id=t.id)
+         AND NOT EXISTS(SELECT 1 FROM roadmap_development d WHERE d.development_id=t.id)
          ORDER BY t.updated_ms / 86400000 DESC,t.id",
             [space, SPACE],
             |r| {

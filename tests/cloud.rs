@@ -79,7 +79,7 @@ async fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         };
         let mut store = Store::open(&path).await.unwrap();
         let db = store.connection();
-        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 22);
+        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 23);
         let version: i64 = db.query_row("PRAGMA user_version", (), |row| row.get(0)).await.unwrap();
         assert_eq!(version, ondaero_hub::store::SCHEMA_VERSION, "{fixture}");
         let users = columns(db, "users").await;

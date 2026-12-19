@@ -61,6 +61,7 @@ pub struct Cloud {
     pub roadmap_auto: bool,
     pub ideas_space: String,
     pub ideas_list: String,
+    pub ideas_development_list: String,
     /// Whether an e-mail with no account yet may make one (`ONDAERO_HUB_SIGNUP=open`); closed by default.
     pub signup_open: bool,
     /// A verified, single-use sign-in code suffices even for an account with existing devices.
@@ -84,6 +85,7 @@ impl Cloud {
             roadmap_auto: false,
             ideas_space: String::new(),
             ideas_list: String::new(),
+            ideas_development_list: String::new(),
             mcp_url: format!("{public_url}/mcp"),
             public_url,
             signup_open: true,
@@ -455,6 +457,7 @@ impl Config {
                     roadmap_auto: setting("ROADMAP_AUTO", "") == "1",
                     ideas_space: setting("IDEAS_SPACE_ID", ""),
                     ideas_list: setting("IDEAS_LIST_ID", ""),
+                    ideas_development_list: setting("IDEAS_DEVELOPMENT_LIST_ID", ""),
                     signup_open,
                     email_code_only,
                     limits: Limits {

@@ -2394,9 +2394,14 @@ async fn roadmap_mode(automatic: bool) -> (TestHub, String, String) {
 }
 
 async fn roadmap_fixture(automatic: bool, ideas: bool) -> (TestHub, String, String) {
+    roadmap_with_destination(automatic, ideas, "").await
+}
+
+async fn roadmap_with_destination(automatic: bool, ideas: bool, destination: &str) -> (TestHub, String, String) {
     let mut config = ondaero_hub::config::Cloud::new(common::CLOUD_URL);
     config.roadmap = "demo-space".into();
     config.roadmap_auto = automatic;
+    config.ideas_development_list = destination.to_owned();
     if ideas {
         config.ideas_space = "ideas-space".into();
         config.ideas_list = "inbox".into();
@@ -2450,6 +2455,137 @@ async fn roadmap_fixture(automatic: bool, ideas: bool) -> (TestHub, String, Stri
     )
     .await;
     (hub, device, list["id"].as_str().unwrap().to_owned())
+}
+
+#[tokio::test]
+async fn roadmap_links_approved_development_once_and_follows_the_private_task() {
+    let (hub, device, _) = roadmap_with_destination(true, true, "implementation").await;
+    let c = hub.client();
+    let path = "/api/v1/roadmap";
+    let inbox = "/api/v1/lists/inbox/roadmap-votes";
+    let target = "/api/v1/lists/implementation/roadmap-votes";
+    let visitor = [
+        ("Content-Type".into(), "application/json".into()),
+        ("X-Roadmap-Voter".into(), "a".repeat(32)),
+    ];
+    let send = |v: Value| Some(v.to_string().into_bytes());
+    let (reader, foreign) = person(&hub, "only-ideas@example.test").await;
+    {
+        let mut db = hub.db().await;
+        db.execute(
+            "INSERT INTO space_members(space_id,user_id,role) VALUES('ideas-space',?,'editor')",
+            [reader],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "UPDATE lists SET columns=? WHERE id='inbox'",
+            [json!([{"id":"in","name":"Inbox"},{"id":"start","name":"В разработке"}]).to_string()],
+        )
+        .await
+        .unwrap();
+        db.execute("INSERT INTO lists(id,space_id,name,created_ms,updated_ms,columns) VALUES('implementation','demo-space','Delivery',1,1,?)",
+            [json!([{"id":"todo","name":"To Do"},{"id":"build","name":"In Progress"},{"id":"test","name":"Testing"},{"id":"hold","name":"Blocked"},{"id":"end","name":"Done"}]).to_string()]).await.unwrap();
+    }
+    let idea = json!({"title":"SECRET submission","description":"SECRET personal information"});
+    assert_eq!(
+        c.send_with("POST", "/api/v1/roadmap/ideas", &visitor, send(idea))
+            .await
+            .status,
+        202
+    );
+    let id: String = hub
+        .db()
+        .await
+        .query_row("SELECT task_id FROM roadmap_ideas", (), |r| r.get(0))
+        .await
+        .unwrap();
+    let route = format!("/api/v1/tasks/{id}");
+    let manage = format!("{route}/roadmap");
+    let change = |version: i64, column: &str| json!({"version":version,"column_id":column});
+    let copy =
+        json!({"title":"Reviewed proposal","description":"Only the approved wording","area":"cloud","platforms":[]});
+    ok(&c, "PUT", &manage, &device, copy.clone()).await;
+    let public = c.get(path, None).await.json()["ideas"][0]["id"].clone();
+    assert_eq!(
+        c.send_with(
+            "POST",
+            "/api/v1/roadmap/votes",
+            &visitor,
+            send(json!({"id":public,"choice":1}))
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        rest(&c, "PATCH", &route, &foreign, change(1, "start")).await.status,
+        404
+    );
+    assert_eq!(c.get(path, None).await.json()["ideas"][0]["status"], "approved");
+    ok(&c, "PATCH", &route, &device, change(1, "start")).await;
+    let links = c.get(inbox, Some(&device)).await.json();
+    let linked = &links["links"][&id];
+    let dev = linked["task_id"].as_str().unwrap();
+    assert_eq!(linked["list_id"], "implementation");
+    let dev_route = format!("/api/v1/tasks/{dev}");
+    let details = c.get(&dev_route, Some(&device)).await;
+    assert!(details.text().contains("Reviewed proposal") && details.text().contains("Only the approved wording"));
+    assert!(!details.text().contains("SECRET"));
+    assert_eq!(c.get(target, Some(&foreign)).await.status, 404);
+    assert!(!c.get(inbox, Some(&foreign)).await.text().contains(dev));
+    let reverse = c.get(target, Some(&device)).await.json();
+    assert_eq!(reverse["links"][dev]["task_id"], id.as_str());
+    assert_eq!(reverse["votes"][dev], json!({"up":1,"down":0}));
+    ok(&c, "PATCH", &route, &device, change(2, "in")).await;
+    ok(&c, "PATCH", &route, &device, change(3, "start")).await;
+    ok(&c, "PUT", &manage, &device, copy).await;
+    let count: i64 = hub
+        .db()
+        .await
+        .query_row("SELECT COUNT(*) FROM tasks WHERE list_id='implementation'", (), |r| {
+            r.get(0)
+        })
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    for (version, (col, expected)) in [
+        ("build", "developing"),
+        ("test", "testing"),
+        ("hold", "blocked"),
+        ("todo", "planned"),
+        ("end", "released"),
+        ("build", "developing"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if version > 0 {
+            let mut patch = change(version as i64, col);
+            patch["title"] = json!("SECRET implementation details");
+            ok(&c, "PATCH", &dev_route, &device, patch).await;
+        }
+        let page = c.send_with("GET", path, &visitor, None).await;
+        assert!(!page.text().contains("SECRET") && !page.text().contains(dev));
+        let page = page.json();
+        assert_eq!(page["total"], 0);
+        assert_eq!(page["ideas"].as_array().unwrap().len(), 1);
+        let item = &page["ideas"][0];
+        assert_eq!(item["id"], public);
+        assert_eq!(item["status"], expected);
+        assert_eq!(item["votes"], json!({"up":1,"down":0,"mine":1}));
+        assert_eq!(
+            c.get(inbox, Some(&device)).await.json()["links"][&id]["status"],
+            expected
+        );
+    }
+    ok(&c, "POST", &format!("{dev_route}/complete"), &device, Value::Null).await;
+    assert_eq!(c.get(path, None).await.json()["ideas"][0]["status"], "released");
+    ok(&c, "DELETE", &manage, &device, Value::Null).await;
+    let page = c.get(path, None).await.json();
+    assert_eq!(page["ideas"], json!([]));
+    assert_eq!(page["total"], 0);
+    assert_eq!(c.get(target, Some(&device)).await.json()["votes"], json!({}));
 }
 
 #[tokio::test]

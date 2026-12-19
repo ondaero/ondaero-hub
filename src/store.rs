@@ -512,7 +512,7 @@ impl Db {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 22] = [
+const MIGRATIONS: [&str; 23] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -976,6 +976,12 @@ const MIGRATIONS: [&str; 22] = [
         voter TEXT NOT NULL,
         choice INTEGER NOT NULL CHECK(choice IN (-1,1)),
         PRIMARY KEY(card_id,voter)
+    );",
+    // 23: retain the association even after revocation or removal of the original submission.
+    // A development task must never reappear as an independent automatic public card.
+    "CREATE TABLE IF NOT EXISTS roadmap_development (
+        idea_id TEXT PRIMARY KEY,
+        development_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE
     );",
 ];
 

@@ -441,7 +441,9 @@ impl Hub {
 
     /// A connection to the database. One at a time (see `db`): what needs it gets it from its caller.
     pub async fn db(&self) -> crate::db::Result<Db> {
-        self.database.acquire().await
+        let mut db = self.database.acquire().await?;
+        db.idea_boards = self.cloud().and_then(tasks::IdeaBoards::configured);
+        Ok(db)
     }
 
     /// As `db`, for a device's message: it waits for longer. Its socket is read no further meanwhile, so the device
@@ -2093,6 +2095,14 @@ impl Hub {
     }
 
     pub async fn task_changed(self: &Arc<Self>, db: &mut Db, changed: &tasks::Changed) {
+        if let Some(linked) = &changed.development {
+            self.announce_task(db, &tasks::Changed::of(None, linked.clone(), &changed.by))
+                .await;
+        }
+        self.announce_task(db, changed).await;
+    }
+
+    async fn announce_task(self: &Arc<Self>, db: &mut Db, changed: &tasks::Changed) {
         let task = &changed.task;
         let _turn = self.turn(&format!("task:{}", task.id)).await;
         // Another change of it may have been kept and told since this one was: the last thing told is how it is now.

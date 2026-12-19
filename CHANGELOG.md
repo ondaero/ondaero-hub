@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Schema 23 links approved suggestions to a dedicated development board. Moving a suggestion into
+  development creates one task using only reviewed copy. The website follows that task with the original votes.
+
 - Approved suggestions now follow their board stage and retain their votes throughout development.
 
 - Ondaero devices can read website vote totals for accessible roadmap lists and rank suggestions in Web.

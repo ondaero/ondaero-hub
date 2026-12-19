@@ -2384,8 +2384,129 @@ pub async fn newer(db: &mut Db, known: &Task) -> Result<Option<(Task, bool)>> {
     })
 }
 
+// Public values are fixed. Never expose a private column label or id to website visitors.
+pub(crate) fn idea_stage(name: &str) -> &'static str {
+    match name.trim().to_lowercase().replace(['_', '-'], " ").as_str() {
+        "в разработке" | "в работе" | "в процессе" | "in development" | "in progress" | "doing" => {
+            "developing"
+        }
+        "тестирование" | "тесты" | "testing" | "test" | "qa" => "testing",
+        "завершено" | "готово" | "сделано" | "выполнено" | "done" | "released" => {
+            "released"
+        }
+        _ => "approved",
+    }
+}
+
+pub(crate) struct IdeaBoards {
+    inbox: String,
+    community: String,
+    dashboard: String,
+    destination: String,
+}
+
+impl IdeaBoards {
+    pub(crate) fn configured(c: &crate::config::Cloud) -> Option<Self> {
+        if !c.roadmap_auto
+            || c.roadmap.is_empty()
+            || c.ideas_space.is_empty()
+            || c.ideas_list.is_empty()
+            || c.ideas_development_list.is_empty()
+            || c.roadmap == c.ideas_space
+        {
+            return None;
+        }
+        Some(Self {
+            inbox: c.ideas_list.clone(),
+            community: c.ideas_space.clone(),
+            dashboard: c.roadmap.clone(),
+            destination: c.ideas_development_list.clone(),
+        })
+    }
+}
+
+// The caller holds the submission row lock. The move, new task and unique association commit together.
+// A submission moved before approval is eligible only once its owner publishes the reviewed copy.
+pub(crate) async fn start_development(db: &mut Db, actor: &Actor, task: &Task) -> Result<Option<Task>> {
+    let Some(boards) = &db.idea_boards else { return Ok(None) };
+    if task.list_id != boards.inbox || task.space_id != boards.community || task.done || task.column_id.is_none() {
+        return Ok(None);
+    }
+    let (dashboard, destination) = (boards.dashboard.clone(), boards.destination.clone());
+    let approved = db
+        .query_row(
+            "SELECT c.headline,c.description,l.columns FROM roadmap_cards c
+         JOIN roadmap_ideas i ON i.task_id=c.task_id
+         JOIN lists l ON l.id=c.list_id AND l.space_id=c.space_id
+         JOIN spaces s ON s.id=l.space_id
+         WHERE c.task_id=? AND c.list_id=? AND c.space_id=? AND l.deleted=0 AND s.name='Ondaero Community Ideas'
+         AND NOT EXISTS (SELECT 1 FROM roadmap_development d WHERE d.idea_id=c.task_id)",
+            [&task.id, &task.list_id, &task.space_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .await
+        .optional()?;
+    let Some((headline, description, columns)) = approved else {
+        return Ok(None);
+    };
+    if !columns_of_text(columns)
+        .iter()
+        .any(|c| Some(&c.id) == task.column_id.as_ref() && idea_stage(&c.name) == "developing")
+    {
+        return Ok(None);
+    }
+    write_board(db, actor, &destination).await?;
+    let sql = format!(
+        "SELECT l.columns FROM lists l JOIN spaces s ON s.id=l.space_id
+        WHERE l.id=? AND s.id=? AND s.name='Ondaero Development Dashboard' AND l.deleted=0{}",
+        db.for_share()
+    );
+    let columns = db
+        .query_row(&sql, [&destination, &dashboard], |r| r.get::<_, Option<String>>(0))
+        .await
+        .optional()?
+        .ok_or(Error::NotFound("list"))?;
+    let column = crate::work::column_for(&columns_of_text(columns), "in_progress")
+        .ok_or_else(|| invalid("column_id", "development board needs an In Progress column"))?;
+    let now = now_ms();
+    let development = Task {
+        id: crate::random::id(),
+        title: title(&headline)?,
+        note: note(&description)?,
+        created_ms: now,
+        updated_ms: now,
+        created_by: actor.user_id.clone(),
+        space_id: dashboard,
+        list_id: destination,
+        column_id: Some(column),
+        version: 1,
+        ..Task::default()
+    };
+    save(db, &development).await?;
+    db.execute(
+        "INSERT INTO roadmap_development(idea_id,development_id) VALUES(?,?)",
+        [&task.id, &development.id],
+    )
+    .await?;
+    Ok(Some(development))
+}
+
 // Public dates track status changes, never edits to private notes, assignments or reminders.
 async fn roadmap_change(db: &mut Db, before: &Task, task: &Task) -> Result<()> {
+    if before.done != task.done || before.column_id != task.column_id || before.list_id != task.list_id {
+        db.execute(
+            "UPDATE roadmap_cards SET updated_ms=? WHERE task_id IN
+            (SELECT idea_id FROM roadmap_development WHERE development_id=?)",
+            params![now_ms(), task.id],
+        )
+        .await?;
+    }
     if before.list_id != task.list_id || before.space_id != task.space_id {
         db.execute("DELETE FROM roadmap_cards WHERE task_id = ?", [&task.id])
             .await?;
@@ -3153,6 +3274,7 @@ pub struct Patch {
 
 pub struct Changed {
     pub task: Task,
+    pub(crate) development: Option<Task>,
     /// It was already so: nothing was written, nobody is told.
     pub same: bool,
     /// Its list moved it to another space: the devices of the old one are told it is gone there.
@@ -3177,6 +3299,7 @@ impl Changed {
             .cloned()
             .collect();
         Changed {
+            development: None,
             left_list: before.filter(|b| b.list_id != task.list_id).map(|b| b.list_id.clone()),
             task,
             same: false,
@@ -3198,7 +3321,11 @@ async fn finish(db: &mut Db, actor: &Actor, before: &Task, mut task: Task) -> Re
     task.touched();
     save(db, &task).await?;
     roadmap_change(db, before, &task).await?;
-    Ok(Changed::of(Some(before), task, &actor.user_id))
+    let mut changed = Changed::of(Some(before), task, &actor.user_id);
+    if before.column_id != changed.task.column_id || before.done != changed.task.done {
+        changed.development = start_development(db, actor, &changed.task).await?;
+    }
+    Ok(changed)
 }
 
 /// Of `people`, those who may change tasks in `list` (each once, at most `ASSIGNEES_MAX`).
@@ -3810,8 +3937,15 @@ pub async fn device_put(db: &mut Db, user: &str, clock: &Clock, put: &Object) ->
     if let Some(previous) = &before {
         roadmap_change(db, previous, &task).await?;
     }
+    let mut changed = Changed::of(before.as_ref(), task, user);
+    if before
+        .as_ref()
+        .is_some_and(|b| b.column_id != changed.task.column_id || b.done != changed.task.done)
+    {
+        changed.development = start_development(db, &actor, &changed.task).await?;
+    }
     tx.commit().await?;
-    Ok(Some(Changed::of(before.as_ref(), task, user)))
+    Ok(Some(changed))
 }
 
 /// Deletes a task for everyone who sees it: the space it was in, and when.

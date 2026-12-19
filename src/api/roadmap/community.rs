@@ -102,18 +102,16 @@ pub(super) fn visitor(headers: &HeaderMap) -> Option<String> {
         .map(|s| digest(&format!("roadmap-v1:{s}")))
 }
 
-// Public values are fixed. Never expose a private column label or id to website visitors.
-fn idea_stage(name: &str) -> &'static str {
-    match name.trim().to_lowercase().replace(['_', '-'], " ").as_str() {
-        "в разработке" | "в работе" | "в процессе" | "in development" | "in progress" | "doing" => {
-            "developing"
-        }
-        "тестирование" | "тесты" | "testing" | "test" | "qa" => "testing",
-        "завершено" | "готово" | "сделано" | "выполнено" | "done" | "released" => {
-            "released"
-        }
-        _ => "approved",
+use tasks::idea_stage;
+
+fn development_stage(done: i64, column: Option<String>, columns: String) -> &'static str {
+    if done == 0
+        && column.is_some()
+        && crate::work::column_for(&tasks::columns_of_text(Some(columns.clone())), "blocked") == column
+    {
+        return "blocked";
     }
+    super::status(done != 0, column, columns)
 }
 
 async fn published(api: &Api, space: &str, list: &str) -> Result<Vec<Value>, Problem> {
@@ -122,18 +120,26 @@ async fn published(api: &Api, space: &str, list: &str) -> Result<Vec<Value>, Pro
         .db()
         .await?
         .query_map(
-            "SELECT c.headline,c.description,c.platforms,c.area,c.public_id,c.updated_ms,t.done,t.column_id,l.columns
+            "SELECT c.headline,c.description,c.platforms,c.area,c.public_id,c.updated_ms,t.done,t.column_id,l.columns,link.development_id,d.done,d.column_id,dl.columns
          FROM roadmap_cards c JOIN roadmap_ideas i ON i.task_id=c.task_id
          JOIN tasks t ON t.id=c.task_id AND t.list_id=c.list_id AND t.space_id=c.space_id
          JOIN lists l ON l.id=t.list_id AND l.space_id=t.space_id JOIN spaces s ON s.id=t.space_id
+         LEFT JOIN roadmap_development link ON link.idea_id=t.id
+         LEFT JOIN tasks d ON d.id=link.development_id AND d.deleted=0 AND d.space_id=?
+         LEFT JOIN lists dl ON dl.id=d.list_id AND dl.space_id=d.space_id AND dl.deleted=0
+            AND EXISTS (SELECT 1 FROM spaces ds WHERE ds.id=dl.space_id AND ds.name=?)
          WHERE s.id=? AND s.name=? AND l.id=? AND l.deleted=0 AND t.deleted=0
          ORDER BY c.updated_ms DESC,c.public_id",
-            [space, SPACE, list],
+            [super::source(api)?, super::SPACE, space, SPACE, list],
             |r| {
                 let mut card = super::fields(r)?;
                 let column = r.get::<_, Option<String>>(7)?;
                 let columns = tasks::columns_of_text(r.get(8)?);
-                let stage = if r.get::<_, i64>(6)? != 0 {
+                let stage = if let Some(cols) = r.get::<_, Option<String>>(12)? {
+                    development_stage(r.get(10)?,r.get(11)?,cols)
+                } else if r.get::<_,Option<String>>(9)?.is_some() {
+                    "approved"
+                } else if r.get::<_, i64>(6)? != 0 {
                     "released"
                 } else {
                     columns
@@ -178,10 +184,11 @@ pub(super) async fn list_votes(
     let mut db = api.hub.db().await?;
     let rows = db
         .query_map(
-            "SELECT t.id,i.task_id,c.public_id,l.columns FROM lists l JOIN spaces s ON s.id=l.space_id
+            "SELECT t.id,i.task_id,c.public_id,l.columns,d.development_id FROM lists l JOIN spaces s ON s.id=l.space_id
          JOIN list_access a ON a.list_id=l.id
          LEFT JOIN tasks t ON t.list_id=l.id AND t.space_id=s.id AND t.deleted=0
          LEFT JOIN roadmap_ideas i ON i.task_id=t.id
+         LEFT JOIN roadmap_development d ON d.development_id=t.id
          LEFT JOIN roadmap_cards c ON c.task_id=t.id AND c.list_id=l.id AND c.space_id=s.id
          WHERE l.id=? AND l.deleted=0 AND s.id=? AND s.name=? AND a.user_id=?",
             [&list, space, name, &who.eyes],
@@ -191,6 +198,7 @@ pub(super) async fn list_votes(
                     r.get::<_, Option<String>>(1)?.is_some(),
                     r.get::<_, Option<String>>(2)?,
                     r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?.is_some(),
                 ))
             },
         )
@@ -213,9 +221,58 @@ pub(super) async fn list_votes(
         .into_iter()
         .collect();
     let mut votes = serde_json::Map::new();
-    for (task, submitted, approved, _) in rows {
+    let mut links = serde_json::Map::new();
+    // Only signed-in readers of both lists may navigate across the association.
+    let related = db
+        .query_map(
+            "SELECT i.id, d.id, d.list_id, c.public_id, d.done,d.column_id,l.columns
+         FROM roadmap_development x JOIN tasks i ON i.id=x.idea_id AND i.deleted=0
+         JOIN roadmap_cards c ON c.task_id=i.id AND c.list_id=i.list_id AND c.space_id=i.space_id
+         JOIN tasks d ON d.id=x.development_id AND d.deleted=0
+         JOIN lists l ON l.id=d.list_id AND l.space_id=d.space_id
+         JOIN list_access a ON a.list_id=d.list_id JOIN list_access b ON b.list_id=i.list_id AND b.user_id=a.user_id
+         JOIN spaces ds ON ds.id=d.space_id JOIN spaces cs ON cs.id=i.space_id
+         WHERE a.user_id=? AND d.space_id=? AND ds.name=? AND i.space_id=? AND cs.name=? AND i.list_id=?
+            AND (d.list_id=? OR i.list_id=?)",
+            [
+                who.eyes.as_str(),
+                super::source(&api)?,
+                super::SPACE,
+                ideas,
+                SPACE,
+                board,
+                &list,
+                &list,
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    development_stage(r.get(4)?, r.get(5)?, r.get(6)?),
+                ))
+            },
+        )
+        .await?;
+    for (idea, development, destination, public, stage) in related {
+        let (key, target, board_id) = if community {
+            (idea, development, destination)
+        } else {
+            (development, idea, board.to_owned())
+        };
+        votes.insert(
+            key.clone(),
+            counts.get(&public).cloned().unwrap_or_else(|| json!({"up":0,"down":0})),
+        );
+        links.insert(key, json!({"task_id":target,"list_id":board_id,"status":stage}));
+    }
+    if !links.is_empty() {
+        result["links"] = Value::Object(links);
+    }
+    for (task, submitted, approved, _, linked) in rows {
         let Some(task) = task else { continue };
-        if submitted != community {
+        if submitted != community || linked {
             continue;
         }
         let id = if community {
