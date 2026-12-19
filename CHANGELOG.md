@@ -20,6 +20,7 @@
 - Outside integrations (MCP clients, API tokens) get spaces and boards one by one, to read or to change. A space's owner
   and each member can close it to them; the strictest rule wins, and a closed space answers as one that does not exist.
   Every connection is listed with its history and can be ended at once. Tokens from before keep what they had.
+  A connection allowed only to read can be raised to change things later, without connecting anew.
 - OAuth on a cloud hub: the person allows a client on the website and chooses what it sees. Codes work once, also across
   a restart; a copied refresh token ends the connection. `ONDAERO_HUB_MCP_URL` gives MCP an address of its own.
 - For agents sharing a board: claim a task for a while, status, priority, acceptance criteria, links, test reports,

@@ -29,7 +29,7 @@ The least of all of these wins, and "no access" anywhere is final:
 1. the space's policy, set by its owner: no access, read, or read and write;
 2. the person's own limit for their connections in that space;
 3. what this connection was given: spaces or single boards, each read or write, and whether it may make spaces;
-4. its scopes: `tasks:read`, `tasks:write`;
+4. its scopes: `tasks:read`, `tasks:write`. Raising a connection to "read and write" in Settings gives its tokens both;
 5. the person's role in the space.
 
 It is checked on every request, so a change or a disconnect works at once, for tokens already given too. A space a

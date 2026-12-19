@@ -374,6 +374,16 @@ pub async fn update(db: &mut Db, actor: &Actor, id: &str, args: &Object) -> Resu
     if let Some(access) = access {
         tx.execute("UPDATE integrations SET access = ? WHERE id = ?", [access.as_str(), id])
             .await?;
+        if access == "write" {
+            // The person gives more than the client once asked for: its tokens must say so too.
+            let scopes = format!("{} {}", crate::tasks::READ, crate::tasks::WRITE);
+            for tokens in [
+                "UPDATE oauth_tokens SET scopes = ? WHERE integration_id = ?",
+                "UPDATE api_tokens SET scopes = ? WHERE id = ?",
+            ] {
+                tx.execute(tokens, [scopes.as_str(), id]).await?;
+            }
+        }
     }
     if let Some(grants) = grants {
         tx.execute(

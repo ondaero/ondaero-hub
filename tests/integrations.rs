@@ -230,6 +230,8 @@ async fn an_outside_client_finds_the_server_and_a_person_lets_it_in() {
         challenge.contains("https://mcp.example.test/.well-known/oauth-protected-resource/mcp"),
         "{challenge}"
     );
+    // A client asks for what it reads here: without the second one no person could let it change tasks.
+    assert!(challenge.contains("scope=\"tasks:read tasks:write\""), "{challenge}");
     let resource = client
         .get("/.well-known/oauth-protected-resource/mcp", None)
         .await
@@ -675,7 +677,7 @@ async fn one_board_of_a_space_and_reading_only() {
         assert!(tool(&client, &reader, name, arguments).await.is_err(), "{name}");
     }
     // A connection that only reads: 403 with what to ask for, whatever spaces it has.
-    let (scoped, _, _) = connect(&client, &device, "Scoped", json!({"write": false, "all_spaces": true})).await;
+    let (scoped, _, id) = connect(&client, &device, "Scoped", json!({"write": false, "all_spaces": true})).await;
     let refused = mcp(
         &client,
         &scoped,
@@ -690,6 +692,34 @@ async fn one_board_of_a_space_and_reading_only() {
             .unwrap()
             .contains("insufficient_scope")
     );
+    // It cannot give itself more; the person can, and the token it has is enough.
+    let path = format!("/api/v1/integrations/{id}");
+    let own = rest(&client, "PATCH", &path, &scoped, json!({"access": "write"})).await;
+    assert_eq!(own.status, 401);
+    ok(&client, "PATCH", &path, &device, json!({"access": "write"})).await;
+    let done = tool(&client, &scoped, "complete_task", json!({"task_id": here})).await;
+    assert!(done.is_ok(), "{done:?}");
+    // Taken back, it only reads again.
+    ok(&client, "PATCH", &path, &device, json!({"access": "read"})).await;
+    let reopen = json!({"name": "reopen_task", "arguments": {"task_id": here}});
+    let again = mcp(&client, &scoped, "tools/call", reopen).await;
+    assert_eq!(again.status, 403);
+    // An API key made only to read is raised the same way.
+    let key = ok(
+        &client,
+        "POST",
+        "/api/v1/tokens",
+        &device,
+        json!({"name": "Key", "scopes": ["tasks:read"], "all_spaces": true}),
+    )
+    .await;
+    let (key, id) = (key["token"].as_str().unwrap(), key["id"].as_str().unwrap());
+    let refused = tool(&client, key, "reopen_task", json!({"task_id": here})).await;
+    assert_eq!(refused.unwrap_err()["error"]["code"], "insufficient_scope");
+    let path = format!("/api/v1/integrations/{id}");
+    ok(&client, "PATCH", &path, &device, json!({"access": "write"})).await;
+    let done = tool(&client, key, "reopen_task", json!({"task_id": here})).await;
+    assert!(done.is_ok(), "{done:?}");
 }
 
 #[tokio::test]

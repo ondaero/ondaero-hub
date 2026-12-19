@@ -217,9 +217,11 @@ impl Problem {
         let mut problem = Problem::new(StatusCode::UNAUTHORIZED, "unauthorized", message);
         problem.challenge = Some(match door {
             Door::Mcp => format!(
-                "Bearer resource_metadata=\"{}\", scope=\"{}\"",
+                // Clients ask for exactly what stands here; the person may still allow only reading.
+                "Bearer resource_metadata=\"{}\", scope=\"{} {}\"",
                 api.resource_metadata(),
-                tasks::READ
+                tasks::READ,
+                tasks::WRITE
             ),
             Door::Rest => "Bearer".into(),
         });
