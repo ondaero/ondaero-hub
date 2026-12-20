@@ -878,3 +878,44 @@ async fn the_order_of_my_day_is_personal() {
     let left = call(&api, "GET", "/api/v1/order", &viewer, None).await.json();
     assert_eq!(left, json!({"sorts": {"my_day": "manual"}, "day_ranks": {}}));
 }
+
+#[tokio::test]
+async fn manual_sort_is_inherited_only_for_visible_boards_and_yields_to_an_explicit_choice() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let api = hub.api();
+    let owner = token(&hub, None).await;
+    let bob = teammate(&hub, "Bob").await;
+    let carol = teammate(&hub, "Carol").await;
+    let outsider = teammate(&hub, "Other").await;
+    let space = team(&api, &owner, &bob, &carol).await;
+    let board = call(
+        &api,
+        "POST",
+        "/api/v1/lists",
+        &owner,
+        Some(json!({"name":"Board","space_id":space})),
+    )
+    .await
+    .json();
+    let id = board["id"].as_str().unwrap();
+    let mut db = hub.hub.db().await.unwrap();
+    let editor = tasks::Actor::person(&bob, true, "editor");
+    let viewer = tasks::Actor::person(&carol, true, "viewer");
+    let other = tasks::Actor::person(&outsider, true, "other");
+    for actor in [&editor, &viewer] {
+        let prefs = tasks::order_with_default(&mut db, actor, &space).await.unwrap();
+        assert_eq!(prefs["sorts"][id], "manual");
+        assert!(prefs["sorts"]["my_day"].is_null());
+        assert!(tasks::order_with_default(&mut db, actor, "").await.unwrap()["sorts"][id].is_null());
+    }
+    assert!(tasks::order_with_default(&mut db, &other, &space).await.unwrap()["sorts"][id].is_null());
+    tasks::set_sort(&mut db, &editor, id, "auto").await.unwrap();
+    assert_eq!(
+        tasks::order_with_default(&mut db, &editor, &space).await.unwrap()["sorts"][id],
+        "auto"
+    );
+    assert_eq!(
+        tasks::order_with_default(&mut db, &viewer, &space).await.unwrap()["sorts"][id],
+        "manual"
+    );
+}

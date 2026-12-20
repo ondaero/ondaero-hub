@@ -45,3 +45,10 @@ the new list's is given, and the person must be able to change both lists.
 
 A device that was offline may send `rank` in `task` `op: "put"` as well: the newer put counts, as for its other fields.
 A put without `rank` (an older app) leaves it. A rank that is not valid is ignored there, `422` elsewhere.
+
+## Space default
+
+Set ONDAERO_HUB_MANUAL_ORDER_SPACE_ID to a space ID to use manual order for every accessible list in that
+space unless the caller has chosen a sort. This includes new boards, new members and accepted board guests.
+The default is computed on load. Clearing the setting restores the normal fallback without changing ranks,
+personal sort choices or My day. Clients receive effective sorts through GET /order, MCP and socket welcome.

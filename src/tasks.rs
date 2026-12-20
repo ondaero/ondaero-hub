@@ -450,8 +450,15 @@ impl Place {
     }
 }
 
-/// How the person has things in order, for themselves only: `{sorts: {view: sort}, day_ranks: {task: rank}}`.
+/// Effective sorts for this caller and their personal My day positions.
 pub async fn personal_order(db: &mut Db, actor: &Actor) -> Result<Value> {
+    let space = crate::config::setting("MANUAL_ORDER_SPACE_ID", "");
+    order_with_default(db, actor, space.trim()).await
+}
+
+/// A board guest sees a synthetic space, so match the real space only after checking list access.
+/// Defaults are computed at read time for new members and boards. An explicit sort always wins.
+pub async fn order_with_default(db: &mut Db, actor: &Actor, space: &str) -> Result<Value> {
     let view = lists_view(&actor.eyes);
     let sorts = format!(
         "SELECT p.view, p.sort FROM member_view_sort p WHERE p.person_id = ?1 AND (p.view = '{MY_DAY}' \
@@ -471,7 +478,22 @@ pub async fn personal_order(db: &mut Db, actor: &Actor) -> Result<Value> {
         ));
     }
     let ranks = found.pop();
-    Ok(json!({"sorts": found.pop(), "day_ranks": ranks}))
+    let mut sorts = found.pop().unwrap_or_else(|| json!({}));
+    if !space.is_empty() {
+        let visible = format!(
+            "SELECT a.list_id FROM {view} a JOIN lists l ON l.id = a.list_id \
+             WHERE a.user_id = ?1 AND l.space_id = ?2"
+        );
+        let ids: Vec<String> = db
+            .query_map(&visible, [actor.eyes.as_str(), space], |row| row.get(0))
+            .await?;
+        for id in ids {
+            if sorts.get(&id).is_none() {
+                sorts[id] = json!("manual");
+            }
+        }
+    }
+    Ok(json!({"sorts": sorts, "day_ranks": ranks}))
 }
 
 /// Whether the person sees a list (or My day) in the order made by hand.
