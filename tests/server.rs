@@ -170,7 +170,24 @@ async fn the_first_hubs_listeners_get_lines_and_what_was_said_before() {
         .send(json!({"t": "event", "kind": "note", "data": {"app": "Mail", "title": "Hi there", "text": "a&b"}}))
         .await;
     assert_eq!(next().await, "/note?app=Mail&title=Hi+there&text=a%26b\n");
+    // Another person's note and battery are not for the first person's listener: the next line is the laptop's.
+    let person = common::account(&hub, "other@example.test").await;
+    let (token, _) = common::device_for(&hub, &person, "Other", "gnome", "member").await;
+    let (mut other, _) = client.connect_ws(&token).await;
+    let note = |title: &str| json!({"t": "event", "kind": "note", "data": {"title": title}});
+    other.send(note("Theirs")).await;
+    other
+        .send(json!({"t": "event", "kind": "battery", "data": {"level": 5, "charging": false}}))
+        .await;
+    other.drain(200).await;
+    laptop.send(note("Mine")).await;
+    assert_eq!(next().await, "/note?title=Mine\n");
     assert!(hub.hub.health().contains("listening: isle"));
+}
+
+/// The hub's first person's devices.
+fn first_mesh(hub: &TestHub) -> ondaero_hub::hub::Mesh {
+    hub.hub.legacy_mesh(&hub.hub.lock())
 }
 
 #[tokio::test]
@@ -188,10 +205,15 @@ async fn settings_are_shared_and_kept() {
     let told = ws_laptop.next_of("settings").await;
     assert_eq!(told["data"]["focus_quiet"], false);
     assert_eq!(told["data"]["battery_full"], 80);
-    assert_eq!(
-        hub.hub.db().await.unwrap().get("settings").await.unwrap()["focus_quiet"],
-        false
-    );
+    let kept: String = hub
+        .db()
+        .await
+        .query_row("SELECT value FROM person_state WHERE key = 'settings'", (), |row| {
+            row.get(0)
+        })
+        .await
+        .unwrap();
+    assert!(kept.contains("\"focus_quiet\": false"), "{kept}");
 }
 
 #[tokio::test]
@@ -269,7 +291,7 @@ async fn a_finished_focus_is_logged() {
     let (mut ws_phone, welcome) = client.connect_ws(&client.register("Phone", "phone").await).await;
     assert_eq!(welcome["focus_log"], json!([]));
     hub.hub
-        .focus_done(&mut hub.db().await, &ondaero_hub::hub::Mesh::Hub, 25 * 60_000)
+        .focus_done(&mut hub.db().await, &first_mesh(&hub), 25 * 60_000)
         .await;
     let told = ws_phone.next_of("focus_log").await;
     assert_eq!(told["entry"]["minutes"], 25);
@@ -289,7 +311,8 @@ async fn a_running_focus_ends_by_itself() {
     let next = ws.next_of("timer").await;
     assert_eq!(next["finished"], "focus");
     assert_eq!(next["next"], "short_break");
-    assert_eq!(hub.hub.lock().mesh(&ondaero_hub::hub::Mesh::Hub).focus_log.len(), 1);
+    let mesh = first_mesh(&hub);
+    assert_eq!(hub.hub.lock().mesh(&mesh).focus_log.len(), 1);
 }
 
 #[tokio::test]

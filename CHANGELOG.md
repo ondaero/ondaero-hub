@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Security, self-hosted hubs:** the devices of different people no longer see one another. Before, someone invited to
+  the hub got the notes of everyone's devices and could send them commands (`reply`, `lock`). Commands, notes, presence,
+  media, files, the timer and the shared settings now stay with their person. Hub owners still list, rename and remove
+  every device (`GET /v1/devices` gives them `person_id`), but `welcome.devices` has only the person's own. To give
+  someone a file use `/v1/transfers`. Also in 0.10.1.
+- **Security, cloud hubs:** when an account's e-mail changes, the earlier address is told and can take the account back
+  for 7 days (`/v1/email-undo`): every device, API token and connected assistant is then signed out. Until then the code
+  that deletes the account goes to that earlier address. Also in 0.10.1.
 - Calendars: a person connects CalDAV, Google or an iCal link; the hub reads them and gives their events to the person's
   apps and, where the person allows it, to assistants (six MCP tools, `GET /calendars…`). Changes and invitations are
   shown first. Migration 21.

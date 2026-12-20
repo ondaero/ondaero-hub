@@ -262,8 +262,8 @@ async fn file_get(
         .await
         .optional()?;
     let (owner, name) = found.ok_or_else(missing)?;
-    if hub.is_cloud() && owner != device.user_id {
-        // Another account's file is not known here.
+    if owner != device.user_id {
+        // Another person's file is not known here.
         return Err(missing());
     }
     let served = room::storage(&hub)?.serve(Kind::Sent, &file_id, headers, uri).await;
