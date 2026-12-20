@@ -3468,6 +3468,21 @@ pub fn delete_account(db: &Connection, person: &str) -> Result<Option<DeletedAcc
     Ok(Some(gone))
 }
 
+/// Ends every API token and connected assistant of `person` (their devices are the caller's).
+pub fn revoke_everything(db: &Connection, person: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE api_tokens SET revoked_ms = ?1 WHERE user_id = ?2 AND revoked_ms IS NULL",
+        params![now_ms(), person],
+    )?;
+    for sql in [
+        "DELETE FROM oauth_tokens WHERE user_id = ?",
+        "DELETE FROM signin_codes WHERE user_id = ?",
+    ] {
+        db.execute(sql, [person])?;
+    }
+    Ok(())
+}
+
 /// Everything `actor` can read, for them to keep: `{me, spaces, lists, tasks, comments, plan, attachments}`
 /// (attachments as `{id, task_id, name, size, url}`, fetched with the same token).
 pub fn export(db: &Connection, actor: &Actor, clock: &Clock) -> Result<Value> {

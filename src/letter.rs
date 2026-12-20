@@ -178,6 +178,30 @@ pub fn email_change(lang: Lang, code: &str) -> Letter {
     }
 }
 
+/// To the address an account's e-mail was changed from: `link` takes the account back.
+pub fn email_changed(lang: Lang, link: &str) -> Letter {
+    match lang {
+        Lang::En => letter(
+            "Your Ondaero e-mail was changed",
+            format!(
+                "The e-mail of your Ondaero account is no longer this address.\n\n\
+                 If it was you, there is nothing to do. If not, take the account back within 7 days:\n\n{link}\n\n\
+                 This address becomes the account's e-mail again, and every device and connected app is signed out. \
+                 Then sign in with a code sent here.\n"
+            ),
+        ),
+        Lang::Ru => letter(
+            "Почта аккаунта Ondaero изменена",
+            format!(
+                "Этот адрес больше не почта вашего аккаунта Ondaero.\n\n\
+                 Если это сделали вы, ничего делать не нужно. Если нет, верните аккаунт в течение 7 дней:\n\n{link}\n\n\
+                 Этот адрес снова станет почтой аккаунта, а все устройства и подключённые приложения выйдут из него. \
+                 После этого войдите с кодом, который придёт сюда.\n"
+            ),
+        ),
+    }
+}
+
 /// The code that deletes the account.
 pub fn delete(lang: Lang, code: &str) -> Letter {
     match lang {
@@ -563,6 +587,10 @@ mod previews {
                 ("hub-sign-in", hub_sign_in(lang, "Home", "K7QM-ZP3X")),
                 ("new-sign-in", signed_in(lang, "phone, Android 15")),
                 ("change-email", email_change(lang, "639204")),
+                (
+                    "email-changed",
+                    email_changed(lang, "https://hub.example.test/v1/email-undo?t=p.s"),
+                ),
                 ("delete", delete(lang, "815370")),
                 ("invite", person_invite(lang, "Anna", "Studio", "ABCD-EFGH-JKLM", link)),
                 ("workspace", workspace_invite(lang, token)),

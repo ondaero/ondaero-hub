@@ -38,7 +38,8 @@ refuses a cloud database. API tokens made on a device (`POST /api/v1/tokens`) wo
 What an account reaches is its own: `GET /api/v1/people` lists only the caller and the people they share a space
 with; a task, list, space, invite, token or attachment of another account answers as an unknown one.
 `PATCH /api/v1/me` `{"email"}` answers the caller with `"pending": "email"` and mails a code to the new address;
-`{"email_code"}` with that code makes it theirs (422 `email` if someone else has it by then).
+`{"email_code"}` with that code makes it theirs (422 `email` if someone else has it by then). The earlier address is
+told, with a link that takes the account back for 7 days; 422 `mail_failed` if it could not be, and nothing changes.
 
 `GET /api/v1/me/export`, with a device's token only (403 for an API token): everything the caller can read,
 `{me, exported_ms, spaces, lists, tasks, comments, plan, attachments: [{id, task_id, name, size, url}]}`; each

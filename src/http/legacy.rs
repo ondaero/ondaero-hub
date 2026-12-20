@@ -15,9 +15,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::{Answer, AppState, Failure, bearer, query};
-use crate::hub::{
-    Hub, KEEPALIVE, LEGACY_PHONE, LEGACY_QUEUE, LegacyDevice, LegacyListener, Mesh, RING_FRESH, call_state,
-};
+use crate::hub::{Hub, KEEPALIVE, LEGACY_PHONE, LEGACY_QUEUE, LegacyDevice, LegacyListener, RING_FRESH, call_state};
 use crate::py;
 
 pub fn routes() -> Router<AppState> {
@@ -60,7 +58,10 @@ async fn told(State(hub): State<AppState>, uri: Uri) -> Answer {
     match path.as_str() {
         "/battery" => {
             let level = level_of(&values)?;
-            if !st.devices.values().any(|device| device.kind == "phone") {
+            if !st
+                .devices_in(&hub.legacy_mesh(&st))
+                .any(|device| device.kind == "phone")
+            {
                 let phone = LegacyDevice {
                     name: "Phone".into(),
                     kind: "phone".into(),
@@ -89,8 +90,7 @@ async fn told(State(hub): State<AppState>, uri: Uri) -> Answer {
                 .is_some_and(|value| ["1", "true", "yes"].contains(&value.as_str()));
             // A computer joined by its own line under the same name: its battery, not a second device.
             let joined = st
-                .devices
-                .values()
+                .devices_in(&hub.legacy_mesh(&st))
                 .find(|device| device.name == name && device.kind != "phone")
                 .map(|d| d.id.clone());
             if let Some(joined) = joined {
@@ -101,7 +101,7 @@ async fn told(State(hub): State<AppState>, uri: Uri) -> Answer {
                 if st.legacy_devices.shift_remove(&key).is_some() {
                     hub.send(
                         &st,
-                        &Mesh::Hub,
+                        &hub.legacy_mesh(&st),
                         &json!({"t": "device_removed", "id": key}),
                         "all",
                         None,
@@ -136,7 +136,7 @@ async fn told(State(hub): State<AppState>, uri: Uri) -> Answer {
             let data: serde_json::Map<String, Value> =
                 values.iter().map(|(key, value)| (key.clone(), json!(value))).collect();
             let event = json!({"t": "event", "from": LEGACY_PHONE, "kind": kind, "data": data});
-            hub.send(&st, &Mesh::Hub, &event, "computers", None, None);
+            hub.send(&st, &hub.legacy_mesh(&st), &event, "computers", None, None);
         }
     }
     tracing::info!("{path} (first hub) → {} listening", st.legacy.len());
@@ -226,7 +226,7 @@ async fn ask(State(hub): State<AppState>, uri: Uri) -> Answer {
     let (mut count, ask_phone) = {
         let mut st = hub.lock();
         let command = json!({"t": "command", "from": "hub", "name": name, "args": {}});
-        let count = hub.send(&st, &Mesh::Hub, &command, "phones", None, None);
+        let count = hub.send(&st, &hub.legacy_mesh(&st), &command, "phones", None, None);
         let (heard, ask_phone) = hub.legacy_phone_ask(&mut st, &name);
         (count + heard, ask_phone)
     };
@@ -234,7 +234,9 @@ async fn ask(State(hub): State<AppState>, uri: Uri) -> Answer {
         count += 1;
     }
     if name == "reject" && count > 0 {
-        hub.call_ended(&mut hub.lock(), &Mesh::Hub);
+        let mut st = hub.lock();
+        let mesh = hub.legacy_mesh(&st);
+        hub.call_ended(&mut st, &mesh);
     }
     Ok(if count > 0 {
         StatusCode::NO_CONTENT

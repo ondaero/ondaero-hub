@@ -251,6 +251,9 @@ impl Window {
 
 // A cloud hub's e-mailed codes: six digits, ten minutes, five tries each, proven against the hub's address.
 
+/// How long the mailbox an account's e-mail was changed from may take the account back.
+pub const EMAIL_UNDO_MS: i64 = 7 * 24 * 3600 * 1000;
+
 /// Digits in a code mailed by a cloud hub.
 pub const DIGITS: usize = 6;
 pub const DIGITS_SECONDS: u64 = 10 * 60;

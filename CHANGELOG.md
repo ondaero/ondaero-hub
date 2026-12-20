@@ -1,6 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.10.1
+
+Security fixes only; the database format is that of 0.10.0.
+
+- **Self-hosted hubs:** the devices of different people no longer see one another. Before, someone invited to the hub
+  got the notes of everyone's devices and could send them commands (`reply`, `lock`). Commands, notes, presence, media,
+  files, the timer, the focus log and the shared settings now stay with their person. Hub owners still list, rename and
+  remove every device (`GET /v1/devices` gives them `person_id`), but `welcome.devices` has only the person's own. As
+  the hub first starts, its shared state goes to its first person and the others get a copy of the settings. Files sent
+  through `/v1/files` in the day before the upgrade have to be sent again.
+- **Cloud hubs:** when an account's e-mail changes, the earlier address is told and can take the account back for 7
+  days (`/v1/email-undo`): every device and API token is then signed out. Until then the code that deletes the account
+  goes to that earlier address.
+
+## 0.10.0
 
 - Cloud mode (`ONDAERO_HUB_MODE=cloud`), a hub run as a public service: accounts by six-digit e-mail codes (sign-up
   closed unless `ONDAERO_HUB_SIGNUP=open`); a new device of an account needs the code and a yes from one of the
@@ -48,9 +62,6 @@
     devices get `device_signed_in`.
   - `welcome.team_capabilities` gains `profile` and `person_invites`.
   - Migration 9: `users.email` and `person_invites`.
-
-## 0.10.0
-
 - Tasks can be pinned, and have tags, subtasks (steps) and assignees. A note may be 60,000 characters long.
   On the socket these merge like the other fields, so older builds wipe nothing. In the API and MCP they can be
   filtered by.

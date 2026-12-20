@@ -402,30 +402,110 @@ async fn a_cloud_account_sees_nothing_of_another() {
     assert!(kept >= 2);
 }
 
-/// The same script on a self-hosted hub: the devices of two people share one mesh, as before.
+/// The same script on a self-hosted hub: the devices of two people are apart there too.
 #[tokio::test]
-async fn a_self_hosted_hub_still_shares_its_mesh() {
+async fn a_self_hosted_hub_keeps_each_persons_devices_apart() {
     let hub = TestHub::start(None).await;
     let world = world(&hub).await;
     let client = hub.client();
     let (mut b1, welcome) = client.connect_ws(&world.b.tokens[0]).await;
-    assert!(welcome["devices"].to_string().contains(&world.a.devices[0]));
+    nothing_of(&world.a, &[welcome], "B's welcome");
+    let (mut a2, _) = client.connect_ws(&world.a.tokens[1]).await;
     let (mut a1, _) = client.connect_ws(&world.a.tokens[0]).await;
     act(&mut a1, &world.b.devices).await;
-    let got = b1.drain(800).await;
+    let heard = a2.drain(2500).await;
     for kind in ["event", "command", "media", "settings", "timer", "device"] {
-        assert!(got.iter().any(|message| message["t"] == kind), "B lacks {kind}");
+        assert!(
+            heard.iter().any(|message| message["t"] == kind),
+            "A's second device lacks {kind}"
+        );
     }
-    assert!(got.iter().any(|message| message.to_string().contains(SECRET)));
-    let renamed = client
-        .request(
-            "PATCH",
-            &format!("/v1/devices/{}", world.b.devices[1]),
-            Some(&world.a.tokens[0]),
-            Some(json!({"name": "renamed"}).to_string().into_bytes()),
-        )
-        .await;
+    let got = b1.drain(300).await;
+    for message in &got {
+        let kind = message["t"].as_str().unwrap_or_default();
+        assert!(
+            !["event", "command", "media", "settings", "timer", "focus_log"].contains(&kind),
+            "B got {message}"
+        );
+        for id in &world.a.devices {
+            assert!(!message.to_string().contains(id.as_str()), "B got {message}");
+        }
+    }
+    let (_ws, welcome) = client.connect_ws(&world.b.tokens[1]).await;
+    nothing_of(&world.a, &[welcome], "B's later welcome");
+    // The hub's owners still manage every device of it, and see whose each is.
+    let listed = client.get("/v1/devices", Some(&world.a.tokens[0])).await.json();
+    let other = listed["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|device| device["id"] == world.b.devices[1].as_str())
+        .unwrap();
+    assert_eq!(other["person_id"], world.b.person.as_str());
+    let path = format!("/v1/devices/{}", world.b.devices[1]);
+    let name = Some(json!({"name": "renamed"}).to_string().into_bytes());
+    let renamed = client.request("PATCH", &path, Some(&world.a.tokens[0]), name).await;
     assert_eq!(renamed.status, 200);
+    let removed = client.request("DELETE", &path, Some(&world.a.tokens[0]), None).await;
+    assert_eq!(removed.status, 200);
+    assert_eq!(client.get("/v1/devices", Some(&world.b.tokens[1])).await.status, 401);
+}
+
+#[tokio::test]
+async fn a_member_of_a_self_hosted_hub_neither_hears_nor_commands_its_owner() {
+    let hub = TestHub::start(None).await;
+    let client = hub.client();
+    let owner = common::account(&hub, "a@example.test");
+    let member = common::account(&hub, "b@example.test");
+    let (phone, phone_id) = common::device_for(&hub, &owner, "a-phone", "phone", "owner");
+    let (pc, _) = common::device_for(&hub, &member, "b-pc", "windows", "member");
+    let (mut phone, _) = client.connect_ws(&phone).await;
+    let (mut ws, welcome) = client.connect_ws(&pc).await;
+    assert_eq!(welcome["devices"].as_array().unwrap().len(), 1);
+    phone
+        .send(json!({"t": "event", "kind": "note", "data": {"app": "Bank", "title": "Code", "text": "123456"}}))
+        .await;
+    for (to, name) in [
+        (phone_id.as_str(), "reply"),
+        (&phone_id, "lock"),
+        ("all", "volume"),
+        ("phones", "find"),
+    ] {
+        ws.send(json!({"t": "command", "to": to, "name": name, "args": {"key": "k", "text": "hi"}}))
+            .await;
+    }
+    assert!(!ws.drain(400).await.iter().any(|message| message["t"] == "event"));
+    assert!(!phone.drain(400).await.iter().any(|message| message["t"] == "command"));
+    let listed = client.get("/v1/devices", Some(&pc)).await.json();
+    assert_eq!(listed["devices"].as_array().unwrap().len(), 1);
+}
+
+/// A hub from before: its one mesh's state goes to the first person, the others keep only the settings. Once.
+#[tokio::test]
+async fn a_shared_mesh_is_split_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sync.db");
+    let (first, second) = {
+        let store = ondaero_hub::store::Store::open(&path).unwrap();
+        let first = store.first_user().unwrap();
+        let second = ondaero_hub::tasks::add_user(store.connection(), "Second").unwrap().0;
+        store.put("settings", &json!({"battery_low": 7})).unwrap();
+        store.put("focus_log", &json!([{"end_ms": 1, "minutes": 25}])).unwrap();
+        (first, second)
+    };
+    let hub = TestHub::start_in(dir, None).await;
+    let client = hub.client();
+    let (one, _) = common::device_for(&hub, &first, "one", "windows", "owner");
+    let (two, _) = common::device_for(&hub, &second, "two", "windows", "member");
+    let (_a, a) = client.connect_ws(&one).await;
+    let (_b, b) = client.connect_ws(&two).await;
+    assert_eq!(a["settings"]["battery_low"], 7);
+    assert_eq!(b["settings"]["battery_low"], 7);
+    assert_eq!(a["focus_log"].as_array().unwrap().len(), 1);
+    assert_eq!(b["focus_log"], json!([]));
+    let st = hub.hub.lock();
+    assert_eq!(st.store.get("mesh_split").unwrap(), true);
+    assert_eq!(st.store.get("settings").unwrap()["battery_low"], 7);
 }
 
 // 4: the cloud listener
@@ -1211,20 +1291,17 @@ async fn files_are_their_account_s_and_storage_is_counted_per_account() {
 }
 
 #[tokio::test]
-async fn a_self_hosted_hub_still_shares_its_files() {
+async fn a_self_hosted_hub_keeps_files_to_their_person() {
     let hub = TestHub::start(None).await;
     let world = world(&hub).await;
     let client = hub.client();
     let sent = put(&client, "/v1/files?name=a.txt", &world.a.tokens[0], 500).await;
     let id = sent.json()["id"].as_str().unwrap().to_string();
-    assert_eq!(
-        client
-            .get(&format!("/v1/files/{id}"), Some(&world.b.tokens[0]))
-            .await
-            .status,
-        200
-    );
-    assert!(!hub.path().join("files").join(format!("{id}.owner")).exists());
+    for (token, status) in [(&world.a.tokens[1], 200), (&world.b.tokens[0], 404)] {
+        let got = client.get(&format!("/v1/files/{id}"), Some(token)).await;
+        assert_eq!(got.status, status);
+    }
+    assert!(hub.path().join("files").join(format!("{id}.owner")).exists());
 }
 
 // 10: no MCP or OAuth on a cloud hub
@@ -1724,7 +1801,7 @@ enum Case {
     SelfHost,
 }
 
-const CASES: [(&str, Case); 48] = [
+const CASES: [(&str, Case); 49] = [
     ("/healthz", Case::Open),
     ("/v1/info", Case::Open),
     ("/v1/guest", Case::Open),
@@ -1789,6 +1866,10 @@ const CASES: [(&str, Case); 48] = [
     (
         "/v1/account/delete",
         Case::Test("an_account_exports_and_deletes_itself"),
+    ),
+    (
+        "/v1/email-undo",
+        Case::Test("the_old_mailbox_hears_of_an_email_change_and_takes_the_account_back"),
     ),
     ("/v1/register", Case::SelfHost),
     ("/v1/setup", Case::SelfHost),
@@ -2554,4 +2635,138 @@ async fn pc_qr_requires_phone_consent_and_separate_single_use_pc_secret() {
             assert_eq!(reply.status, 404);
         }
     }
+}
+
+// The e-mail of an account changes: its old mailbox hears of it, and may take the account back
+
+/// Changes the e-mail of `token`'s account to `to`, with the code from `inbox`.
+async fn change_email(client: &common::Client, inbox: &common::Inbox, token: &str, to: &str) -> u16 {
+    let patch = |body: Value| client.request("PATCH", "/api/v1/me", Some(token), Some(body.to_string().into_bytes()));
+    assert_eq!(patch(json!({"email": to})).await.status, 200);
+    let mail = inbox.lock().unwrap().last().unwrap().clone();
+    assert_eq!(mail.0, to);
+    patch(json!({"email_code": common::digits_in(&mail.2)})).await.status
+}
+
+/// The path of the link in the last mail to `to`.
+fn undo_link(inbox: &common::Inbox, to: &str) -> String {
+    let inbox = inbox.lock().unwrap();
+    let mail = inbox
+        .iter()
+        .rev()
+        .find(|mail| mail.0 == to && mail.2.contains("/v1/email-undo?"));
+    let text = &mail.expect("the old mailbox is told").2;
+    let link = text
+        .split_whitespace()
+        .find(|word| word.contains("/v1/email-undo?"))
+        .unwrap();
+    link.strip_prefix(common::CLOUD_URL).unwrap().to_string()
+}
+
+#[tokio::test]
+async fn the_old_mailbox_hears_of_an_email_change_and_takes_the_account_back() {
+    let hub = TestHub::start_cloud().await;
+    let inbox = common::mail_on(&hub);
+    let client = hub.client();
+    let signed = common::email_signin(&hub, &inbox, "old@example.test", json!({}))
+        .await
+        .json();
+    let token = signed["token"].as_str().unwrap().to_string();
+    let person = signed["person_id"].as_str().unwrap().to_string();
+    let body = json!({"name": "x", "scopes": ["tasks:read", "tasks:write"]});
+    let api = client.post("/api/v1/tokens", Some(&token), body).await.json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (mut ws, _) = client.connect_ws(&token).await;
+
+    // Twice, as someone covering their tracks would.
+    assert_eq!(change_email(&client, &inbox, &token, "evil@example.test").await, 200);
+    let first = undo_link(&inbox, "old@example.test");
+    assert_eq!(change_email(&client, &inbox, &token, "evil2@example.test").await, 200);
+    let told = inbox
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|mail| mail.0 == "old@example.test")
+        .count();
+    assert!(told >= 1);
+    let mails = format!(
+        "{:?}",
+        inbox
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.0 == "old@example.test")
+            .collect::<Vec<_>>()
+    );
+    assert!(!mails.contains("evil"), "the old mailbox is not told the new address");
+
+    // The code that deletes the account goes to the first mailbox, not to the new one.
+    inbox.lock().unwrap().clear();
+    let asked = client.post("/v1/account/delete-code", Some(&token), json!({})).await;
+    assert_eq!(asked.status, 200);
+    let to: Vec<String> = inbox.lock().unwrap().iter().map(|mail| mail.0.clone()).collect();
+    assert_eq!(to, ["old@example.test"]);
+
+    // Opening the link changes nothing (mail filters do it); wrong links are all alike.
+    let page = client.get(&first, None).await;
+    assert_eq!(page.status, 200);
+    assert_eq!(
+        client.get("/api/v1/me", Some(&token)).await.json()["user"]["email"],
+        "evil2@example.test"
+    );
+    for wrong in [format!("{person}.nope"), "nobody.nope".into(), String::new()] {
+        let path = format!("/v1/email-undo?t={wrong}");
+        assert_eq!(client.get(&path, None).await.status, 404);
+        assert_eq!(client.request("POST", &path, None, None).await.status, 404);
+    }
+
+    // The first mailbox takes it back, over both changes: everyone is out.
+    assert_eq!(client.request("POST", &first, None, None).await.status, 200);
+    ws.drain(500).await;
+    for gone in [&token, &api] {
+        assert_eq!(client.get("/api/v1/me", Some(gone)).await.status, 401);
+    }
+    assert!(hub.hub.lock().devices.is_empty());
+    assert_eq!(client.request("POST", &first, None, None).await.status, 404);
+
+    // It signs in with a code as ever, to the same account; the other address has none.
+    let again = common::email_signin(&hub, &inbox, "old@example.test", json!({}))
+        .await
+        .json();
+    assert_eq!(again["person_id"], person.as_str());
+    let other = common::email_signin(&hub, &inbox, "evil2@example.test", json!({}))
+        .await
+        .json();
+    assert_ne!(other["person_id"], person.as_str());
+}
+
+#[tokio::test]
+async fn an_undo_link_runs_out_and_never_takes_anothers_address() {
+    let hub = TestHub::start_cloud().await;
+    let inbox = common::mail_on(&hub);
+    let client = hub.client();
+    let signed = common::email_signin(&hub, &inbox, "old@example.test", json!({}))
+        .await
+        .json();
+    let token = signed["token"].as_str().unwrap().to_string();
+    assert_eq!(change_email(&client, &inbox, &token, "new@example.test").await, 200);
+    let link = undo_link(&inbox, "old@example.test");
+    // The old address got an account of its own since.
+    let other = common::email_signin(&hub, &inbox, "old@example.test", json!({}))
+        .await
+        .json();
+    assert_ne!(other["person_id"], signed["person_id"]);
+    assert_eq!(client.request("POST", &link, None, None).await.status, 409);
+    assert_eq!(
+        client.get("/api/v1/me", Some(&token)).await.json()["user"]["email"],
+        "new@example.test"
+    );
+    // Seven days later.
+    let aged =
+        "UPDATE person_state SET value = replace(value, '\"until_ms\": 1', '\"until_ms\": 0') WHERE key = 'email_undo'";
+    assert_eq!(hub.hub.lock().store.connection().execute(aged, []).unwrap(), 1);
+    assert_eq!(client.get(&link, None).await.status, 404);
+    assert_eq!(client.request("POST", &link, None, None).await.status, 404);
 }

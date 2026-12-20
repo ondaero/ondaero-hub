@@ -103,6 +103,7 @@ async fn connected(hub: Arc<Hub>, device_id: String, host: Option<String>, socke
         let (kind, owner) = (device.kind.clone(), device.is_owner());
         let user = device.user_id.clone();
         let mesh = hub.mesh_of(device);
+        let managed = hub.managed_by(&device.user_id);
         let team = crate::hub::logged(tasks::team_of(st.store.connection(), &user).map_err(crate::hub::db_error));
         st.sockets
             .entry(device_id.clone())
@@ -154,7 +155,7 @@ async fn connected(hub: Arc<Hub>, device_id: String, host: Option<String>, socke
         if owner {
             let now = Instant::now();
             for pending in st.joins.values() {
-                if pending.status == Status::Pending && pending.until > now && pending.mesh == mesh {
+                if pending.status == Status::Pending && pending.until > now && pending.mesh == managed {
                     let _ = peer.send(Outgoing::Text(py::dumps(&hub.join_request(&st, pending), true)));
                 }
             }

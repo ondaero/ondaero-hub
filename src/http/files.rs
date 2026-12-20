@@ -148,14 +148,12 @@ async fn file_put(State(hub): State<AppState>, request: Request) -> Answer {
     tokio::fs::write(&named, name.as_bytes())
         .await
         .map_err(|_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR))?;
-    if hub.is_cloud() {
-        // Whose it is: only that account's devices fetch it.
-        let mut owner = path.into_os_string();
-        owner.push(".owner");
-        tokio::fs::write(&owner, device.user_id.as_bytes())
-            .await
-            .map_err(|_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR))?;
-    }
+    // Whose it is: only that person's devices fetch it.
+    let mut owner = path.into_os_string();
+    owner.push(".owner");
+    tokio::fs::write(&owner, device.user_id.as_bytes())
+        .await
+        .map_err(|_| Failure::status(StatusCode::INTERNAL_SERVER_ERROR))?;
     Ok(json(&json!({"id": file_id, "name": name, "size": size})))
 }
 
@@ -191,8 +189,8 @@ async fn file_get(
     if !path.is_file() {
         return Err(Failure::status(StatusCode::NOT_FOUND));
     }
-    if hub.is_cloud() && read(&path.with_file_name(format!("{file_id}.owner"))) != device.user_id {
-        // Another account's file is not known here.
+    if read(&path.with_file_name(format!("{file_id}.owner"))) != device.user_id {
+        // Another person's file is not known here (nor one of nobody's, sent before files had owners: they last a day).
         return Err(Failure::status(StatusCode::NOT_FOUND));
     }
     let name = read(&path.with_file_name(format!("{file_id}.name")));
@@ -237,7 +235,7 @@ async fn app_apk(State(hub): State<AppState>, headers: HeaderMap, uri: Uri) -> A
     Ok(response)
 }
 
-/// The bytes of the files `person` sent that are still kept (a cloud hub's `<id>.owner` names whose each is).
+/// The bytes of the files `person` sent that are still kept (`<id>.owner` names whose each is).
 pub fn owned_bytes(folder: &Path, person: &str) -> u64 {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return 0;
