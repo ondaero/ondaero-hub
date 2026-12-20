@@ -249,6 +249,14 @@ async fn full(path: &Path) -> Vec<String> {
             params![],
         ),
         (
+            "INSERT INTO member_task_rank (person_id, task_id, rank) VALUES (?, ?, 'U')",
+            params![anna, last],
+        ),
+        (
+            "INSERT INTO member_view_sort (person_id, view, sort) VALUES (?, 'my_day', 'manual')",
+            params![anna],
+        ),
+        (
             "INSERT INTO task_reports (id, task_id, outcome, summary, created_by, created_ms) \
              VALUES ('r', ?, 'passed', 'x', ?, 1)",
             params![last, anna],
