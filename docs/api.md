@@ -96,8 +96,9 @@ with, then English. Send the same `lang` to `/v1/email-signin`: it is kept with 
 e-mail to it (a new sign-in, a code to change the e-mail or delete the account, an invitation it sends) is in it.
 
 202 `{"status": "accepted"}`: a code is mailed if one may be (not more than three an hour and ten a day to one
-address: past that the answer is the same and nothing is sent). Errors: 404 `no_account`, 409 `account_exists`,
-403 `signup_closed`, 429 `rate_limited` (ten asks an hour from one client), 503 `mail_busy`.
+address). Errors: 404 `no_account`, 409 `account_exists`, 403 `signup_closed`, 429 `rate_limited` (past that, or
+after ten asks an hour from one client: no code is mailed; `error.retry_after` and the `Retry-After` header say in
+how many seconds to ask again), 503 `mail_busy`.
 
 `POST /v1/email-signin`
 

@@ -670,10 +670,14 @@ async fn email_code(
 ) -> Answer {
     let data = body(&bytes)?;
     let asked = request_lang(&data, &headers);
-    if !hub.lock().email_ips.take(&address) {
+    let asked_too_often = {
+        let mut st = hub.lock();
+        (!st.email_ips.take(&address)).then(|| st.email_ips.wait(&address))
+    };
+    if let Some(seconds) = asked_too_often {
         let text = "too many codes asked for, wait an hour";
         return Err(if hub.is_cloud() {
-            Failure::coded(StatusCode::TOO_MANY_REQUESTS, "rate_limited", text)
+            Failure::limited(text, seconds)
         } else {
             Failure::new(StatusCode::TOO_MANY_REQUESTS, text)
         });
@@ -1027,7 +1031,8 @@ fn accepted() -> Answer {
 
 /// A cloud hub's `/v1/email-code`, once the client's limit passed: a six-digit code to any address, worded for
 /// signing in if it has an account and for making one otherwise (only while sign-up is open). The answer is the
-/// same whatever the address: 202, or 503 for everyone while the hub sent its hourly most.
+/// same whatever the address: 202, 429 once it was mailed its most codes, or 503 for everyone while the hub sent its
+/// hourly most.
 async fn cloud_email_code(hub: &AppState, email: &str, intent: Intent, asked: Option<Lang>) -> Answer {
     let Some(cloud) = hub.cloud() else {
         return accepted();
@@ -1046,9 +1051,17 @@ async fn cloud_email_code(hub: &AppState, email: &str, intent: Intent, asked: Op
     }
     {
         let mut st = hub.lock();
-        if !st.email_codes.take(email) || !st.mailed.per_address_day.take(email) {
-            return accepted();
+        // Said, not passed over in silence: a person would wait for a letter that never comes. The same for every
+        // address, so it does not tell which have an account.
+        let seconds = st.email_codes.wait(email).max(st.mailed.per_address_day.wait(email));
+        if seconds > 0 {
+            return Err(Failure::limited(
+                "too many codes mailed to this address, wait a while",
+                seconds,
+            ));
         }
+        st.email_codes.take(email);
+        st.mailed.per_address_day.take(email);
     }
     if let Some(person) = &person
         && crate::hub::logged(tasks::disabled(&mut db, person).await.map_err(crate::hub::db_error))
@@ -1170,12 +1183,9 @@ async fn email_signin(
         return Err(Failure::status(StatusCode::NOT_FOUND));
     };
     let data = body(&bytes)?;
-    if hub.lock().mailed.wrong.full(&address) {
-        return Err(Failure::coded(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "too many wrong codes, wait a few minutes",
-        ));
+    let seconds = hub.lock().mailed.wrong.wait(&address);
+    if seconds > 0 {
+        return Err(Failure::limited("too many wrong codes, wait a few minutes", seconds));
     }
     let wrong = |failure: Failure| {
         hub.lock().mailed.wrong.take(&address);
@@ -1423,12 +1433,9 @@ async fn invite_given(
     address: &str,
     data: &crate::py::Object,
 ) -> Result<tasks::MailedInvite, Failure> {
-    if hub.lock().mailed.wrong.full(address) {
-        return Err(Failure::coded(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "too many wrong codes, wait a few minutes",
-        ));
+    let seconds = hub.lock().mailed.wrong.wait(address);
+    if seconds > 0 {
+        return Err(Failure::limited("too many wrong codes, wait a few minutes", seconds));
     }
     match tasks::mailed_invite(db, &py::text_of(data, "code", "")).await {
         Ok(invite) => Ok(invite),

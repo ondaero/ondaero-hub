@@ -1062,10 +1062,19 @@ async fn codes_are_limited_per_address_per_client_and_for_the_hub() {
                 .status
         }
     };
-    // Three an hour for one address: then 202 with nothing sent.
-    for _ in 0..4 {
+    // Three an hour for one address: then nothing is sent, and the answer says so and for how long.
+    for _ in 0..3 {
         assert_eq!(ask("same@example.test").await, 202);
     }
+    let refused = client
+        .post("/v1/email-code", None, json!({"email": "same@example.test"}))
+        .await;
+    assert_eq!(refused.status, 429);
+    let error = &refused.json()["error"];
+    assert_eq!(error["code"], "rate_limited");
+    let seconds = error["retry_after"].as_u64().unwrap();
+    assert!((3500..=3600).contains(&seconds), "{seconds}");
+    assert_eq!(refused.headers["retry-after"], seconds.to_string().as_str());
     assert_eq!(inbox.lock().unwrap().len(), 3);
     // A new code replaces the one before.
     let codes: Vec<String> = inbox

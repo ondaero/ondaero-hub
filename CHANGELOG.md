@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Cloud hubs: `POST /v1/email-code` answers 429 `rate_limited` once an address was mailed its three codes an hour or
+  ten a day. It answered 202 and sent nothing, so people waited for a letter that never came. This 429, the one for a
+  client that asks too often and the one for too many wrong codes say in how many seconds to try again (`retry_after`,
+  `Retry-After`).
+
+- **Privacy:** assistants and API tokens no longer see what private calendar events are about, only that the time is
+  taken; they cannot find them by text, change or delete them. Migration 25 has every calendar read again; until then
+  its events count as private.
+
 - Cloud hubs: an optional sign-in for app store reviewers, one address with a lasting code (`ONDAERO_HUB_REVIEW_EMAIL`,
   `ONDAERO_HUB_REVIEW_CODE`). Off by default; it opens only an account of its own.
 
