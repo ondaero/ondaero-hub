@@ -133,11 +133,9 @@ fn transition(hub: &Hub, st: &State, d: &Device, m: &Object, mut route: Value) -
                 .flatten()
                 .take(32)
                 .filter_map(Value::as_str)
-                .filter(|id| st.devices.get(*id).is_some_and(|p| allowed(p, &d.user_id)))
+                .filter(|id| st.devices.get(id).is_some_and(|p| allowed(p, &d.user_id)))
                 .collect();
-            let Some(s) = m.get("state").filter(|v| v.is_object()) else {
-                return None;
-            };
+            let s = m.get("state").filter(|v| v.is_object())?;
             let bounded = |name: &str, limit| s[name].as_str().unwrap_or("").chars().take(limit).collect::<String>();
             let state = json!({"title":bounded("title",100),"key":bounded("key",100),
                 "phase":bounded("phase",16),"at":s["at"].as_i64().unwrap_or(0),
@@ -170,18 +168,13 @@ fn transition(hub: &Hub, st: &State, d: &Device, m: &Object, mut route: Value) -
         }
         _ => return None,
     };
-    let Some(nonce) = m
+    let nonce = m
         .get("id")
         .and_then(Value::as_str)
-        .filter(|v| !v.is_empty() && v.len() <= 64)
-    else {
-        return None;
-    };
+        .filter(|v| !v.is_empty() && v.len() <= 64)?;
     let id = format!("{}:{nonce}", d.id);
     let event = json!({"t":"routine_event","from":d.id,"at":now,"id":id,"op":op,"key":target});
-    let Some(events) = route["events"].as_array_mut() else {
-        return None;
-    };
+    let events = route["events"].as_array_mut()?;
     events.retain(|e| fresh(e, now));
     if events.len() >= 32 || events.iter().any(|e| e["id"] == id) {
         return None;

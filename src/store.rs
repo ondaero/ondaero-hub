@@ -1220,7 +1220,7 @@ async fn planning_columns(db: &mut Db) -> Result<()> {
     .await
 }
 
-/// Migration 22: where a task was put by hand; none until someone moves it.
+/// Migration 24: where a task was put by hand; none until someone moves it.
 async fn order_columns(db: &mut Db) -> Result<()> {
     add_columns(db, &[("tasks", "rank TEXT")]).await
 }
