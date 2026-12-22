@@ -1,5 +1,8 @@
 # Deployment
 
+> The cloud's part of this page needs `main`: PostgreSQL is not in a release yet. With 0.10.1 a cloud hub runs on SQLite
+> ([cloud.md](cloud.md)).
+
 CI (`deploy` in `.github/workflows/ci.yml`) starts the cloud's Compose file, checks the database roles, restores a
 backup and stops the database. Not tried there: a real name with its certificate, mail, and a server under load.
 
