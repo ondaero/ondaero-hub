@@ -1,6 +1,7 @@
 # Database
 
-SQLite for a self-hosted hub, PostgreSQL 17 for the cloud. Schema version 17 on both.
+SQLite for a self-hosted hub, PostgreSQL 17 for the cloud. The schema has the same version on both:
+22 in `main`. The latest release, 0.10.1, has only SQLite, schema 13.
 
 ## Tables
 

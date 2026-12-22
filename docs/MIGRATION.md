@@ -1,5 +1,7 @@
 # From SQLite to PostgreSQL
 
+> This needs `main`: `import-sqlite` and `export-sqlite` are not in a release yet (the latest is 0.10.1).
+
 People and devices notice nothing: ids, token hashes and the order of everything stay, so nobody signs in or joins
 again. The SQLite file is only read and is never deleted.
 
