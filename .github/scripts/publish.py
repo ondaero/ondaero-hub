@@ -4,7 +4,9 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+import time
 import tomllib
 
 from layout import INDEX, read, check, validate
@@ -13,6 +15,15 @@ REPOS = ("docker.io/jokertrup/ondaero-hub", "ghcr.io/ondaero/ondaero-hub")
 ISSUER = "https://token.actions.githubusercontent.com"
 IDENTITY = (r"^https://github\.com/ondaero/ondaero-hub/\.github/workflows/"
             r"docker-publish\.yml@refs/(heads/main|tags/v?[0-9][0-9A-Za-z.-]*)$")
+# Docker Hub lists a new signature a few seconds after accepting it. One index in one
+# registry gets this long, for both checks together, before the publication fails.
+VISIBLE_SECONDS = 120
+PAUSES = (2, 4, 8, 15)
+# What cosign 3.1.7 says when the registry lists no signature, no attestation, or only the
+# other one of the two. Matched as a whole: a wrong identity also starts with
+# "no matching attestations:", but a reason follows.
+NOT_VISIBLE = re.compile(r"no signatures found|no matching attestations:|"
+                         r"none of the attestations matched the predicate type: \S+, found: \S+")
 
 
 def plan(version, sha, tag, prerelease):
@@ -28,8 +39,11 @@ def plan(version, sha, tag, prerelease):
     return fixed, [f"{major}.{minor}", major, "latest"]
 
 
-def command(*args, stdout=None):
-    subprocess.run(args, check=True, stdout=stdout)
+def command(*args, stdout=None, stderr=None, timeout=None):
+    result = subprocess.run(args, stdout=stdout, stderr=stderr, timeout=timeout, text=True)
+    if result.stderr:
+        print(result.stderr, end="", file=sys.stderr, flush=True)
+    result.check_returncode()
 
 
 def lookup(ref):
@@ -48,12 +62,45 @@ def fetch(ref):
     return json.loads(data)
 
 
+def not_visible(stderr):
+    """The error text if cosign found nothing to verify yet, None for any other failure."""
+    found = re.search(r"^Error: (.*?)(?=^error during command execution: |\Z)", stderr or "",
+                      re.MULTILINE | re.DOTALL)
+    text = found[1].strip() if found else ""
+    return text if NOT_VISIBLE.fullmatch(text) else None
+
+
+def wait_verified(deadline, *args, stdout=None):
+    """Return only after cosign itself succeeds. Wait for a missing signature, nothing else."""
+    attempt, reason = 0, "no answer yet"
+    while True:
+        attempt += 1
+        try:
+            command(*args, stdout=stdout, stderr=subprocess.PIPE,
+                    timeout=max(1, deadline - time.monotonic()))
+            return
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"cosign did not finish within the {VISIBLE_SECONDS} s limit, "
+                               f"{attempt} attempts, before that: {reason}") from None
+        except subprocess.CalledProcessError as error:
+            reason = not_visible(error.stderr)
+            if reason is None:
+                raise
+        pause = PAUSES[min(attempt, len(PAUSES)) - 1]
+        if time.monotonic() + pause >= deadline:
+            raise RuntimeError(f"not visible within the {VISIBLE_SECONDS} s limit, "
+                               f"{attempt} attempts: {reason}")
+        print(f"Attempt {attempt}: not visible yet ({reason}), next in {pause} s", flush=True)
+        time.sleep(pause)
+
+
 def verify(ref, sha):
     policy = ["--certificate-identity-regexp", IDENTITY, "--certificate-oidc-issuer", ISSUER,
               "--certificate-github-workflow-sha", sha, ref]
-    command("cosign", "verify", *policy)
-    command("cosign", "verify-attestation", "--type", "cyclonedx", *policy,
-            stdout=subprocess.DEVNULL)
+    deadline = time.monotonic() + VISIBLE_SECONDS
+    wait_verified(deadline, "cosign", "verify", *policy)
+    wait_verified(deadline, "cosign", "verify-attestation", "--type", "cyclonedx", *policy,
+                  stdout=subprocess.DEVNULL)
 
 
 def inspect(root, expected, version, sha):
