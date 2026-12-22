@@ -567,6 +567,13 @@ pub async fn members(db: &mut Db, space: &str) -> Result<Vec<String>> {
     Ok(db.query_map(query, [space], |row| row.get(0)).await?)
 }
 
+/// Everyone who sees something of a space: its members, and the guests of its boards.
+pub async fn space_people(db: &mut Db, space: &str) -> Result<Vec<String>> {
+    let query = "SELECT user_id FROM space_members WHERE space_id = ?1 \
+         UNION SELECT a.user_id FROM list_access a JOIN lists l ON l.id = a.list_id WHERE l.space_id = ?1";
+    Ok(db.query_map(query, [space], |row| row.get(0)).await?)
+}
+
 // People
 
 pub async fn user_name(db: &mut Db, user: &str) -> Result<Option<String>> {
@@ -692,10 +699,22 @@ pub async fn team_of(db: &mut Db, actor: &Actor) -> Result<Value> {
             .filter(|(board, _)| seen.as_ref().is_none_or(|seen| seen.contains(board)))
             .map(|(_, member)| member),
     );
+    // What AI may do in each, for the assistant built into the person's own apps: an integration is kept to it here.
+    let ai = match crate::agents::is_integration(&actor.eyes) {
+        true => std::collections::HashMap::new(),
+        false => crate::agents::ai_access(db, user).await?,
+    };
+    let space_wire = |(id, name, role): &(String, String, Role)| {
+        let mut wire = json!({"id": id, "name": name, "role": role.name()});
+        if let Some(access) = ai.get(id) {
+            wire["ai"] = json!(access);
+        }
+        wire
+    };
     Ok(json!({
         "board_invites":true,
         "me": me_wire(db, user).await?,
-        "spaces": spaces.iter().map(|(id, name, role)| json!({"id": id, "name": name, "role": role.name()}))
+        "spaces": spaces.iter().map(space_wire)
             .collect::<Vec<_>>(),
         "members": members,
     }))

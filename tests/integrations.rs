@@ -724,6 +724,82 @@ async fn one_board_of_a_space_and_reading_only() {
     assert!(done.is_ok(), "{done:?}");
 }
 
+/// The assistant built into the apps keeps to a space's policy too: they are told it, and at once when it changes.
+#[tokio::test]
+async fn apps_are_told_what_ai_may_do_in_a_space() {
+    let hub = cloud().await;
+    let client = hub.client();
+    let (_, owner) = person(&hub, "a@example.test").await;
+    let (b, member) = person(&hub, "b@example.test").await;
+    let (c, guest) = person(&hub, "c@example.test").await;
+    let (home, board) = space(&client, &owner, "Work").await;
+    {
+        let mut db = hub.hub.db().await.unwrap();
+        db.execute(
+            "INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, 'editor')",
+            [&home, &b],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO board_access (id, list_id, user_id, invited_by, role, expires_ms, accepted) \
+             VALUES ('g1', ?, ?, ?, 'editor', 0, 1)",
+            [&board, &c, &b],
+        )
+        .await
+        .unwrap();
+    }
+    let ai = |message: &Value, space: &str| {
+        message["spaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|info| info["id"] == space)
+            .map(|info| info["ai"].clone())
+    };
+    let as_board = format!("board:{board}");
+    let (mut of_owner, welcome) = client.connect_ws(&owner).await;
+    assert_eq!(ai(&welcome, &home), Some(json!("write")));
+    let (mut of_member, _) = client.connect_ws(&member).await;
+    let (mut of_guest, welcome) = client.connect_ws(&guest).await;
+    assert_eq!(ai(&welcome, &as_board), Some(json!("write")));
+
+    // A member's own limit is told to their devices alone.
+    let path = format!("/api/v1/spaces/{home}/integrations");
+    ok(&client, "PUT", &path, &member, json!({"mine": "read"})).await;
+    let told = of_member.next_of("space").await;
+    assert_eq!(
+        (&told["space"]["id"], &told["space"]["ai"]),
+        (&json!(home), &json!("read"))
+    );
+
+    // The owner closes the space: everyone hears it, a guest for the board they see. The first word the owner's
+    // device hears is this one, not the member's limit.
+    ok(&client, "PUT", &path, &owner, json!({"policy": "off"})).await;
+    for (ws, id) in [
+        (&mut of_owner, &home),
+        (&mut of_member, &home),
+        (&mut of_guest, &as_board),
+    ] {
+        let told = ws.next_of("space").await;
+        assert_eq!(
+            (&told["space"]["id"], &told["space"]["ai"]),
+            (&json!(id), &json!("off"))
+        );
+        assert_eq!(told["op"], "put");
+    }
+    // Connecting anew, too; and their own space stays open.
+    let (_, welcome) = client.connect_ws(&member).await;
+    assert_eq!(ai(&welcome, &home), Some(json!("off")));
+    assert!(
+        welcome["spaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|info| info["ai"] == "write")
+    );
+}
+
 #[tokio::test]
 async fn what_is_taken_back_is_gone_with_the_next_request() {
     let hub = cloud().await;

@@ -125,6 +125,12 @@ async fn set_space(State(api): Shared, headers: HeaderMap, Path(space): Path<Str
     let access = agents::space_access(&mut db, &actor, &space)
         .await
         .map_err(fail(&api))?;
+    // Their apps' own assistant keeps to it too: everyone's for the space's policy, the caller's for their own limit.
+    let people = match args.contains_key("policy") {
+        true => tasks::space_people(&mut db, &space).await.map_err(fail(&api))?,
+        false => vec![actor.user_id.clone()],
+    };
+    api.hub.space_told(&mut db, &space, &people).await;
     Ok(reply(StatusCode::OK, &access))
 }
 

@@ -34,7 +34,8 @@ The least of all of these wins, and "no access" anywhere is final:
 
 It is checked on every request, so a change or a disconnect works at once, for tokens already given too. A space a
 connection may not see is not there for it: not in lists, search or statistics, and its ids answer as unknown ones.
-Ondaero's own apps are not affected, and closing a space to connections deletes nothing.
+Ondaero's own apps go on showing the space; the assistant built into them is told the same limit (`ai` in `spaces`)
+and keeps to it from the Windows version that knows it. Closing a space to connections deletes nothing.
 
 A connection cannot manage connections, policies, keys or the account. It can make 240 requests a minute
 and delete up to 30 tasks an hour across REST and MCP.

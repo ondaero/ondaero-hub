@@ -334,7 +334,7 @@ token from the header only.
 
 | `t` | Fields | When |
 |---|---|---|
-| `welcome` | `protocol`, `server: {name, version}`, `tls: {port, fingerprint}`, `you`, `server_ms`, `devices`, `timer`, `tasks`, `lists`, `media`, `settings`, `focus_log` | right after connecting (`tasks` and `lists`: those of this device's person). Also `me: {person_id, name, email}` (`email`: a string or `null`; a hub before it has no `email`), `spaces: [{id, name, role}]` (its role there) and `members: [{space_id, person_id, name, role}]`, and `team_capabilities` (see Team and assistant below) |
+| `welcome` | `protocol`, `server: {name, version}`, `tls: {port, fingerprint}`, `you`, `server_ms`, `devices`, `timer`, `tasks`, `lists`, `media`, `settings`, `focus_log` | right after connecting (`tasks` and `lists`: those of this device's person). Also `me: {person_id, name, email}` (`email`: a string or `null`; a hub before it has no `email`), `spaces: [{id, name, role, ai?}]` (its role there; `ai`: `off`, `read` or `write`, what AI may do there by the space's policy and the person's own limit: an assistant built into an app keeps to it, `off` meaning nothing of the space goes to a model; a hub before it has no `ai`; a change comes as `space` `put`) and `members: [{space_id, person_id, name, role}]`, and `team_capabilities` (see Team and assistant below) |
 | `device` | `device` | a device came, went, or changed |
 | `device_removed` | `id` | a device was removed |
 | `join_request`, `join_done` | see Joining | to owners |

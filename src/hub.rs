@@ -2561,6 +2561,28 @@ impl Hub {
         sent + self.send_users(&self.lock(), &guests, &scoped)
     }
 
+    /// Tells the devices of `people` a space as each of them has it (its `ai` may have changed).
+    pub async fn space_told(&self, db: &mut Db, space: &str, people: &[String]) {
+        for person in people {
+            let team = logged(
+                tasks::team_of(db, &tasks::Actor::person(person, true, ""))
+                    .await
+                    .map_err(db_error),
+            );
+            for info in team["spaces"].as_array().into_iter().flatten() {
+                // A guest has its boards as spaces of their own, under the same policy.
+                let id = info["id"].as_str().unwrap_or_default();
+                if id == space || id.starts_with("board:") {
+                    self.send_users(
+                        &self.lock(),
+                        std::slice::from_ref(person),
+                        &json!({"t": "space", "op": "put", "space": info}),
+                    );
+                }
+            }
+        }
+    }
+
     pub fn send_users(&self, st: &State, users: &[String], message: &Value) -> usize {
         let data = text(message);
         let mut count = 0;
