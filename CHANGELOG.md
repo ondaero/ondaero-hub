@@ -15,6 +15,9 @@
 
 - Ondaero devices can read website vote totals for accessible roadmap lists and rank suggestions in Web.
 
+- **Privacy:** assistants and API tokens no longer see what private calendar events are about, only that the time is
+  taken; they cannot find them by text, change or delete them. Migration 25 has every calendar read again; until then
+  its events count as private.
 - **Security, self-hosted hubs:** the devices of different people no longer see one another. Before, someone invited to
   the hub got the notes of everyone's devices and could send them commands (`reply`, `lock`). Commands, notes, presence,
   media, files, the timer and the shared settings now stay with their person. Hub owners still list, rename and remove

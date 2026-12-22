@@ -175,6 +175,7 @@ fn event(value: &Value, zone: &str) -> Option<Event> {
         mine: value["organizer"].is_null() || value["organizer"]["self"] == true,
         busy: !declined && value["transparency"] != "transparent",
         recurring: value["recurringEventId"].is_string(),
+        private: matches!(value["visibility"].as_str(), Some("private" | "confidential")),
     })
 }
 

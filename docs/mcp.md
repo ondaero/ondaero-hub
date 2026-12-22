@@ -114,6 +114,11 @@ the connection (`calendar`: `off` at first, `read`, `write`) and the calendar it
   the rest are `not_tried` (`complete: false`).
 - The hub keeps events from 60 days back to 400 days ahead, reads them every few minutes, and says in an answer which
   calendars are not up to date (`not_up_to_date`) and which days it covers.
+- Of an event marked private in the calendar (iCalendar `CLASS` other than `PUBLIC`, Google visibility private or
+  confidential) a connection gets only the time: `title` is `Busy`, `private` is true, and there is no description,
+  place, people or time zone. `query` does not find it, a connection cannot change or delete it, and one that takes no
+  time is not given at all. The person's own apps see everything. Google does not say of an event with the default
+  visibility that its whole calendar is private: such a calendar is closed to assistants in Ondaero (Settings, Calendars).
 - An invitation from someone else is only read. Of a repeating event only single occurrences are changed, not the series.
 
 ## Tools for shared work

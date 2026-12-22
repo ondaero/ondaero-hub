@@ -134,6 +134,7 @@ pub async fn range(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
     let query = text(args, "query")?.filter(|text| !text.trim().is_empty());
     let asked = Between {
         calendars: &ids,
+        whole: agents::id_of(actor).is_none(),
         when,
         days,
         query: query.as_deref().map(str::trim),
@@ -385,6 +386,7 @@ async fn overlaps(
     let ids: Vec<String> = calendars.iter().map(|calendar| calendar.id.clone()).collect();
     let asked = Between {
         calendars: &ids,
+        whole: calendars.iter().all(|calendar| calendar.whole),
         when: (draft.start_ms, draft.end_ms),
         days: (0, 0),
         query: None,
@@ -398,8 +400,13 @@ async fn overlaps(
         .take(OVERLAPS_MAX)
         .map(|kept| {
             let event = &kept.event;
-            let mut out = calendar::when(false, event.start_ms, event.end_ms, event.time_zone.as_deref(), clock);
-            out["title"] = json!(event.title);
+            let whole = calendars
+                .iter()
+                .any(|calendar| calendar.id == kept.calendar_id && calendar.whole);
+            let hidden = event.private && !whole;
+            let zone = event.time_zone.as_deref().filter(|_| !hidden);
+            let mut out = calendar::when(false, event.start_ms, event.end_ms, zone, clock);
+            out["title"] = json!(if hidden { calendar::BUSY } else { &event.title });
             out
         })
         .collect())
@@ -572,6 +579,11 @@ async fn known_event(db: &mut Db, calendars: &[Calendar], row: &Object, clock: &
     let calendar = of(calendars, &kept)?;
     writable(calendar)?;
     let event = &kept.event;
+    if event.private && !calendar.whole {
+        return Err(Error::Forbidden(
+            "this event is private: only the person sees and changes it, in their calendar".into(),
+        ));
+    }
     if !event.mine {
         return Err(Error::Forbidden(format!(
             "“{}” is an invitation from someone else: the person answers it in their calendar",
@@ -788,7 +800,8 @@ async fn make(api: &Api, actor: &Actor, step: &Step) -> Result<Value> {
 async fn made(api: &Api, actor: &Actor, calendar: &Calendar, kept: &Kept, state: &str) -> Result<Value> {
     let mut db = api.hub.db().await?;
     let clock = clock(api, &mut db, actor).await?;
-    Ok(json!({"title": kept.event.title, "state": state, "event": calendar::wire(kept, calendar, &clock, false)}))
+    let event = calendar::wire(kept, calendar, &clock, false);
+    Ok(json!({"title": event["title"], "state": state, "event": event}))
 }
 
 // The person's own app
@@ -872,6 +885,7 @@ pub async fn export(api: &Api, actor: &Actor) -> Result<Value> {
     let all = (i64::MIN / 2, i64::MAX / 2);
     let asked = Between {
         calendars: &ids,
+        whole: agents::id_of(actor).is_none(),
         when: all,
         days: all,
         query: None,

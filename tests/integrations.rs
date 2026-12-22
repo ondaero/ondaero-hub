@@ -1788,6 +1788,139 @@ async fn connected_calendars_are_read_where_the_person_is() {
 }
 
 #[tokio::test]
+async fn of_a_private_event_an_assistant_learns_only_the_time() {
+    let hub = cloud().await;
+    let c = hub.client();
+    let (_, device) = person(&hub, "quiet@example.test").await;
+    ok(&c, "PATCH", "/api/v1/me", &device, json!({"time_zone": "Europe/Kyiv"})).await;
+    let (address, dav) = providers::dav("app-pass").await;
+    let on = day(10);
+    let start = on.replace('-', "");
+    let secret = "SUMMARY:Doctor\r\nDESCRIPTION:Secret-note\r\nLOCATION:Secret-clinic\r\n\
+        ATTENDEE;CN=Secret-name:mailto:secret@private.test";
+    let timed = |from: &str, to: &str| {
+        format!("DTSTART;TZID=America/New_York:{start}T{from}\r\nDTEND;TZID=America/New_York:{start}T{to}")
+    };
+    put(
+        &dav,
+        "work",
+        "open",
+        &format!(
+            "SUMMARY:Open\r\n{}",
+            timed("020000", "030000").replace("America/New_York", "Europe/Berlin")
+        ),
+    );
+    put(
+        &dav,
+        "work",
+        "doctor",
+        &format!("{secret}\r\nCLASS:PRIVATE\r\n{}", timed("040000", "050000")),
+    );
+    put(
+        &dav,
+        "work",
+        "free",
+        &format!(
+            "{secret}\r\nCLASS:CONFIDENTIAL\r\nTRANSP:TRANSPARENT\r\n{}",
+            timed("060000", "070000")
+        ),
+    );
+    let connected = connect_dav(&c, &device, &address).await;
+    let account = connected["accounts"][0]["id"].as_str().unwrap().to_string();
+    let grants = json!({"write": true, "all_spaces": true, "calendar": "write"});
+    let (me, _, _) = connect(&c, &device, "Curious", grants).await;
+    let hides = |value: &Value| {
+        let text = value.to_string();
+        assert!(
+            !["Doctor", "ecret", "New_York"].iter().any(|word| text.contains(word)),
+            "{text}"
+        );
+    };
+
+    // The person sees all of it.
+    let path = format!("/api/v1/calendars/events?start_date={on}&end_date={on}");
+    let own = ok(&c, "GET", &path, &device, Value::Null).await;
+    let own = own["events"].as_array().unwrap();
+    assert_eq!(titles(own), ["Open", "Doctor", "Doctor"]);
+    assert_eq!((&own[0]["private"], &own[1]["private"]), (&json!(false), &json!(true)));
+    assert_eq!(own[1]["description"], "Secret-note");
+
+    // The assistant: the time that is taken. One that takes none is not there.
+    let found = events(&c, &me, &on, &on).await;
+    assert_eq!(titles(&found), ["Open", "Busy"]);
+    let taken = &found[1];
+    hides(taken);
+    assert!(taken["start"].as_str().unwrap().contains("T1"), "{taken}");
+    assert_eq!(
+        (&taken["private"], &taken["busy"], &taken["can_change"]),
+        (&json!(true), &json!(true), &json!(false))
+    );
+    let one = json!({"event_id": taken["event_id"], "include_emails": true});
+    hides(&tool(&c, &me, "get_calendar_event", one).await.unwrap());
+    let free = json!({"event_id": own[2]["event_id"]});
+    let error = tool(&c, &me, "get_calendar_event", free).await.unwrap_err();
+    assert_eq!(error["error"]["code"], "not_found");
+    for word in ["doctor", "secret", "busy"] {
+        let args = json!({"start_date": on, "end_date": on, "query": word});
+        let answer = tool(&c, &me, "get_events_for_date_range", args).await.unwrap();
+        assert_eq!(answer["events"], json!([]), "{word}");
+    }
+    // Over REST with a token it is the same.
+    let token = json!({"name": "script", "scopes": ["tasks:read"], "all_spaces": true, "calendar": "read"});
+    let token = ok(&c, "POST", "/api/v1/tokens", &device, token).await;
+    let answer = ok(&c, "GET", &path, token["token"].as_str().unwrap(), Value::Null).await;
+    assert_eq!(titles(answer["events"].as_array().unwrap()), ["Open", "Busy"]);
+    hides(&answer);
+
+    // It is not changed, and what refuses it does not name it.
+    for (name, extra) in [
+        ("update_calendar_events_preview", json!({"title": "X"})),
+        ("delete_calendar_events_preview", json!({})),
+    ] {
+        let mut event = json!({"event_id": taken["event_id"], "expected_version": taken["version"]});
+        for (key, value) in extra.as_object().unwrap() {
+            event[key] = value.clone();
+        }
+        let error = tool(&c, &me, name, json!({"events": [event]})).await.unwrap_err();
+        assert_eq!(error["error"]["code"], "forbidden", "{error}");
+        hides(&error);
+    }
+    // A preview says that the time is taken, not by what.
+    let (from, to) = (taken["start"].clone(), taken["end"].clone());
+    let new = json!({"events": [{"title": "Call", "start": from, "end": to, "request_id": "call",
+        "attendees": ["bob@example.test"], "send_invitations": true}]});
+    let shown = tool(&c, &me, "create_calendar_events", new).await.unwrap();
+    assert_eq!(shown["changes"][0]["overlaps"][0]["title"], "Busy", "{shown}");
+    hides(&shown);
+
+    // One it made itself and the person then made private: asked for again, it says no more than that.
+    let mine = json!({"events": [{"title": "Plan", "start": format!("{on}T20:00"), "end": format!("{on}T21:00"), "request_id": "plan"}]});
+    let made = tool(&c, &me, "create_calendar_events", mine.clone()).await.unwrap();
+    assert_eq!(made["events"][0]["event"]["title"], "Plan");
+    {
+        let mut dav = providers::held(&dav);
+        dav.version += 1;
+        let version = dav.version;
+        let entry = dav
+            .events
+            .values_mut()
+            .find(|(text, _)| text.contains("SUMMARY:Plan"))
+            .unwrap();
+        *entry = (
+            entry.0.replace("SUMMARY:Plan", "CLASS:PRIVATE\r\nSUMMARY:Doctor"),
+            version,
+        );
+    }
+    ondaero_hub::calendar::sync(&hub.hub, &account, false).await.unwrap();
+    let again = tool(&c, &me, "create_calendar_events", mine).await.unwrap();
+    assert_eq!(
+        (&again["events"][0]["state"], &again["events"][0]["title"]),
+        (&json!("exists"), &json!("Busy"))
+    );
+    hides(&again);
+}
+
+#[tokio::test]
 async fn events_are_made_once_changed_after_a_preview_and_nobody_is_invited_unasked() {
     let hub = cloud().await;
     let c = hub.client();
@@ -2075,6 +2208,18 @@ async fn google_is_connected_by_the_person_who_asked_and_feeds_are_only_read() {
     let done = tool(&c, &me, "confirm_preview", confirm).await.unwrap();
     assert_eq!(done["events"][0]["event"]["title"], "Loud", "{done}");
     assert_eq!(providers::held(&google).told, ["none", "all"]);
+    // Marked private there, it is only a time that is taken.
+    {
+        let mut google = providers::held(&google);
+        google.version += 1;
+        google
+            .events
+            .values_mut()
+            .for_each(|event| event["visibility"] = json!("private"));
+    }
+    ondaero_hub::calendar::sync(&hub.hub, &account, false).await.unwrap();
+    let hidden = events(&c, &me, &on, &on).await;
+    assert_eq!((titles(&hidden), &hidden[0]["private"]), (vec!["Busy"], &json!(true)));
     // Withdrawn at Google: the person is asked to sign in again, and what was read stays.
     providers::held(&google).withdrawn = true;
     {
