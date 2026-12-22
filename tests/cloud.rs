@@ -1953,6 +1953,48 @@ async fn the_operator_exports_and_deletes_an_account() {
 }
 
 #[tokio::test]
+async fn only_an_operator_sees_how_many_people_use_the_hub() {
+    let mut cloud = ondaero_hub::config::Cloud::new(common::CLOUD_URL);
+    cloud.operators = vec!["operator".into()];
+    let hub = TestHub::start_cloud_with(cloud).await;
+    let world = world(&hub).await;
+    let client = hub.client();
+    // Nobody named: not even an account's own device.
+    assert_eq!(client.get("/v1/usage", Some(&world.a.tokens[0])).await.status, 404);
+    assert_eq!(client.get("/v1/usage", None).await.status, 401);
+
+    // The operator, straight in the database, with one device; and someone who came without an e-mail long ago.
+    let long_ago = 1_000;
+    let mut db = hub.hub.db().await.unwrap();
+    db.execute(
+        "INSERT INTO users (id, name, email, created_ms) VALUES ('operator', 'O', 'o@example.test', ?)",
+        [long_ago],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO users (id, name, created_via, created_ms) VALUES ('guest', 'G', 'guest', ?)",
+        [long_ago],
+    )
+    .await
+    .unwrap();
+    drop(db);
+    let (token, _) = common::device_for(&hub, "operator", "PC", "windows", "owner").await;
+    // Two devices of one person are one person.
+    let _one = client.connect_ws(&world.a.tokens[0]).await;
+    let _two = client.connect_ws(&world.a.tokens[1]).await;
+    let _three = client.connect_ws(&world.b.tokens[0]).await;
+    let reply = client.get("/v1/usage", Some(&token)).await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(
+        reply.json(),
+        json!({"accounts": 4, "guests": 1, "new_week": 3, "online": 2, "day": 2, "week": 2, "month": 2})
+    );
+    // Numbers only.
+    assert!(!reply.text().contains("example.test") && !reply.text().contains(&world.a.person));
+}
+
+#[tokio::test]
 async fn a_self_hosted_hub_has_no_account_deletion_or_export() {
     let hub = TestHub::start(None).await;
     let world = world(&hub).await;
@@ -2059,7 +2101,7 @@ enum Case {
     SelfHost,
 }
 
-const CASES: [(&str, Case); 77] = [
+const CASES: [(&str, Case); 78] = [
     (
         "/mcp",
         Case::Test("a_cloud_hub_serves_mcp_to_api_tokens_and_oauth_clients"),
@@ -2096,6 +2138,10 @@ const CASES: [(&str, Case); 77] = [
     ("/api/v1/openapi.json", Case::Open),
     ("/v1/invites", Case::Own),
     ("/v1/devices", Case::Own),
+    (
+        "/v1/usage",
+        Case::Test("only_an_operator_sees_how_many_people_use_the_hub"),
+    ),
     (
         "/v1/routine",
         Case::Test("even_a_shared_board_does_not_share_a_routine"),

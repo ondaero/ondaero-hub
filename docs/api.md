@@ -196,6 +196,19 @@ wait an hour), `mail_failed` (the code could not be sent). Over the socket the s
 then `{"t": "profile", "email_code"}`, answered with `profile_result` (`"pending": "email"`, or `"error":
 "invalid" | "mail_rate_limit"`).
 
+#### How many people use the hub
+
+`GET /v1/usage` with a device's token, only for an account in `ONDAERO_HUB_OPERATORS`; 404 for anyone else and for API
+tokens 401. Numbers, never who:
+
+```json
+{"accounts": 9, "guests": 1, "new_week": 2, "online": 3, "day": 5, "week": 7, "month": 8}
+```
+
+`accounts` have an e-mail, `guests` do not. `online` is people with a connected device, `day`, `week` and `month` those
+seen in the last 24 hours, 7 and 30 days, each once however many devices they have. Only devices still signed in count:
+someone who signed out everywhere is in `accounts` alone. Disabled accounts and the app stores' reviewers are left out.
+
 #### Deleting the account
 
 1. `POST /v1/account/delete-code` with a device's token, body `{}` → 200 `{"sent": true, "expires_in": 600}`: a

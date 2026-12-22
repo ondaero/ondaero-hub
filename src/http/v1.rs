@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `/v1`: who the hub is, joining, and the devices.
 
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -17,7 +18,7 @@ use crate::hub::{JOIN_WAIT, Mesh};
 use crate::joining::{self, Coming, Grant, Invite, Join, Status};
 use crate::letter::{self, Lang};
 use crate::py;
-use crate::store::{Device, ROLES, digest};
+use crate::store::{Device, ROLES, digest, now_ms};
 use crate::tasks;
 
 /// `cloud`: a cloud hub's, without the setup token's `/v1/register` and without `/v1/setup`.
@@ -39,6 +40,7 @@ pub fn routes(cloud: bool) -> Router<AppState> {
             .route("/v1/invite-claim", post(invite_claim))
             .route("/v1/qr-signin", post(qr_signin))
             .route("/v1/guest", post(guest))
+            .route("/v1/usage", get(usage))
             .route("/v1/account/delete-code", post(account_delete_code))
             .route("/v1/account/delete", post(account_delete))
             .route("/v1/email-undo", get(email_undo_page).post(email_undo))
@@ -1661,6 +1663,69 @@ fn undo_page(status: StatusCode, title: &str, inner: &str, ru: bool) -> axum::re
         ("x-robots-tag", "noindex"),
     ];
     (status, headers, axum::response::Html(html)).into_response()
+}
+
+/// How many people use a cloud hub, for a device of one of its operators (`ONDAERO_HUB_OPERATORS`); for anyone else
+/// there is no such page. Numbers only: who they are is not said. A person counts once however many devices they have,
+/// as seen by the devices they are still signed in on.
+async fn usage(State(hub): State<AppState>, headers: HeaderMap) -> Answer {
+    const DAY: i64 = 24 * 3600 * 1000;
+    let device = authorized(&hub, &headers).await?;
+    if !hub
+        .cloud()
+        .is_some_and(|cloud| cloud.operators.contains(&device.user_id))
+    {
+        return Err(Failure::status(StatusCode::NOT_FOUND));
+    }
+    let mut db = hub.db().await?;
+    let people: Vec<(String, String, i64)> = db
+        .query_map(
+            // Whoever has no e-mail and did not come as a guest is the hub's own first entry, no one.
+            "SELECT id, COALESCE(email, ''), created_ms FROM users
+             WHERE disabled_ms IS NULL AND (email IS NOT NULL OR created_via = 'guest')",
+            (),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .await?;
+    // When each was last seen; a device that is connected is seen now, however long ago it came.
+    let now = now_ms();
+    let mut seen: HashMap<String, i64> = HashMap::new();
+    let mut online: HashSet<String> = HashSet::new();
+    {
+        let st = hub.lock();
+        for device in st.devices.values() {
+            let mut at = device.last_seen_ms;
+            if st.sockets.contains_key(&device.id) {
+                online.insert(device.user_id.clone());
+                at = now;
+            }
+            let last = seen.entry(device.user_id.clone()).or_default();
+            *last = at.max(*last);
+        }
+    }
+    let (mut accounts, mut guests, mut new_week) = (0, 0, 0);
+    let (mut now_here, mut day, mut week, mut month) = (0, 0, 0, 0);
+    for (id, email, created) in people {
+        // The app stores' reviewers are not people who use it.
+        if !email.is_empty() && hub.review(&email).is_some() {
+            continue;
+        }
+        if email.is_empty() {
+            guests += 1;
+        } else {
+            accounts += 1;
+        }
+        let last = seen.get(&id).copied().unwrap_or_default();
+        new_week += i32::from(created > now - 7 * DAY);
+        now_here += i32::from(online.contains(&id));
+        day += i32::from(last > now - DAY);
+        week += i32::from(last > now - 7 * DAY);
+        month += i32::from(last > now - 30 * DAY);
+    }
+    Ok(json(&json!({
+        "accounts": accounts, "guests": guests, "new_week": new_week,
+        "online": now_here, "day": day, "week": week, "month": month,
+    })))
 }
 
 /// A cloud account's own deletion, step one (a device of it asks): a code to the account's address

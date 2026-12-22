@@ -179,6 +179,7 @@ How it is built and run: [architecture](docs/ARCHITECTURE.md), [database](docs/D
 | `ONDAERO_HUB_SIGNUP` | `closed` | `open` lets new addresses make accounts |
 | `ONDAERO_HUB_EMAIL_SIGNIN` | `confirm_device` | `code_only` allows a new device to sign in with a single-use e-mail code alone. Access to the mailbox is enough for account access. Device invitations still require approval. |
 | `ONDAERO_HUB_REVIEW_EMAIL`, `ONDAERO_HUB_REVIEW_CODE` | none | the app stores' reviewers' sign-in ([cloud.md](docs/cloud.md#a-sign-in-for-app-store-reviewers)): an address with at least 20 characters before the `@` and a lasting six-digit code. Both are secrets; `…_FILE` works too. Off unless both are set |
+| `ONDAERO_HUB_OPERATORS` | none | person ids, comma-separated: these accounts may see how many people use the hub (`GET /v1/usage`, numbers only) |
 | `ONDAERO_HUB_TRUSTED_PROXIES` | none | the proxy's addresses (CIDRs, comma-separated): `X-Forwarded-For` is believed only from them, for the limits per client |
 | `ONDAERO_HUB_ACCOUNT_STORAGE` | `1073741824` | bytes of files and attachments per account |
 | `ONDAERO_HUB_FILE_MAX` | `26214400` | bytes of one file |

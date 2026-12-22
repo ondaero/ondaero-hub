@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Cloud hubs: `GET /v1/usage` tells the accounts in `ONDAERO_HUB_OPERATORS` how many people use the hub: accounts, new
+  ones, and how many are online or were seen in the last day, week and month. Numbers only; 404 for everyone else.
+
 - Cloud hubs: `POST /v1/email-code` answers 429 `rate_limited` once an address was mailed its three codes an hour or
   ten a day. It answered 202 and sent nothing, so people waited for a letter that never came. This 429, the one for a
   client that asks too often and the one for too many wrong codes say in how many seconds to try again (`retry_after`,
