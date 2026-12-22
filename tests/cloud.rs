@@ -1953,45 +1953,35 @@ async fn the_operator_exports_and_deletes_an_account() {
 }
 
 #[tokio::test]
-async fn only_an_operator_sees_how_many_people_use_the_hub() {
+async fn anyone_sees_how_many_people_use_the_hub_only_if_it_says_so() {
+    let hub = TestHub::start_cloud().await;
+    assert_eq!(hub.client().get("/v1/usage", None).await.status, 404);
+
     let mut cloud = ondaero_hub::config::Cloud::new(common::CLOUD_URL);
-    cloud.operators = vec!["operator".into()];
+    cloud.public_usage = true;
     let hub = TestHub::start_cloud_with(cloud).await;
     let world = world(&hub).await;
     let client = hub.client();
-    // Nobody named: not even an account's own device.
-    assert_eq!(client.get("/v1/usage", Some(&world.a.tokens[0])).await.status, 404);
-    assert_eq!(client.get("/v1/usage", None).await.status, 401);
-
-    // The operator, straight in the database, with one device; and someone who came without an e-mail long ago.
-    let long_ago = 1_000;
-    let mut db = hub.hub.db().await.unwrap();
-    db.execute(
-        "INSERT INTO users (id, name, email, created_ms) VALUES ('operator', 'O', 'o@example.test', ?)",
-        [long_ago],
-    )
-    .await
-    .unwrap();
-    db.execute(
-        "INSERT INTO users (id, name, created_via, created_ms) VALUES ('guest', 'G', 'guest', ?)",
-        [long_ago],
-    )
-    .await
-    .unwrap();
-    drop(db);
-    let (token, _) = common::device_for(&hub, "operator", "PC", "windows", "owner").await;
+    hub.hub
+        .db()
+        .await
+        .unwrap()
+        .execute(
+            "INSERT INTO users (id, name, created_via, created_ms) VALUES ('guest', 'G', 'guest', ?)",
+            [1_000],
+        )
+        .await
+        .unwrap();
     // Two devices of one person are one person.
     let _one = client.connect_ws(&world.a.tokens[0]).await;
     let _two = client.connect_ws(&world.a.tokens[1]).await;
     let _three = client.connect_ws(&world.b.tokens[0]).await;
-    let reply = client.get("/v1/usage", Some(&token)).await;
+    let reply = client.get("/v1/usage", None).await;
     assert_eq!(reply.status, 200, "{}", reply.text());
-    assert_eq!(
-        reply.json(),
-        json!({"accounts": 4, "guests": 1, "new_week": 3, "online": 2, "day": 2, "week": 2, "month": 2})
-    );
-    // Numbers only.
-    assert!(!reply.text().contains("example.test") && !reply.text().contains(&world.a.person));
+    assert_eq!(reply.json(), json!({"people": 4, "online": 2, "week": 2}));
+    // Counted once for a while, however many ask.
+    let _four = client.connect_ws(&world.c.tokens[0]).await;
+    assert_eq!(client.get("/v1/usage", None).await.json(), reply.json());
 }
 
 #[tokio::test]
@@ -2138,10 +2128,7 @@ const CASES: [(&str, Case); 78] = [
     ("/api/v1/openapi.json", Case::Open),
     ("/v1/invites", Case::Own),
     ("/v1/devices", Case::Own),
-    (
-        "/v1/usage",
-        Case::Test("only_an_operator_sees_how_many_people_use_the_hub"),
-    ),
+    ("/v1/usage", Case::Open),
     (
         "/v1/routine",
         Case::Test("even_a_shared_board_does_not_share_a_routine"),

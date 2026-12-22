@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `/v1`: who the hub is, joining, and the devices.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -1665,67 +1665,59 @@ fn undo_page(status: StatusCode, title: &str, inner: &str, ru: bool) -> axum::re
     (status, headers, axum::response::Html(html)).into_response()
 }
 
-/// How many people use a cloud hub, for a device of one of its operators (`ONDAERO_HUB_OPERATORS`); for anyone else
-/// there is no such page. Numbers only: who they are is not said. A person counts once however many devices they have,
-/// as seen by the devices they are still signed in on.
-async fn usage(State(hub): State<AppState>, headers: HeaderMap) -> Answer {
-    const DAY: i64 = 24 * 3600 * 1000;
-    let device = authorized(&hub, &headers).await?;
-    if !hub
-        .cloud()
-        .is_some_and(|cloud| cloud.operators.contains(&device.user_id))
-    {
+/// How many people use a cloud hub, for anyone, while the operator shows it (`ONDAERO_HUB_PUBLIC_USAGE=1`; else there is
+/// no such page). Three numbers and nothing of who they are. A person counts once however many devices they have, as
+/// seen by the devices they are still signed in on. Counted at most once a minute, however many ask.
+async fn usage(State(hub): State<AppState>) -> Answer {
+    const WEEK: i64 = 7 * 24 * 3600 * 1000;
+    if !hub.cloud().is_some_and(|cloud| cloud.public_usage) {
         return Err(Failure::status(StatusCode::NOT_FOUND));
     }
-    let mut db = hub.db().await?;
-    let people: Vec<(String, String, i64)> = db
+    if let Some((at, counted)) = &*hub.usage.lock().unwrap_or_else(|error| error.into_inner())
+        && at.elapsed() < Duration::from_secs(60)
+    {
+        return Ok(json(counted));
+    }
+    let people: Vec<(String, String)> = hub
+        .db()
+        .await?
         .query_map(
             // Whoever has no e-mail and did not come as a guest is the hub's own first entry, no one.
-            "SELECT id, COALESCE(email, ''), created_ms FROM users
+            "SELECT id, COALESCE(email, '') FROM users
              WHERE disabled_ms IS NULL AND (email IS NOT NULL OR created_via = 'guest')",
             (),
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .await?;
-    // When each was last seen; a device that is connected is seen now, however long ago it came.
-    let now = now_ms();
-    let mut seen: HashMap<String, i64> = HashMap::new();
-    let mut online: HashSet<String> = HashSet::new();
+    // A device that is connected is seen now, however long ago it came.
+    let since = now_ms() - WEEK;
+    let (mut here, mut lately) = (HashSet::new(), HashSet::new());
     {
         let st = hub.lock();
         for device in st.devices.values() {
-            let mut at = device.last_seen_ms;
-            if st.sockets.contains_key(&device.id) {
-                online.insert(device.user_id.clone());
-                at = now;
+            let connected = st.sockets.contains_key(&device.id);
+            if connected {
+                here.insert(device.user_id.clone());
             }
-            let last = seen.entry(device.user_id.clone()).or_default();
-            *last = at.max(*last);
+            if connected || device.last_seen_ms > since {
+                lately.insert(device.user_id.clone());
+            }
         }
     }
-    let (mut accounts, mut guests, mut new_week) = (0, 0, 0);
-    let (mut now_here, mut day, mut week, mut month) = (0, 0, 0, 0);
-    for (id, email, created) in people {
+    let (mut all, mut online, mut week) = (0, 0, 0);
+    for (id, email) in people {
         // The app stores' reviewers are not people who use it.
         if !email.is_empty() && hub.review(&email).is_some() {
             continue;
         }
-        if email.is_empty() {
-            guests += 1;
-        } else {
-            accounts += 1;
-        }
-        let last = seen.get(&id).copied().unwrap_or_default();
-        new_week += i32::from(created > now - 7 * DAY);
-        now_here += i32::from(online.contains(&id));
-        day += i32::from(last > now - DAY);
-        week += i32::from(last > now - 7 * DAY);
-        month += i32::from(last > now - 30 * DAY);
+        all += 1;
+        online += i32::from(here.contains(&id));
+        week += i32::from(lately.contains(&id));
     }
-    Ok(json(&json!({
-        "accounts": accounts, "guests": guests, "new_week": new_week,
-        "online": now_here, "day": day, "week": week, "month": month,
-    })))
+    let counted = json!({"people": all, "online": online, "week": week});
+    let answer = json(&counted);
+    *hub.usage.lock().unwrap_or_else(|error| error.into_inner()) = Some((Instant::now(), counted));
+    Ok(answer)
 }
 
 /// A cloud account's own deletion, step one (a device of it asks): a code to the account's address

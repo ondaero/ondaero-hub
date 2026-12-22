@@ -113,8 +113,8 @@ pub struct Cloud {
     pub email_code_only: bool,
     /// Off (`None`) unless the operator sets it.
     pub review: Option<Review>,
-    /// Accounts that may see how many people use the hub (`ONDAERO_HUB_OPERATORS`, person ids); nobody by default.
-    pub operators: Vec<String>,
+    /// Anyone may see how many people use the hub (`ONDAERO_HUB_PUBLIC_USAGE=1`); off by default.
+    pub public_usage: bool,
     pub limits: Limits,
     /// Proxies whose `X-Forwarded-For` is believed (`ONDAERO_HUB_TRUSTED_PROXIES`, CIDRs).
     pub trusted_proxies: Vec<crate::net::Cidr>,
@@ -140,7 +140,7 @@ impl Cloud {
             signup_open: true,
             email_code_only: false,
             review: None,
-            operators: Vec::new(),
+            public_usage: false,
             limits: Limits::default(),
             trusted_proxies: Vec::new(),
             admin_port: None,
@@ -512,11 +512,7 @@ impl Config {
                     signup_open,
                     email_code_only,
                     review: Review::new(&secret(source, "REVIEW_EMAIL")?, &secret(source, "REVIEW_CODE")?)?,
-                    operators: setting("OPERATORS", "")
-                        .split(',')
-                        .map(|id| id.trim().to_string())
-                        .filter(|id| !id.is_empty())
-                        .collect(),
+                    public_usage: setting("PUBLIC_USAGE", "") == "1",
                     limits: Limits {
                         storage: count(source, "ACCOUNT_STORAGE", Limits::default().storage)?,
                         file: count(source, "FILE_MAX", Limits::default().file)?,
@@ -717,7 +713,9 @@ mod tests {
         };
         const EMAIL: &str = "Review-0123456789abcdef@example.test";
         assert!(parse(&CLOUD).unwrap().cloud.unwrap().review.is_none());
-        assert!(parse(&CLOUD).unwrap().cloud.unwrap().operators.is_empty());
+        assert!(!parse(&CLOUD).unwrap().cloud.unwrap().public_usage);
+        let shown = parse(&[CLOUD.as_slice(), &[("PUBLIC_USAGE", "1")]].concat()).unwrap();
+        assert!(shown.cloud.unwrap().public_usage);
         assert!(review("", "").unwrap().is_none());
         let set = review(EMAIL, "482913").unwrap().unwrap();
         assert_eq!((set.email, set.code), (EMAIL.to_lowercase(), "482913".to_string()));

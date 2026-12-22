@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- Cloud hubs: `GET /v1/usage` tells the accounts in `ONDAERO_HUB_OPERATORS` how many people use the hub: accounts, new
-  ones, and how many are online or were seen in the last day, week and month. Numbers only; 404 for everyone else.
+- Cloud hubs: with `ONDAERO_HUB_PUBLIC_USAGE=1`, `GET /v1/usage` tells anyone how many people have an account, are online
+  and were seen in the last week. Three numbers, off by default.
 
 - Cloud hubs: `POST /v1/email-code` answers 429 `rate_limited` once an address was mailed its three codes an hour or
   ten a day. It answered 202 and sent nothing, so people waited for a letter that never came. This 429, the one for a

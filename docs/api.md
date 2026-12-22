@@ -198,16 +198,16 @@ then `{"t": "profile", "email_code"}`, answered with `profile_result` (`"pending
 
 #### How many people use the hub
 
-`GET /v1/usage` with a device's token, only for an account in `ONDAERO_HUB_OPERATORS`; 404 for anyone else and for API
-tokens 401. Numbers, never who:
+`GET /v1/usage`, for anyone, with no token; 404 unless the hub runs with `ONDAERO_HUB_PUBLIC_USAGE=1`. Numbers, never
+who:
 
 ```json
-{"accounts": 9, "guests": 1, "new_week": 2, "online": 3, "day": 5, "week": 7, "month": 8}
+{"people": 10, "online": 3, "week": 7}
 ```
 
-`accounts` have an e-mail, `guests` do not. `online` is people with a connected device, `day`, `week` and `month` those
-seen in the last 24 hours, 7 and 30 days, each once however many devices they have. Only devices still signed in count:
-someone who signed out everywhere is in `accounts` alone. Disabled accounts and the app stores' reviewers are left out.
+`people` have an account, `online` have a connected device, `week` were seen in the last 7 days: each person once
+however many devices they have. Only devices still signed in count: someone who signed out everywhere is in `people`
+alone. Disabled accounts and the app stores' reviewers are left out. The numbers are up to a minute old.
 
 #### Deleting the account
 
