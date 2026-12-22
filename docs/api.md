@@ -405,7 +405,8 @@ reads over REST; its writes go through MCP, where they wait for the person.
 | `GET /tags` | tags in use, `space_id` to narrow |
 
 All but the reading of calendars, events and tags is for a device's token only. Events are made and changed through MCP:
-see [Calendars](mcp.md#calendars). Passwords and refresh tokens are kept encrypted (`ONDAERO_HUB_SECRETS_KEY`) and never
+see [Calendars](mcp.md#calendars). An event has `private`; with an API token a private one is only a time that is taken
+(`title` `Busy`, no other text). Passwords and refresh tokens are kept encrypted (`ONDAERO_HUB_SECRETS_KEY`) and never
 given back.
 
 ## Planning

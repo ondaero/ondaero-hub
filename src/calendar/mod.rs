@@ -23,8 +23,8 @@ use serde_json::{Value, json};
 use url::Url;
 
 pub use store::{
-    Account, Between, Calendar, Kept, accounts, calendars_of, called, event_at, event_of, events_between, reach, when,
-    wire,
+    Account, BUSY, Between, Calendar, Kept, accounts, calendars_of, called, event_at, event_of, events_between, reach,
+    when, wire,
 };
 pub use web::{Trouble, Web};
 
@@ -72,6 +72,8 @@ pub struct Event {
     pub mine: bool,
     pub busy: bool,
     pub recurring: bool,
+    /// Marked private or confidential: an assistant learns only that the time is taken (`store::wire`).
+    pub private: bool,
 }
 
 /// What an event is to be.

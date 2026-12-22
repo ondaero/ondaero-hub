@@ -491,7 +491,14 @@ fn event(part: &Part, start: &When, start_ms: i64, length: i64, me: &[String]) -
         attendees,
         busy: !declined && part.text("TRANSP") != "TRANSPARENT",
         recurring: false,
+        private: private(part),
     }
+}
+
+/// `CLASS`; a word the hub does not know counts as private (RFC 5545, 3.8.1.3).
+fn private(part: &Part) -> bool {
+    let class = part.text("CLASS");
+    !class.is_empty() && !class.eq_ignore_ascii_case("PUBLIC")
 }
 
 fn overlaps(event: &Event, window: (i64, i64)) -> bool {
@@ -528,6 +535,10 @@ pub fn events(
                 out.push(event);
             }
         };
+        // A changed occurrence that does not say so itself is as private as its series.
+        let series_private = parts
+            .iter()
+            .any(|part| part.get("RECURRENCE-ID").is_none() && private(part));
         // What was changed of single occurrences, by the moment each was first at.
         let mut changed = HashMap::new();
         for part in &parts {
@@ -562,7 +573,9 @@ pub fn events(
                 && let Some(start_ms) = start.ms()
             {
                 let length = length(part, &start, &zones);
-                put(event(part, &start, start_ms, length, me), at.to_string(), true);
+                let mut event = event(part, &start, start_ms, length, me);
+                event.private |= series_private && part.get("CLASS").is_none();
+                put(event, at.to_string(), true);
             }
         }
     }
@@ -916,6 +929,27 @@ mod tests {
         assert!(!theirs.mine && !theirs.busy);
         assert_eq!(theirs.organizer.as_deref(), Some("boss@example.test"));
         assert_eq!(theirs.attendees[0]["name"], "Me; really");
+    }
+
+    #[test]
+    fn what_is_private_and_its_changed_occurrences() {
+        let one = |class: &str| {
+            let body = format!("BEGIN:VEVENT\nUID:1\n{class}DTSTART:20270110T090000Z\nEND:VEVENT");
+            read(&body, "2027-01-02T00:00Z", "2027-02-01T00:00Z")[0].private
+        };
+        assert!(!one("") && !one("CLASS:PUBLIC\n") && !one("CLASS:public\n"));
+        assert!(one("CLASS:PRIVATE\n") && one("CLASS:confidential\n") && one("CLASS:X-SECRET\n"));
+        let series = DAILY.replacen("UID:d\n", "UID:d\nCLASS:PRIVATE\n", 1);
+        let found = read(&series, "2027-03-01T00:00Z", "2027-05-01T00:00Z");
+        assert!(found.len() == 4 && found.iter().all(|event| event.private));
+        let opened = series.replace("SUMMARY:Later", "CLASS:PUBLIC\nSUMMARY:Later");
+        let found = read(&opened, "2027-03-01T00:00Z", "2027-05-01T00:00Z");
+        assert_eq!(found.iter().filter(|event| event.private).count(), 3);
+        // Changing one leaves it private.
+        let window = (at("2027-03-01T00:00Z"), at("2027-05-01T00:00Z"));
+        let text = updated(&calendar(&series), Some(at("2027-03-28T06:00Z")), &draft(), None, false).unwrap();
+        let found = events(&text, "/d", "", &[], "UTC", window).unwrap();
+        assert!(found.iter().all(|event| event.private));
     }
 
     fn draft() -> Draft {
