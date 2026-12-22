@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The calendars in the database. Every question of an integration goes by its own eyes: it sees a calendar only if
-//! the person opened calendars to it and did not close this one.
+//! the person opened calendars to it and did not close this one. Of a private event it learns only that the time is taken.
 
 use std::collections::HashMap;
 
@@ -50,7 +50,12 @@ pub struct Calendar {
     pub invites: bool,
     pub synced_ms: Option<i64>,
     pub state: String,
+    /// The caller sees what private events are about: the person does, an integration does not (`calendars_of`).
+    pub whole: bool,
 }
+
+/// What an integration reads for the title of a private event.
+pub const BUSY: &str = "Busy";
 
 /// An event as kept.
 #[derive(Clone, Debug)]
@@ -194,6 +199,7 @@ fn calendar_of(row: &Row) -> crate::db::Result<Calendar> {
         invites: row.get::<_, i64>(12)? != 0,
         synced_ms: row.get(13)?,
         state: row.get(14)?,
+        whole: true,
     })
 }
 
@@ -338,6 +344,7 @@ pub async fn calendars_of(db: &mut Db, actor: &Actor) -> Result<Vec<Calendar>> {
     let mut found = db.query_map(&query, [&actor.user_id], calendar_of).await?;
     for calendar in &mut found {
         calendar.writable &= write && (!agent || calendar.agents == "write");
+        calendar.whole = !agent;
     }
     Ok(found)
 }
@@ -345,7 +352,8 @@ pub async fn calendars_of(db: &mut Db, actor: &Actor) -> Result<Vec<Calendar>> {
 // Events
 
 const EVENT: &str = "SELECT e.id, e.calendar_id, e.version, e.remote, e.instance, e.etag, e.title, e.description, \
-     e.location, e.all_day, e.start_ms, e.end_ms, e.time_zone, e.attendees, e.organizer, e.mine, e.busy, e.recurring \
+     e.location, e.all_day, e.start_ms, e.end_ms, e.time_zone, e.attendees, e.organizer, e.mine, e.busy, e.recurring, \
+     e.private \
      FROM calendar_events e";
 
 fn event_row(row: &Row) -> crate::db::Result<Kept> {
@@ -369,6 +377,7 @@ fn event_row(row: &Row) -> crate::db::Result<Kept> {
             mine: row.get::<_, i64>(15)? != 0,
             busy: row.get::<_, i64>(16)? != 0,
             recurring: row.get::<_, i64>(17)? != 0,
+            private: row.get::<_, i64>(18)? != 0,
         },
     })
 }
@@ -412,13 +421,14 @@ pub async fn replace_events(
         let people = serde_json::to_string(&event.attendees).unwrap_or_default();
         tx.execute(
             "INSERT INTO calendar_events (id, calendar_id, remote, instance, etag, title, description, location, \
-             all_day, start_ms, end_ms, time_zone, attendees, organizer, mine, busy, recurring, version) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             all_day, start_ms, end_ms, time_zone, attendees, organizer, mine, busy, recurring, private, version) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(calendar_id, remote, instance) DO UPDATE SET etag = excluded.etag, title = excluded.title, \
              description = excluded.description, location = excluded.location, all_day = excluded.all_day, \
              start_ms = excluded.start_ms, end_ms = excluded.end_ms, time_zone = excluded.time_zone, \
              attendees = excluded.attendees, organizer = excluded.organizer, mine = excluded.mine, \
-             busy = excluded.busy, recurring = excluded.recurring, version = excluded.version",
+             busy = excluded.busy, recurring = excluded.recurring, private = excluded.private, \
+             version = excluded.version",
             params![
                 old.as_ref().map_or_else(random::id, |old| old.id.clone()),
                 calendar,
@@ -437,6 +447,7 @@ pub async fn replace_events(
                 i64::from(event.mine),
                 i64::from(event.busy),
                 i64::from(event.recurring),
+                i64::from(event.private),
                 old.map_or(1, |old| old.version + 1)
             ],
         )
@@ -461,6 +472,8 @@ pub async fn replace_events(
 /// the stretch starts is not in it.
 pub struct Between<'a> {
     pub calendars: &'a [String],
+    /// `Calendar::whole`. Without it a private event is not found by its text, and one that takes no time not at all.
+    pub whole: bool,
     pub when: (i64, i64),
     pub days: (i64, i64),
     pub query: Option<&'a str>,
@@ -479,6 +492,14 @@ pub async fn events_between(db: &mut Db, asked: &Between<'_>) -> Result<Vec<Kept
         "{EVENT} WHERE ((e.all_day = 0 AND e.start_ms < ? AND (e.end_ms > ? OR e.start_ms >= ?)) \
          OR (e.all_day = 1 AND e.start_ms < ? AND e.end_ms > ?)) AND e.calendar_id IN ({places})"
     );
+    if !asked.whole {
+        let hidden = if asked.query.is_some() {
+            " AND e.private = 0"
+        } else {
+            " AND (e.private = 0 OR e.busy = 1)"
+        };
+        query.push_str(hidden);
+    }
     if let Some((start, id)) = &asked.after {
         query.push_str(" AND (e.start_ms > ? OR (e.start_ms = ? AND e.id > ?))");
         values.extend(params![start, start, id]);
@@ -508,7 +529,11 @@ pub async fn event_of(db: &mut Db, calendars: &[Calendar], id: &str) -> Result<K
         .await
         .optional()?;
     found
-        .filter(|kept| calendars.iter().any(|calendar| calendar.id == kept.calendar_id))
+        .filter(|kept| {
+            calendars.iter().any(|calendar| {
+                calendar.id == kept.calendar_id && (calendar.whole || !kept.event.private || kept.event.busy)
+            })
+        })
         .ok_or(Error::NotFound("event"))
 }
 
@@ -546,6 +571,22 @@ pub fn when(all_day: bool, start_ms: i64, end_ms: i64, time_zone: Option<&str>, 
 /// The event as the API gives it. `emails`: the people's addresses too; without, only their names.
 pub fn wire(kept: &Kept, calendar: &Calendar, clock: &Clock, emails: bool) -> Value {
     let event = &kept.event;
+    if event.private && !calendar.whole {
+        let mut out = when(event.all_day, event.start_ms, event.end_ms, None, clock);
+        for (key, value) in [
+            ("event_id", json!(kept.id)),
+            ("version", json!(kept.version)),
+            ("calendar_id", json!(calendar.id)),
+            ("calendar", json!(calendar.name)),
+            ("title", json!(BUSY)),
+            ("busy", json!(event.busy)),
+            ("private", json!(true)),
+            ("can_change", json!(false)),
+        ] {
+            out[key] = value;
+        }
+        return out;
+    }
     let mut out = when(
         event.all_day,
         event.start_ms,
@@ -575,6 +616,7 @@ pub fn wire(kept: &Kept, calendar: &Calendar, clock: &Clock, emails: bool) -> Va
         ("attendees", json!(people)),
         ("busy", json!(event.busy)),
         ("recurring", json!(event.recurring)),
+        ("private", json!(event.private)),
         // An invitation from someone else is theirs to change.
         ("can_change", json!(calendar.writable && event.mine)),
     ] {

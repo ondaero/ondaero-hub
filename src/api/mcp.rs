@@ -505,12 +505,12 @@ fn calendar_tools() -> Vec<Value> {
         json!({
             "name": "get_events_for_date_range",
             "title": "Events in a range of dates",
-            "description": "Events of the person's calendars from the start of start_date to the end of end_date in the person's time zone, in order, a page at a time; one that only touches the range is in it, one that ends as it starts is not. Repeating events are given occurrence by occurrence. People by name, without their addresses.",
+            "description": "Events of the person's calendars from the start of start_date to the end of end_date in the person's time zone, in order, a page at a time; one that only touches the range is in it, one that ends as it starts is not. Repeating events are given occurrence by occurrence. People by name, without their addresses. Of an event the person marked private you get only its time, as \"Busy\" with private: true.",
             "inputSchema": object(json!({
                 "start_date": string(&format!("The first day. {DATE}")),
                 "end_date": string(&format!("The last day, included. {DATE}")),
                 "calendar_ids": {"type": "array", "items": {"type": "string"}, "description": "Only these calendars."},
-                "query": string("Text in the title, description or location, letter case aside."),
+                "query": string("Text in the title, description or location, letter case aside. Private events are not found by it."),
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "At most this many (default 50)."},
                 "cursor": string("next_cursor of the page before."),
             }), &["start_date", "end_date"]),
