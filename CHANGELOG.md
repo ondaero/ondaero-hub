@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Apps are told what AI may do in each space (`ai` in `spaces`: `off`, `read`, `write`), at once when it changes, so the
+  assistant built into them keeps to a space's policy and the person's own limit as connections do.
 - **Security, self-hosted hubs:** the devices of different people no longer see one another. Before, someone invited to
   the hub got the notes of everyone's devices and could send them commands (`reply`, `lock`). Commands, notes, presence,
   media, files, the timer and the shared settings now stay with their person. Hub owners still list, rename and remove

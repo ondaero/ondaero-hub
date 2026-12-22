@@ -523,6 +523,20 @@ pub async fn policies(db: &mut Db, person: &str) -> Result<HashMap<String, (Stri
         .collect())
 }
 
+/// What AI may do in each space the person is in (`ai` in `spaces`): the stricter of its policy and their own limit.
+pub async fn ai_access(db: &mut Db, person: &str) -> Result<HashMap<String, &'static str>> {
+    Ok(policies(db, person)
+        .await?
+        .into_iter()
+        .map(|(space, (policy, mine))| {
+            let least = ["off", "read"]
+                .into_iter()
+                .find(|access| policy == *access || mine == *access);
+            (space, least.unwrap_or("write"))
+        })
+        .collect())
+}
+
 /// A space's `API & MCP access`: its policy, the caller's own, and the caller's integrations that reach it.
 pub async fn space_access(db: &mut Db, actor: &Actor, space: &str) -> Result<Value> {
     own_app(actor)?;
