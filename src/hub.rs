@@ -593,6 +593,30 @@ impl Hub {
         self.mail.get().is_some()
     }
 
+    /// The reviewers' sign-in, if `email` is its address.
+    pub fn review(&self, email: &str) -> Option<&crate::config::Review> {
+        self.cloud()?.review.as_ref().filter(|review| review.email == email)
+    }
+
+    /// Makes room for one more device of the reviewers' account: each review comes from a new phone, and nobody signs
+    /// the old ones out. Those not connected go first, then the ones seen longest ago.
+    pub async fn review_room(&self, db: &mut Db, person: &str, most: usize) -> crate::db::Result<()> {
+        while db.count_devices_of(person).await? >= most.max(1) {
+            let oldest = {
+                let st = self.lock();
+                st.devices
+                    .of(person)
+                    .min_by_key(|device| (st.sockets.contains_key(&device.id), device.last_seen_ms))
+                    .map(|device| device.id.clone())
+            };
+            let Some(oldest) = oldest else { break };
+            if !self.remove_device(db, &oldest, 4001, "removed").await? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Hands an e-mail to the queue: whether it was taken.
     pub fn send_mail(&self, to: &str, subject: &str, text: &str) -> bool {
         self.send_mail_with_reply_to(to, subject, text, None)
@@ -605,6 +629,10 @@ impl Hub {
         text: &str,
         reply_to: Option<lettre::Address>,
     ) -> bool {
+        // Nobody reads the reviewers' address: nothing goes there.
+        if self.review(to).is_some() {
+            return true;
+        }
         let taken = self.mail.get().is_some_and(|mail| mail(to, subject, text, reply_to));
         let counter = if taken { &self.mails_queued } else { &self.mails_refused };
         counter.fetch_add(1, Ordering::Relaxed);

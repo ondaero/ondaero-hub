@@ -1032,6 +1032,10 @@ async fn cloud_email_code(hub: &AppState, email: &str, intent: Intent, asked: Op
     let Some(cloud) = hub.cloud() else {
         return accepted();
     };
+    // The reviewers have their code already.
+    if hub.review(email).is_some() {
+        return accepted();
+    }
     let mut db = hub.db().await?;
     let person = tasks::person_by_email(&mut db, email)
         .await
@@ -1188,16 +1192,23 @@ async fn email_signin(
     // The sign-ins of one address, one at a time: one code makes one account and one device.
     let _turn = hub.turn(&format!("signin:{email}")).await;
     let known = tasks::person_by_email(db, &email).await.map_err(crate::hub::db_error)?;
-    if let Err(failure) = intent.check(known.is_some()) {
-        return wrong(failure);
-    }
-    if !cloud.signup_open && known.is_none() {
-        return wrong(signup_closed());
-    }
     let given = py::text_of(&data, "proof", "");
-    let proven = hub.lock().mailed.prove(&email, &given, &hub.binding());
-    if proven != Some(joining::Purpose::SignIn) {
-        return wrong(wrong_code());
+    let review = hub.review(&email);
+    if let Some(review) = review {
+        if let Err(failure) = review_proven(&hub, db, review, known.as_deref(), &given).await {
+            return wrong(failure);
+        }
+    } else {
+        if let Err(failure) = intent.check(known.is_some()) {
+            return wrong(failure);
+        }
+        if !cloud.signup_open && known.is_none() {
+            return wrong(signup_closed());
+        }
+        let proven = hub.lock().mailed.prove(&email, &given, &hub.binding());
+        if proven != Some(joining::Purpose::SignIn) {
+            return wrong(wrong_code());
+        }
     }
     let name = py::cut(&py::text_of(&data, "name", ""), 40);
     let kind = py::text_of(&data, "kind", "");
@@ -1215,6 +1226,13 @@ async fn email_signin(
             }
             (person, false)
         }
+        // The first review, or the reviewer before deleted the account: a new one, like the first.
+        None if review.is_some() => (
+            tasks::add_review_account(db, &email, time_zone.as_deref())
+                .await
+                .map_err(crate::hub::db_error)?,
+            true,
+        ),
         None => (
             new_account(&hub, db, &address, &email, &data, time_zone.as_deref()).await?,
             true,
@@ -1236,9 +1254,12 @@ async fn email_signin(
         );
     }
     let install = py::text_of(&data, "install", "");
-    let devices = db.count_devices_of(&person).await?;
     // One of them signing in again takes no more room.
     let again = db.device_again(&person, &kind, "owner", &install).await?.is_some();
+    if review.is_some() && !again {
+        hub.review_room(db, &person, cloud.limits.devices).await?;
+    }
+    let devices = db.count_devices_of(&person).await?;
     if devices >= cloud.limits.devices && !again {
         return Err(Failure::coded(
             StatusCode::CONFLICT,
@@ -1251,7 +1272,7 @@ async fn email_signin(
     let recovered = !cloud.email_code_only
         && py::truthy_of(&data, "recover")
         && recovery_ms.is_some_and(|since| crate::store::now_ms() >= since + joining::RECOVERY_MS);
-    if devices == 0 || cloud.email_code_only || recovered {
+    if devices == 0 || cloud.email_code_only || review.is_some() || recovered {
         let coming = Coming {
             name,
             kind,
@@ -1330,6 +1351,41 @@ async fn email_signin(
         "created": false,
         "recover_after_ms": since + joining::RECOVERY_MS,
     })))
+}
+
+/// Whether `given` proves the reviewers' lasting code, and the account at their address (`known`), if any, is theirs:
+/// never one that a person made. So many wrong tries an hour from everywhere, then even the right one waits.
+async fn review_proven(
+    hub: &AppState,
+    db: &mut Db,
+    review: &crate::config::Review,
+    known: Option<&str>,
+    given: &str,
+) -> Result<(), Failure> {
+    const KEY: &str = "review";
+    {
+        let mut st = hub.lock();
+        if st.mailed.review_wrong.full(KEY) {
+            return Err(Failure::coded(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "too many wrong codes, wait a few minutes",
+            ));
+        }
+        if !joining::same(&joining::proof(&review.code, &hub.binding()), given) {
+            st.mailed.review_wrong.take(KEY);
+            return Err(wrong_code());
+        }
+    }
+    if let Some(person) = known
+        && !tasks::is_review_account(db, person)
+            .await
+            .map_err(crate::hub::db_error)?
+    {
+        tracing::warn!("the review address is an ordinary account's: its lasting code is refused");
+        return Err(wrong_code());
+    }
+    Ok(())
 }
 
 /// A new account for a verified address, named as the app says or after the address; so many a day from one client.
@@ -1647,11 +1703,17 @@ async fn account_delete(State(hub): State<AppState>, headers: HeaderMap, bytes: 
     let data = body(&bytes)?;
     let given = py::text_of(&data, "proof", "");
     let key = format!("delete:{}", device.user_id);
-    let proven = hub.lock().mailed.prove(&key, &given, &hub.binding());
-    if proven != Some(joining::Purpose::Delete) {
-        return Err(wrong_code());
-    }
     let mut db = hub.db().await?;
+    // A code to the reviewers' address is not mailed: their own confirms it too, on the account made for them.
+    let address = crate::hub::deletion_address(&mut db, &device.user_id).await?;
+    if let Some(review) = address.as_deref().and_then(|address| hub.review(address)) {
+        review_proven(&hub, &mut db, review, Some(&device.user_id), &given).await?;
+    } else {
+        let proven = hub.lock().mailed.prove(&key, &given, &hub.binding());
+        if proven != Some(joining::Purpose::Delete) {
+            return Err(wrong_code());
+        }
+    }
     if !hub.delete_account(&mut db, &device.user_id).await? {
         return Err(Failure::status(StatusCode::NOT_FOUND));
     }

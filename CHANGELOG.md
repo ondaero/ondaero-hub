@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Cloud hubs: an optional sign-in for app store reviewers, one address with a lasting code (`ONDAERO_HUB_REVIEW_EMAIL`,
+  `ONDAERO_HUB_REVIEW_CODE`). Off by default; it opens only an account of its own.
+
 - Completing a linked development task now closes the approved proposal and moves it to the
   completed column. Reopening development restores the proposal to the active board.
 

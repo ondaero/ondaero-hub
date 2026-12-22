@@ -1839,6 +1839,26 @@ pub async fn add_account(db: &mut Db, name: &str, email: &str, time_zone: Option
     Ok(person)
 }
 
+/// How the reviewers' account came (`users.created_via`).
+const REVIEW: &str = "review";
+
+/// The app stores' reviewers' account (`config::Review`), marked as such: their code opens no other.
+pub async fn add_review_account(db: &mut Db, email: &str, time_zone: Option<&str>) -> Result<String> {
+    let mut tx = db.begin().await?;
+    let person = add_account(&mut tx, "Reviewer", email, time_zone).await?;
+    tx.execute("UPDATE users SET created_via = ? WHERE id = ?", [REVIEW, &person])
+        .await?;
+    tx.commit().await?;
+    Ok(person)
+}
+
+pub async fn is_review_account(db: &mut Db, person: &str) -> Result<bool> {
+    let via: Option<String> = db
+        .query_row("SELECT created_via FROM users WHERE id = ?", [person], |row| row.get(0))
+        .await?;
+    Ok(via.as_deref() == Some(REVIEW))
+}
+
 /// An IANA time zone this hub knows (`Europe/Kyiv`).
 pub fn valid_time_zone(name: &str) -> bool {
     name.len() <= 64 && jiff::tz::TimeZone::get(name).is_ok()
