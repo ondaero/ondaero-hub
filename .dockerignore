@@ -4,5 +4,6 @@
 !src/*.rs
 !src/**/*.rs
 !src/api/openapi.json
+!src/api/preview.html
 !src/mail-logo.png
 !src/schema_postgres.sql

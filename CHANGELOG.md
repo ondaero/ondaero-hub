@@ -19,10 +19,10 @@
   the hub got the notes of everyone's devices and could send them commands (`reply`, `lock`). Commands, notes, presence,
   media, files, the timer and the shared settings now stay with their person. Hub owners still list, rename and remove
   every device (`GET /v1/devices` gives them `person_id`), but `welcome.devices` has only the person's own. To give
-  someone a file use `/v1/transfers`.
+  someone a file use `/v1/transfers`. Also in 0.10.1.
 - **Security, cloud hubs:** when an account's e-mail changes, the earlier address is told and can take the account back
   for 7 days (`/v1/email-undo`): every device, API token and connected assistant is then signed out. Until then the code
-  that deletes the account goes to that earlier address.
+  that deletes the account goes to that earlier address. Also in 0.10.1.
 - Schema 22 adds an optional private suggestions inbox, owner-approved community ideas and anonymous roadmap votes.
 - Personal routines can share the next action and exchange acknowledged PC events with selected owner devices.
   This optional device channel is independent of board access, REST personal access tokens and MCP.
@@ -51,7 +51,7 @@
 
 - PostgreSQL 17 for a cloud hub (`ONDAERO_HUB_DATABASE_BACKEND=postgres`, `ONDAERO_HUB_DATABASE_URL`); a self-hosted
   hub keeps SQLite and needs no new setting. `ondaero-hub import-sqlite` moves everything, compared table by table;
-  devices keep their tokens. `export-sqlite` is the way back. Schema 17.
+  devices keep their tokens. `export-sqlite` is the way back. Schema 18.
 - **Before updating a cloud hub that has a SQLite file, set `ONDAERO_HUB_DATABASE_BACKEND=sqlite`**: a cloud hub no
   longer picks a database by itself and does not start without it.
 - Files in an S3-compatible bucket (`ONDAERO_HUB_FILES=s3`, `ondaero-hub files move`).
@@ -80,7 +80,7 @@
   tasks by `space_id`, by `done_from` / `done_to` and of nobody (`assignee=none`).
 - A cloud hub serves MCP at `/mcp`, with an API token made on a device (no OAuth yet); `team_capabilities.mcp` is true.
 - Files to other people (`/v1/transfers`): offered to someone who shares a space or a board, and fetched only after
-  they accept, by the device that did. Decline, take back, block; 24 hours to answer. Migration 14.
+  they accept, by the device that did. Decline, take back, block; 24 hours to answer. Migration 15.
 - Board guests can be given another role or taken off, and can leave (`board:<list_id>`); `member_role` and
   `member_remove` on the device socket.
 - API tokens made on a device stop working when that device is removed. Tokens made before this are not tied to one.
