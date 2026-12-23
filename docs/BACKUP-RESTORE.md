@@ -25,10 +25,24 @@ Secrets are not in a backup. Keep `deploy/cloud/secrets` and `.env` in a passwor
 
 ## Self-hosted
 
-`sync.db` alone is not enough while the hub runs: the newest changes are in `sync.db-wal`.
+Copy the **whole data folder** with the hub stopped. For Docker the commands are in
+[docker.md](docker.md#offline-backup-update-and-restore). What is in it:
+
+| | |
+|---|---|
+| `sync.db`, with `sync.db-wal` and `sync.db-shm` | the database; the newest changes may be only in `-wal` |
+| `tls/` | the hub's certificate and key. Devices are pinned to it: without it each has to join again |
+| `secrets.key` | encrypts the calendars' passwords in the database (`main` only, not in 0.10.1). Without it people connect their calendars again |
+| `attachments`, `files`, `transfers` | files on tasks, between a person's devices, and between people |
+| `app` | the Android app's builds, if you put any there |
+
+The database alone can be copied while the hub runs, but this is not a full backup:
 
 ```sh
-sqlite3 sync.db ".backup '/backup/sync.db'"        # while it runs
+sqlite3 sync.db ".backup '/backup/sync.db'"
 ```
 
-Or stop the hub and copy the whole data folder. Files are in `attachments`, `files` and `transfers` beside it.
+The copy holds everything people wrote, and the hub's keys: encrypt it and keep one on another machine.
+
+**Going back** to an earlier version takes that version *and* the copy made before the update. 0.10.1 does not refuse a
+database that a newer hub has changed: it starts on it, without knowing what was added. Do not run it on such a file.

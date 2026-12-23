@@ -6,6 +6,11 @@ through it. It carries the shared focus timer, tasks, notifications and calls, f
 Run it on any computer that stays on at home: a Raspberry Pi, a NAS, a small server. Your data stays on it. It is
 one static program with nothing to install beside it.
 
+> **This page describes `main`, which is ahead of the latest release.** `jokertrup/ondaero-hub:latest` is the
+> [latest release](https://github.com/ondaero/ondaero-hub/releases/latest); its own guide is under its tag, such as
+> [0.10.1](https://github.com/ondaero/ondaero-hub/blob/0.10.1/README.md). What `main` adds is under *Unreleased* in the
+> [changelog](CHANGELOG.md): among others PostgreSQL, files in a bucket, calendars, metrics, and MCP on a cloud hub.
+
 ## Install with Docker
 
 On a **new Linux host**, run this command from a terminal with `curl` and `sudo`:
@@ -45,7 +50,7 @@ For other Linux distributions with Docker, use [manual Compose installation](doc
 
 ## Install without Docker
 
-Build the program (below) or take it from a release, then on Debian, Ubuntu or Raspberry Pi OS:
+Build the program (below; releases have only container images), then on Debian, Ubuntu or Raspberry Pi OS:
 
 ```sh
 sudo install -m 755 ondaero-hub /usr/local/bin/
@@ -154,8 +159,9 @@ The database's are in [docs/DATABASE.md](docs/DATABASE.md). A self-hosted hub ne
 
 ### A cloud hub
 
-See [Cloud Compose and HTTPS](docs/cloud.md). Cloud and self-hosted use the same image and SQLite.
-PostgreSQL 17 and external object storage are not implemented.
+Cloud and self-hosted use the same image. In the latest release, 0.10.1, a cloud hub uses SQLite:
+[Cloud Compose and HTTPS](docs/cloud.md). PostgreSQL 17 and files in a bucket are only in `main` so far:
+[deployment](docs/DEPLOYMENT.md).
 
 `ONDAERO_HUB_MODE=cloud` runs the hub as a public service: accounts by e-mail, each seeing only its own devices
 and spaces ([docs/protocol.md](docs/protocol.md#a-cloud-hub)). It is meant for a hosting platform: plain HTTP on
