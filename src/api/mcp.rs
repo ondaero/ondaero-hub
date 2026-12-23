@@ -802,6 +802,27 @@ fn tools() -> Vec<Value> {
             "annotations": write(true),
         }),
         json!({
+            "name": "set_task_rank",
+            "title": "Position a task within its column",
+            "description": "Set a shared manual rank without changing list, column or due date. Use unique fixed-width ranks in byte order, e.g. 0001V then 0002V. Null resets the position. Enable manual display with set_list_sort.",
+            "inputSchema":{"type":"object","properties":{"task_id":task_id,"rank":{"type":["string","null"],"maxLength":200,"pattern":"^[0-9A-Za-z]*[1-9A-Za-z]$"}},"required":["task_id","rank"],"additionalProperties":false},
+            "annotations": write(true),
+        }),
+        json!({
+            "name":"set_list_sort",
+            "title":"Choose list sorting",
+            "description":"Choose manual or automatic sorting for this person only.",
+            "inputSchema":{"type":"object","properties":{"list_id":string("List id"),"sort":{"type":"string","enum":["auto","manual"]}},"required":["list_id","sort"],"additionalProperties":false},
+            "annotations":write(true),
+        }),
+        json!({
+            "name":"get_task_order",
+            "title":"Read task order preferences",
+            "description":"Read the person's visible view sorts and My day ranks. For shared ranks read list_tasks or get_task.",
+            "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+            "annotations":read,
+        }),
+        json!({
             "name": "set_my_day",
             "title": "Set My day",
             "description": "Puts the task in My day of a date, or takes it out with null. This is not its due date.",
@@ -1088,6 +1109,25 @@ pub(super) async fn run(api: &Api, actor: &Actor, name: &str, args: &Object) -> 
         "complete_task" | "reopen_task" => {
             let id = task_id(args, &[])?;
             ops::set_done(api, actor, &id, name == "complete_task").await?
+        }
+        "get_task_order" => {
+            ops::only(args, &[])?;
+            ops::personal_order(api, actor).await?
+        }
+        "set_list_sort" => {
+            ops::only(args, &["list_id", "sort"])?;
+            let id = ops::required(args, "list_id")?;
+            if id == "my_day" {
+                return Err(tasks::invalid("list_id", "expected a list"));
+            }
+            ops::set_sort(api, actor, &id, &without("list_id")).await?
+        }
+        "set_task_rank" => {
+            let id = task_id(args, &["rank"])?;
+            if !args.contains_key("rank") {
+                return Err(tasks::invalid("rank", "required, or null to reset"));
+            }
+            ops::move_task(api, actor, &id, &without("task_id")).await?
         }
         "set_my_day" => {
             let id = task_id(args, &["date"])?;

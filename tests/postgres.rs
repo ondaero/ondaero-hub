@@ -237,6 +237,26 @@ async fn full(path: &Path) -> Vec<String> {
             params![last],
         ),
         (
+            "INSERT INTO roadmap_ideas (task_id, fingerprint, created_ms) VALUES (?, 'idea', 1)",
+            params![last],
+        ),
+        (
+            "INSERT INTO roadmap_development (idea_id, development_id) SELECT ?, id FROM tasks WHERE id<>? ORDER BY id LIMIT 1",
+            params![last, last],
+        ),
+        (
+            "INSERT INTO roadmap_votes (card_id, voter, choice) VALUES ('card','one',1),('card','two',-1)",
+            params![],
+        ),
+        (
+            "INSERT INTO member_task_rank (person_id, task_id, rank) VALUES (?, ?, 'U')",
+            params![anna, last],
+        ),
+        (
+            "INSERT INTO member_view_sort (person_id, view, sort) VALUES (?, 'my_day', 'manual')",
+            params![anna],
+        ),
+        (
             "INSERT INTO task_reports (id, task_id, outcome, summary, created_by, created_ms) \
              VALUES ('r', ?, 'passed', 'x', ?, 1)",
             params![last, anna],
@@ -283,7 +303,16 @@ async fn a_full_file_is_imported_whole() {
         .await
         .unwrap();
     let mut db = database.acquire().await.unwrap();
-    for table in ["users", "tasks", "kv", "devices", "roadmap_cards"] {
+    for table in [
+        "users",
+        "tasks",
+        "kv",
+        "devices",
+        "roadmap_cards",
+        "roadmap_ideas",
+        "roadmap_development",
+        "roadmap_votes",
+    ] {
         let rows: i64 = db
             .query_row(&format!("SELECT COUNT(*) FROM {table}"), (), |row| row.get(0))
             .await
@@ -298,6 +327,8 @@ async fn a_full_file_is_imported_whole() {
     }
     assert_eq!(done["tables"]["tasks"]["rows"], TASKS);
     assert_eq!(done["tables"]["roadmap_cards"]["rows"], 1);
+    assert_eq!(done["tables"]["roadmap_development"]["rows"], 1);
+    assert_eq!(done["tables"]["roadmap_votes"]["rows"], 2);
     assert_eq!(std::fs::read(&path).unwrap(), before, "the file was changed");
     // What is kept of it is a whole database, of the version it was.
     let mut kept = common::raw(done["backup"].as_str().unwrap()).await;

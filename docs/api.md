@@ -518,6 +518,7 @@ Not checked:
 - To invite someone to **one board**, check `board_invites` in `GET /api/v1/spaces`. Send `POST /api/v1/board-invites` with `{"list_id":"…","email":"guest@example.org","role":"viewer"}`. Only the owner of a shared workspace can invite. Use `editor` to allow changes to the board and tasks. A known contact's `person_id` can replace `email`. The reply `{"status":"processed"}` does not confirm account existence. Delivery is in-app for an existing account on this hub. There is no email delivery or fallback to workspace access.
 - Board invitations expire in seven days. They appear in `GET /api/v1/invites` with `list_id` and the board title in `space_name`. Use the existing acceptance and pending revocation endpoints with the encoded invite ID. Acceptance creates a board-specific group with ID `board:<list_id>` for navigation and role checks. It grants no rights to sibling lists or workspace administration. Existing workspace membership takes precedence.
 - Invite a person who already shares a space with you using `create_invite(space_id,person_id,role)` or REST `POST /api/v1/invites`; anyone else, like an unknown id, is not found (others are invited by email from a device). Role is editor or viewer. Membership changes only after that person accepts via `accept_invite(invite_id)` or `POST /api/v1/invites/{id}/accept`. Their `list_invites` or REST GET shows pending invites; the owner can revoke with `revoke_invite` or REST DELETE. This does not email the recipient.
+- Order by hand: `POST /api/v1/tasks/{id}/move`, `GET /api/v1/order`, `PUT /api/v1/order/views/{view}` and `PUT /api/v1/order/my-day/{id}`, see [task-order.md](task-order.md). A task's `rank` is its place, `null` until someone moves it.
 - For **your own** My Day in a shared workspace, use `list_personal_plan()` and `set_personal_plan(task_id,day)`, or REST `GET /api/v1/personal-plan` and `PUT /api/v1/personal-plan/{task_id}` with `{"day":"YYYY-MM-DD"}`. Pass `null` explicitly to clear a selection. The result lists task IDs and plan dates visible only to the caller. This does not change other members’ plans or the task’s deadline; `my_day` on the legacy task endpoints keeps its previous semantics.
 
 ## Public roadmap (cloud only, schema 20)
@@ -528,15 +529,20 @@ space. The configured ID has no fallback, including to a different space with th
 hides the feed until the original name returns. With the setting empty, the routes return 404.
 By default a task needs separate owner approval. Set `ONDAERO_HUB_ROADMAP_AUTO=1` to publish
 every live task on every live list in that space automatically, including future tasks. Manual
-copies are ignored and all three per-task publication methods return 404 in automatic mode.
-Moving out or deleting removes the card. Moving in publishes it. Disabling automatic mode
+copies are ignored and all three per-task publication methods return 404 for development tasks in automatic mode.
+Moving out or deleting removes the card. Moving in publishes it, except for inbox submissions. Disabling automatic mode
 restores manual approvals, so check any saved copies before switching modes.
 
-Automatic cards carry only controlled English and Russian topic labels (`title` and `title_ru`),
+Automatic cards carry only controlled English and Russian titles (`title` and `title_ru`),
 a public ID derived with a private per-database salt, a stage, the UTC day of the last task
 update in `updated_ms` and fixed area and platform classifications (possibly no platforms).
-No description, source text, source IDs, links, people, or precise timestamps are returned.
-An unmatched subject gets a neutral product label. Activity counts and dates are public.
+Automatic descriptions (`description` and `description_ru`, up to 160 characters) come from the same public vocabulary. No source text, source IDs, links, people, or precise timestamps are returned.
+Hub matches words locally against the bilingual vocabulary in src/api/roadmap/titles.rs.
+The most specific matching rule wins. No internal text is interpolated or sent to another service.
+For overlapping titles Hub uses predefined platform and activity details where available, then
+an ordinal for remaining ties. Unknown subjects fall back to a broader label. Both languages
+are unique across the full automatic feed before filters or paging. Titles can change with
+edits or similar new tasks, so use the public ID for identity. Activity counts and dates are public.
 
 * `GET /api/v1/roadmap` requires no authentication. Optional `area` and `platform` filters combine.
   Use `offset` (default 0) and `limit` (1–100, default 40). The answer contains `cards`, `total`, `counts`
@@ -563,7 +569,72 @@ An unmatched subject gets a neutral product label. Activity counts and dates are
   Owners must review public wording for privacy, security and commercial sensitivity. Validation
   rejects unknown fields, links with a scheme and common credential markers, but cannot judge meaning.
 
+### Community suggestions and voting (schema 22)
+
+This optional feature requires automatic mode and both ONDAERO_HUB_IDEAS_SPACE_ID and
+ONDAERO_HUB_IDEAS_LIST_ID. Choose a separate private space named Ondaero Community Ideas.
+Its ID must differ from the development space. Never grant website visitors access to the board.
+
+* POST /api/v1/roadmap/ideas takes a JSON title (3–90 characters), description (10–360)
+  and optional blank website field. No contact details or links. Returns 202 with queued=true,
+  never a task ID. Five attempts per hour per address. Exact retries within ten minutes are
+  acknowledged once. Treat visitor text as untrusted input. No account, assignment or email.
+* Only the owner in Web can prepare separate public text on an inbox submission using
+  GET/PUT/DELETE /api/v1/tasks/{id}/roadmap. The response includes idea=true. Platforms
+  can be empty for ideas. A change of column never approves an idea. Unpublishing,
+  moving to another board or deleting removes it. Submissions are excluded from automatic
+  publication even if moved into the development space.
+* The first page of GET /api/v1/roadmap has a separate ideas array. Ideas never count as
+  development progress. An idea's status is approved, planned, developing, testing, blocked or released.
+  Before linking it follows its inbox column. After linking it follows the development task.
+  Completion overrides the column. Moving between columns
+  keeps the approved text, public id, vote totals and each visitor's choice. No internal column is exposed.
+  With this feature enabled both types of card include votes with
+  up/down counts and mine (-1, 0, 1). An optional X-Roadmap-Voter header carries a random
+  32-digit hexadecimal browser identifier. Without it mine is zero. Use no-store.
+* `GET /api/v1/lists/{id}/roadmap-votes` is for device sessions with read access to that list.
+  Returns `{"community":true,"votes":{"task-id":{"up":4,"down":1},"pending-id":null}}`.
+  When both lists are accessible the optional links map is keyed by local task id. Each entry contains
+  task_id and list_id of the other task plus the current public status. Both tasks show the same votes.
+  The configured inbox also includes idea_stages mapping its column ids to these public stages for Web.
+  The configured inbox includes only website submissions. Null means unpublished. Published ideas with
+  no votes have two zeros. In the configured development space community is false and only automatic
+  cards are counted. No visitor keys or public card IDs are returned. Other lists and disabled voting
+  return 404. This route is independent of owner-only moderation and must never be cached.
+* POST /api/v1/roadmap/votes requires that header and JSON with a public id and choice
+  (-1, 0 to withdraw, 1). Returns the updated counts. One vote per card and browser key,
+  stored as a hash. This is anonymous feedback, not verified unique people. Limit 45
+  requests per address per minute. Both POSTs require same-origin JSON in the browser.
+  SSE refreshes include public idea and vote changes. No submission by itself is published.
+
 For rollback, disable the setting and restart Hub, verify 404 and remove the site link or revert Web.
 Leave the additive table in place. To permanently revoke, unpublish before disabling the endpoint.
 Take a database backup before migration. Older PostgreSQL binaries require their matching schema.
 Do not downgrade a live database or overwrite newer tasks with a backup.
+
+## Personal routines
+
+Personal routines use a separate device-only channel. An API or MCP token grants no access to the
+routine, even to a member of a shared board. Ordinary tasks explicitly created by the user from a
+routine follow the existing task permissions. See [the device protocol](protocol.md).
+
+### Linked development tasks (cloud, schema 23)
+
+Set ONDAERO_HUB_IDEAS_DEVELOPMENT_LIST_ID to a board in the configured development space with an
+In Progress column. Moving an approved submission to the development column of the configured inbox
+creates a single task in the same transaction. Approving a submission already in development also
+creates the task. Both boards must be writable by the actor. Only the approved title and description
+are used. The association survives revisits, editing the copy and revocation. Revocation still removes votes.
+The development task is excluded from standalone automatic cards. Completion or Done displays released,
+Review or Testing displays testing, Blocked displays blocked, In Progress displays developing and other
+columns display planned. If the target leaves the dashboard or is deleted the published idea displays
+approved. The website never receives the internal link or task text.
+A linked task marked complete or placed in Done closes the published submission in the configured
+inbox and moves it to Завершено. Clearing both completion signals reopens it in В разработке.
+This transaction preserves the approved copy, public ID and votes. The website groups released
+ideas separately. A revoked proposal is never published or updated by these transitions.
+## Manual order from MCP
+
+set_task_rank calls the rank-only subset of POST /tasks/{id}/move. get_task_order reads GET /order.
+set_list_sort calls PUT /order/views/{id} for a list. All three share REST access checks.
+See [MCP](mcp.md#manual-board-order).

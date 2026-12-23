@@ -401,6 +401,47 @@ pub async fn set_layout(api: &Api, actor: &Actor, id: &str, args: &Object) -> Re
     Ok(event)
 }
 
+pub async fn personal_order(api: &Api, actor: &Actor) -> Result<Value> {
+    reading!(api, actor, |db, _| tasks::personal_order(db, actor).await)
+}
+
+pub async fn set_sort(api: &Api, actor: &Actor, view: &str, args: &Object) -> Result<Value> {
+    only(args, &["sort"])?;
+    let sort = text(args, "sort")?.ok_or_else(|| invalid("sort", "required"))?;
+    let mut db = api.hub.db().await?;
+    let event = tasks::set_sort(&mut db, actor, view, &sort).await?;
+    api.hub
+        .send_users(&api.hub.lock(), std::slice::from_ref(&actor.user_id), &event);
+    Ok(event)
+}
+
+pub async fn set_day_rank(api: &Api, actor: &Actor, id: &str, args: &Object) -> Result<Value> {
+    only(args, &["rank"])?;
+    if !args.contains_key("rank") {
+        return Err(invalid("rank", "is required (null takes its place away)"));
+    }
+    let rank = text(args, "rank")?;
+    let mut db = api.hub.db().await?;
+    let event = tasks::set_day_rank(&mut db, actor, id, rank.as_deref()).await?;
+    api.hub
+        .send_users(&api.hub.lock(), std::slice::from_ref(&actor.user_id), &event);
+    Ok(event)
+}
+
+/// Puts a task somewhere else in its list, column or another list.
+pub async fn move_task(api: &Api, actor: &Actor, id: &str, args: &Object) -> Result<Value> {
+    only(args, &["rank", "list_id", "column_id"])?;
+    let place = tasks::Place::of(args)?;
+    reading!(api, actor, |db, _| work::not_anothers(db, actor, id).await)?;
+    let changed = changing!(api, actor, "edited", |db, _| tasks::move_task(db, actor, id, &place)
+        .await)?;
+    reading!(api, actor, |_db, clock| Ok(written(
+        &changed.task,
+        clock,
+        !changed.same
+    )))
+}
+
 pub async fn set_personal_plan(api: &Api, actor: &Actor, id: &str, args: &Object) -> Result<Value> {
     only(args, &["day"])?;
     if !args.contains_key("day") {

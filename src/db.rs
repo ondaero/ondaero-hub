@@ -658,6 +658,7 @@ impl Database {
         Ok(Db {
             conn: Some(conn),
             cloud: self.cloud,
+            idea_boards: None,
             depth: 0,
             undo: None,
             _place: place.ok().flatten(),
@@ -690,6 +691,7 @@ enum Conn {
 pub struct Db {
     conn: Option<Conn>,
     pub(crate) cloud: bool,
+    pub(crate) idea_boards: Option<crate::tasks::IdeaBoards>,
     /// Open transactions: the first and the savepoints in it.
     depth: u32,
     /// The outermost transaction that was dropped without a commit: rolled back before anything else is done.

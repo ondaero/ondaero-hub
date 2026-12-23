@@ -79,7 +79,7 @@ async fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         };
         let mut store = Store::open(&path).await.unwrap();
         let db = store.connection();
-        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 22);
+        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 25);
         let version: i64 = db.query_row("PRAGMA user_version", (), |row| row.get(0)).await.unwrap();
         assert_eq!(version, ondaero_hub::store::SCHEMA_VERSION, "{fixture}");
         let users = columns(db, "users").await;
@@ -254,6 +254,8 @@ async fn act(ws: &mut Ws, others: &[String]) {
     }
     ws.send(json!({"t": "media", "data": {"title": SECRET, "artist": SECRET}}))
         .await;
+    ws.send(json!({"t": "routine", "op": "publish", "peers": others, "state": {"title": SECRET, "key": SECRET}}))
+        .await;
     ws.send(json!({"t": "settings", "data": {"note": SECRET, "battery_low": 20}}))
         .await;
     ws.send(json!({"t": "timer", "action": "start", "args": {}})).await;
@@ -283,6 +285,9 @@ async fn act(ws: &mut Ws, others: &[String]) {
             json!({"list_id":format!("{SECRET}-list"),"layout":"board"}),
         ),
         ("plan_set", json!({"task_id": task, "day": "2026-12-18"})),
+        ("sort_set", json!({"view": format!("{SECRET}-list"), "sort": "manual"})),
+        ("day_rank_set", json!({"task_id": task, "rank": "V"})),
+        ("task_move", json!({"task_id": task, "rank": "V"})),
         (
             "invite_email",
             json!({"space_id": SECRET, "email": "nobody@example.test"}),
@@ -2045,7 +2050,7 @@ enum Case {
     SelfHost,
 }
 
-const CASES: [(&str, Case); 72] = [
+const CASES: [(&str, Case); 77] = [
     (
         "/mcp",
         Case::Test("a_cloud_hub_serves_mcp_to_api_tokens_and_oauth_clients"),
@@ -2082,12 +2087,17 @@ const CASES: [(&str, Case); 72] = [
     ("/api/v1/openapi.json", Case::Open),
     ("/v1/invites", Case::Own),
     ("/v1/devices", Case::Own),
+    (
+        "/v1/routine",
+        Case::Test("even_a_shared_board_does_not_share_a_routine"),
+    ),
     ("/api/v1/me", Case::Own),
     ("/api/v1/me/export", Case::Own),
     ("/api/v1/lists", Case::Own),
     ("/api/v1/people", Case::Own),
     ("/api/v1/spaces", Case::Own),
     ("/api/v1/personal-plan", Case::Own),
+    ("/api/v1/order", Case::Own),
     ("/api/v1/board-invites", Case::Probe),
     ("/api/v1/invites", Case::Own),
     ("/api/v1/tasks", Case::Own),
@@ -2100,6 +2110,9 @@ const CASES: [(&str, Case); 72] = [
     ("/api/v1/lists/{id}/layout", Case::Probe),
     ("/api/v1/spaces/{space}/members/{person}", Case::Probe),
     ("/api/v1/personal-plan/{id}", Case::Probe),
+    ("/api/v1/order/views/{id}", Case::Probe),
+    ("/api/v1/order/my-day/{id}", Case::Probe),
+    ("/api/v1/tasks/{id}/move", Case::Probe),
     ("/api/v1/invites/{id}/accept", Case::Probe),
     ("/api/v1/invites/{id}", Case::Probe),
     ("/api/v1/tasks/{id}", Case::Probe),
@@ -2312,7 +2325,7 @@ async fn no_route_reaches_another_account() {
                 "{id}",
                 match path {
                     _ if path.starts_with("/v1/attachments") => &attachment,
-                    _ if path.starts_with("/api/v1/lists") => &list,
+                    _ if path.starts_with("/api/v1/lists") || path.starts_with("/api/v1/order/views") => &list,
                     _ if path.starts_with("/api/v1/invites") => "binvite000001",
                     _ if path.starts_with("/api/v1/tokens") => &token,
                     _ if path.starts_with("/api/v1/calendars/events") => "bevent",
@@ -2337,6 +2350,9 @@ async fn no_route_reaches_another_account() {
             "{person}" => json!({"role": "viewer"}),
             "board-invites" => json!({"list_id":list,"role":"viewer","email":"guest@example.org"}),
             "layout" => json!({"layout":"board"}),
+            "{id}" if path.contains("order/views") => json!({"sort": "manual"}),
+            "{id}" if path.contains("order/my-day") => json!({"rank": "V"}),
+            "move" => json!({"rank": "V"}),
             "my-day" => json!({"date": "2026-12-18"}),
             "reminder" => json!({"at": "2026-12-19T10:00:00Z"}),
             "comments" => json!({"text": "taken"}),
@@ -3062,6 +3078,54 @@ async fn a_device_that_sends_too_much_is_let_go() {
     client.connect_ws(&world.a.tokens[0]).await;
 }
 
+#[tokio::test]
+async fn even_a_shared_board_does_not_share_a_routine() {
+    let hub = TestHub::start_cloud().await;
+    let owner = common::account(&hub, "one@example.test").await;
+    let other = common::account(&hub, "two@example.test").await;
+    common::share_a_space(&mut hub.hub.db().await.unwrap(), &owner, &other).await;
+    let (phone, _) = common::device_for(&hub, &owner, "Phone", "phone", "owner").await;
+    let (web, id) = common::device_for(&hub, &owner, "Browser", "web", "owner").await;
+    let (stranger, foreign) = common::device_for(&hub, &other, "Other", "windows", "owner").await;
+    let c = hub.client();
+    let (mut p, w) = c.connect_ws(&phone).await;
+    assert_eq!(w["routine"]["peers"], json!([id]));
+    let (mut browser, _) = c.connect_ws(&web).await;
+    p.send(json!({"t":"routine","op":"publish","state":{"title":"Private","key":"routine:1","auto":true},"peers":[id,foreign]})).await;
+    assert_eq!(browser.next_of("routine").await["state"]["title"], "Private");
+    let (mut outsider, info) = c.connect_ws(&stranger).await;
+    assert!(info["routine"].is_null());
+    outsider
+        .send(json!({"t":"routine","op":"done","id":"x","key":"routine:1"}))
+        .await;
+    browser.send(json!({"t":"routine","op":"shutdown","id":"bad"})).await;
+    assert_eq!(
+        c.get("/v1/routine", Some(&web)).await.json()["state"]["title"],
+        "Private"
+    );
+    assert!(c.get("/v1/routine", Some(&stranger)).await.json()["state"].is_null());
+    assert_eq!(
+        c.post("/v1/routine", Some(&web), json!({"op":"done","key":"old","id":"bad"}))
+            .await
+            .status,
+        409
+    );
+    assert_eq!(
+        c.post(
+            "/v1/routine",
+            Some(&web),
+            json!({"op":"done","key":"routine:1","id":"ok2"})
+        )
+        .await
+        .status,
+        200
+    );
+    let e = p.next_of("routine_event").await;
+    assert_eq!(e["id"], format!("{id}:ok2"));
+    assert_eq!(e["from"], id);
+    assert_eq!(e["op"], "done");
+}
+
 // The e-mail of an account changes: its old mailbox hears of it, and may take the account back
 
 /// Changes the e-mail of `token`'s account to `to`, with the code from `inbox`.
@@ -3194,4 +3258,164 @@ async fn an_undo_link_runs_out_and_never_takes_anothers_address() {
     assert_eq!(hub.db().await.execute(aged, ()).await.unwrap(), 1);
     assert_eq!(client.get(&link, None).await.status, 404);
     assert_eq!(client.request("POST", &link, None, None).await.status, 404);
+}
+
+// The app stores' reviewers: one address, one code that lasts
+
+const REVIEW_EMAIL: &str = "review-0123456789abcdef@example.test";
+const REVIEW_CODE: &str = "482913";
+
+async fn review_hub(change: impl FnOnce(&mut ondaero_hub::config::Cloud)) -> TestHub {
+    let mut cloud = ondaero_hub::config::Cloud::new(common::CLOUD_URL);
+    cloud.review = ondaero_hub::config::Review::new(REVIEW_EMAIL, REVIEW_CODE).unwrap();
+    change(&mut cloud);
+    TestHub::start_cloud_with(cloud).await
+}
+
+async fn review_signin(hub: &TestHub, code: &str, extra: Value) -> common::Reply {
+    let mut body = signin_body(REVIEW_EMAIL, &joining::proof(code, common::CLOUD_URL));
+    for (key, value) in extra.as_object().unwrap() {
+        body[key] = value.clone();
+    }
+    hub.client().post("/v1/email-signin", None, body).await
+}
+
+#[tokio::test]
+async fn a_reviewer_signs_in_again_and_again_with_no_mail_and_no_yes() {
+    // Neither sign-up being closed nor "another device says yes" stands in the way.
+    let hub = review_hub(|cloud| {
+        cloud.signup_open = false;
+        cloud.limits.devices = 3;
+    })
+    .await;
+    let inbox = mail_on(&hub);
+    let client = hub.client();
+    let asked = client
+        .post(
+            "/v1/email-code",
+            None,
+            json!({"email": REVIEW_EMAIL, "intent": "signin"}),
+        )
+        .await;
+    assert_eq!(asked.status, 202, "{}", asked.text());
+
+    let first = review_signin(&hub, REVIEW_CODE, json!({})).await.json();
+    assert_eq!(
+        (&first["status"], &first["created"]),
+        (&json!("approved"), &json!(true))
+    );
+    let person = first["person_id"].clone();
+    let (mut line, welcome) = client.connect_ws(first["token"].as_str().unwrap()).await;
+    assert_eq!(welcome["me"]["email"], REVIEW_EMAIL);
+    // More phones than an account may have: the one connected stays, an older one makes room.
+    let mut last = Value::Null;
+    for _ in 0..6 {
+        let next = review_signin(&hub, REVIEW_CODE, json!({"intent": "signin"})).await;
+        assert_eq!(next.status, 200, "{}", next.text());
+        last = next.json();
+        assert_eq!((&last["status"], &last["created"]), (&json!("approved"), &json!(false)));
+        assert_eq!(last["person_id"], person);
+    }
+    assert_eq!(line.next_of("device_signed_in").await["via"], "email");
+    for token in [&first["token"], &last["token"]] {
+        let devices = client.get("/v1/devices", token.as_str()).await;
+        assert_eq!(devices.status, 200);
+        assert_eq!(devices.json()["devices"].as_array().unwrap().len(), 3);
+    }
+    // It is a whole account: it writes tasks.
+    let made = client
+        .post(
+            "/api/v1/tasks",
+            last["token"].as_str(),
+            json!({"title": "From a review"}),
+        )
+        .await;
+    assert_eq!(made.status, 201, "{}", made.text());
+    assert!(inbox.lock().unwrap().is_empty(), "nothing is mailed to the address");
+}
+
+#[tokio::test]
+async fn a_reviewer_deletes_the_account_and_the_next_one_starts_anew() {
+    let hub = review_hub(|_| {}).await;
+    let inbox = mail_on(&hub);
+    let client = hub.client();
+    let first = review_signin(&hub, REVIEW_CODE, json!({})).await.json();
+    let token = first["token"].as_str();
+    assert_eq!(
+        client.post("/v1/account/delete-code", token, json!({})).await.status,
+        200
+    );
+    let delete = |code: &str| json!({"proof": joining::proof(code, common::CLOUD_URL)});
+    let wrong = client.post("/v1/account/delete", token, delete("000000")).await;
+    assert_eq!(wrong.status, 403);
+    let gone = client.post("/v1/account/delete", token, delete(REVIEW_CODE)).await;
+    assert_eq!(gone.status, 200, "{}", gone.text());
+    let next = review_signin(&hub, REVIEW_CODE, json!({})).await.json();
+    assert_eq!(next["created"], true);
+    assert_ne!(next["person_id"], first["person_id"]);
+    assert!(inbox.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_review_code_opens_nothing_but_the_review_account() {
+    let hub = review_hub(|_| {}).await;
+    let inbox = mail_on(&hub);
+    let client = hub.client();
+    // Another address: the code is nothing there, to sign in or to delete.
+    let other = email_signin(&hub, &inbox, "person@example.test", json!({}))
+        .await
+        .json();
+    let proof = joining::proof(REVIEW_CODE, common::CLOUD_URL);
+    let asked = client
+        .post("/v1/email-signin", None, signin_body("person@example.test", &proof))
+        .await;
+    assert_eq!(asked.status, 403);
+    let token = other["token"].as_str();
+    let deleted = client.post("/v1/account/delete", token, json!({"proof": proof})).await;
+    assert_eq!(deleted.status, 403);
+    // The reviewer sees nothing of that person.
+    let review = review_signin(&hub, REVIEW_CODE, json!({})).await.json();
+    let devices = client.get("/v1/devices", review["token"].as_str()).await.json();
+    assert_eq!(devices["devices"].as_array().unwrap().len(), 1);
+
+    // An ordinary account that has the address already is never opened by it.
+    let hub = review_hub(|_| {}).await;
+    common::account(&hub, REVIEW_EMAIL).await;
+    assert_eq!(review_signin(&hub, REVIEW_CODE, json!({})).await.status, 403);
+}
+
+#[tokio::test]
+async fn the_review_code_is_not_guessed_and_an_operator_stops_it() {
+    let hub = review_hub(|_| {}).await;
+    let first = review_signin(&hub, REVIEW_CODE, json!({})).await.json();
+    for n in 0..joining::REVIEW_WRONG_PER_HOUR {
+        // As if each came from another client.
+        hub.hub.lock().mailed.wrong = joining::Window::new(20, 600);
+        assert_eq!(review_signin(&hub, &format!("{n:06}"), json!({})).await.status, 403);
+    }
+    hub.hub.lock().mailed.wrong = joining::Window::new(20, 600);
+    assert_eq!(review_signin(&hub, REVIEW_CODE, json!({})).await.status, 429);
+
+    hub.hub.lock().mailed = joining::MailedCodes::default();
+    assert_eq!(review_signin(&hub, REVIEW_CODE, json!({})).await.status, 200);
+    let person = first["person_id"].as_str().unwrap();
+    let mut db = hub.hub.db().await.unwrap();
+    hub.hub.set_disabled(&mut db, person, true).await.unwrap();
+    drop(db);
+    let stopped = review_signin(&hub, REVIEW_CODE, json!({})).await;
+    assert_eq!(stopped.json()["error"]["code"], "account_disabled");
+}
+
+#[tokio::test]
+async fn without_the_setting_there_is_no_review_sign_in() {
+    let hub = TestHub::start_cloud().await;
+    let inbox = mail_on(&hub);
+    assert_eq!(review_signin(&hub, REVIEW_CODE, json!({})).await.status, 403);
+    // The address is one like any other.
+    let asked = hub
+        .client()
+        .post("/v1/email-code", None, json!({"email": REVIEW_EMAIL}))
+        .await;
+    assert_eq!(asked.status, 202);
+    assert_eq!(inbox.lock().unwrap().len(), 1);
 }

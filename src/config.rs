@@ -46,6 +46,51 @@ impl Default for Limits {
     }
 }
 
+/// The shortest part before `@` of the review address: it is half of the secret, so nobody may guess it.
+const REVIEW_NAME_MIN: usize = 20;
+
+/// The app stores' reviewers' way in (`ONDAERO_HUB_REVIEW_EMAIL`, `ONDAERO_HUB_REVIEW_CODE`): this one address signs
+/// in with this one code, again and again, and nothing is ever mailed to it.
+#[derive(Clone)]
+pub struct Review {
+    /// As `tasks::clean_email` gives it.
+    pub email: String,
+    pub code: String,
+}
+
+impl Review {
+    /// Both or neither. The errors never repeat what was given.
+    pub fn new(email: &str, code: &str) -> Result<Option<Review>, String> {
+        if email.is_empty() && code.is_empty() {
+            return Ok(None);
+        }
+        if email.is_empty() || code.is_empty() {
+            return Err("ONDAERO_HUB_REVIEW_EMAIL and ONDAERO_HUB_REVIEW_CODE go together".into());
+        }
+        let email = crate::tasks::clean_email(email).ok_or("ONDAERO_HUB_REVIEW_EMAIL is not an e-mail address")?;
+        if email.split('@').next().unwrap_or_default().len() < REVIEW_NAME_MIN {
+            return Err(format!(
+                "ONDAERO_HUB_REVIEW_EMAIL is too easy to guess ({REVIEW_NAME_MIN} characters before the @ at least)"
+            ));
+        }
+        // What the apps take as an e-mailed code.
+        if code.len() != crate::joining::DIGITS || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("ONDAERO_HUB_REVIEW_CODE is six digits".into());
+        }
+        Ok(Some(Review {
+            email,
+            code: code.to_string(),
+        }))
+    }
+}
+
+/// Never in a log.
+impl std::fmt::Debug for Review {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Review(..)")
+    }
+}
+
 /// What only a cloud hub has.
 #[derive(Clone, Debug)]
 pub struct Cloud {
@@ -59,10 +104,15 @@ pub struct Cloud {
     /// Optional public roadmap source, exactly one space id.
     pub roadmap: String,
     pub roadmap_auto: bool,
+    pub ideas_space: String,
+    pub ideas_list: String,
+    pub ideas_development_list: String,
     /// Whether an e-mail with no account yet may make one (`ONDAERO_HUB_SIGNUP=open`); closed by default.
     pub signup_open: bool,
     /// A verified, single-use sign-in code suffices even for an account with existing devices.
     pub email_code_only: bool,
+    /// Off (`None`) unless the operator sets it.
+    pub review: Option<Review>,
     pub limits: Limits,
     /// Proxies whose `X-Forwarded-For` is believed (`ONDAERO_HUB_TRUSTED_PROXIES`, CIDRs).
     pub trusted_proxies: Vec<crate::net::Cidr>,
@@ -80,10 +130,14 @@ impl Cloud {
             app_url: public_url.clone(),
             roadmap: String::new(),
             roadmap_auto: false,
+            ideas_space: String::new(),
+            ideas_list: String::new(),
+            ideas_development_list: String::new(),
             mcp_url: format!("{public_url}/mcp"),
             public_url,
             signup_open: true,
             email_code_only: false,
+            review: None,
             limits: Limits::default(),
             trusted_proxies: Vec::new(),
             admin_port: None,
@@ -449,8 +503,12 @@ impl Config {
                     mcp_url,
                     roadmap: setting("ROADMAP_SPACE_ID", ""),
                     roadmap_auto: setting("ROADMAP_AUTO", "") == "1",
+                    ideas_space: setting("IDEAS_SPACE_ID", ""),
+                    ideas_list: setting("IDEAS_LIST_ID", ""),
+                    ideas_development_list: setting("IDEAS_DEVELOPMENT_LIST_ID", ""),
                     signup_open,
                     email_code_only,
+                    review: Review::new(&secret(source, "REVIEW_EMAIL")?, &secret(source, "REVIEW_CODE")?)?,
                     limits: Limits {
                         storage: count(source, "ACCOUNT_STORAGE", Limits::default().storage)?,
                         file: count(source, "FILE_MAX", Limits::default().file)?,
@@ -640,6 +698,35 @@ mod tests {
             wrong.push((key, value));
             assert!(parse(&wrong).is_err(), "{key}={value}");
         }
+    }
+
+    #[test]
+    fn the_review_sign_in_is_off_unless_wholly_set() {
+        let review = |email: &str, code: &str| {
+            let mut pairs = CLOUD.to_vec();
+            pairs.extend([("REVIEW_EMAIL", email), ("REVIEW_CODE", code)]);
+            parse(&pairs).map(|config| config.cloud.unwrap().review)
+        };
+        const EMAIL: &str = "Review-0123456789abcdef@example.test";
+        assert!(parse(&CLOUD).unwrap().cloud.unwrap().review.is_none());
+        assert!(review("", "").unwrap().is_none());
+        let set = review(EMAIL, "482913").unwrap().unwrap();
+        assert_eq!((set.email, set.code), (EMAIL.to_lowercase(), "482913".to_string()));
+        for (email, code) in [
+            (EMAIL, ""),
+            ("", "482913"),
+            ("review@example.test", "482913"),
+            ("no address, but a long one", "482913"),
+            (EMAIL, "48291"),
+            (EMAIL, "48291a"),
+        ] {
+            let error = review(email, code).unwrap_err();
+            assert!(!error.contains("4829") && !error.contains("example"), "{error}");
+        }
+        let mut pairs = CLOUD.to_vec();
+        pairs.extend([("REVIEW_EMAIL", EMAIL), ("REVIEW_CODE", "482913")]);
+        let shown = format!("{:?}", parse(&pairs).unwrap());
+        assert!(!shown.contains("482913") && !shown.to_lowercase().contains("review-0123"));
     }
 
     #[test]

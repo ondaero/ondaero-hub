@@ -32,6 +32,7 @@ pub mod net;
 pub mod pomodoro;
 pub mod py;
 pub mod random;
+mod routines;
 pub mod storage;
 pub mod store;
 pub mod tasks;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! One explicitly configured cloud space. Public responses never serialize a Task.
+//! One automatic feed and a separate, explicitly moderated suggestions inbox. Public responses never serialize a Task.
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -27,6 +27,9 @@ use crate::{
     tasks, work,
 };
 
+mod community;
+mod titles;
+
 const SPACE: &str = "Ondaero Development Dashboard";
 const PLATFORMS: &[&str] = &["Web", "Windows", "Linux", "Android", "Hub"];
 const AREAS: &[&str] = &["workspace", "devices", "island", "integrations", "cloud"];
@@ -35,6 +38,9 @@ pub fn routes() -> Router<Arc<Api>> {
     Router::new()
         .route("/api/v1/roadmap", get(page))
         .route("/api/v1/roadmap/events", get(events))
+        .route("/api/v1/roadmap/ideas", axum::routing::post(community::submit))
+        .route("/api/v1/roadmap/votes", axum::routing::post(community::vote))
+        .route("/api/v1/lists/{id}/roadmap-votes", get(community::list_votes))
         .route("/api/v1/tasks/{id}/roadmap", get(manage).put(manage).delete(manage))
 }
 
@@ -71,10 +77,13 @@ async fn manage(
     method: Method,
     bytes: Bytes,
 ) -> Answer {
-    let space = source(&api)?;
-    if automatic(&api) {
-        return Err(missing());
-    }
+    let ideas = automatic(&api);
+    let (space, board, name) = if ideas {
+        let (space, list) = community::inbox(&api)?;
+        (space, list, community::SPACE)
+    } else {
+        (source(&api)?, "", SPACE)
+    };
     let who = actor(&api, &headers, Door::Rest).await?;
     agents::own_app(&who).map_err(fail(&api))?;
     let mut db = api.hub.db().await?;
@@ -82,15 +91,28 @@ async fn manage(
     let sql = format!(
         "SELECT t.list_id FROM tasks t JOIN lists l ON l.id=t.list_id AND l.space_id=t.space_id
         JOIN spaces s ON s.id=t.space_id JOIN space_members m ON m.space_id=s.id
-        WHERE t.id=? AND t.deleted=0 AND l.deleted=0 AND s.id=? AND s.name=? AND m.user_id=? AND m.role='owner'{}",
+        WHERE t.id=? AND t.deleted=0 AND l.deleted=0 AND s.id=? AND s.name=? AND m.user_id=? AND m.role='owner'{}{}",
+        if ideas {
+            " AND EXISTS(SELECT 1 FROM roadmap_ideas i WHERE i.task_id=t.id)"
+        } else {
+            ""
+        },
         tx.for_update()
     );
     let list: String = tx
-        .query_row(&sql, [&id, space, SPACE, &who.eyes], |r| r.get(0))
+        .query_row(&sql, [&id, space, name, &who.eyes], |r| r.get(0))
         .await
         .optional()?
         .ok_or_else(missing)?;
+    if ideas && list != board {
+        return Err(missing());
+    }
     if method == Method::DELETE {
+        tx.execute(
+            "DELETE FROM roadmap_votes WHERE card_id IN (SELECT public_id FROM roadmap_cards WHERE task_id=?)",
+            [&id],
+        )
+        .await?;
         tx.execute("DELETE FROM roadmap_cards WHERE task_id=?", [&id]).await?;
     } else if method == Method::PUT {
         let args = body(&bytes)?;
@@ -105,7 +127,7 @@ async fn manage(
             .get("platforms")
             .and_then(Value::as_array)
             .filter(|a| {
-                !a.is_empty()
+                (ideas || !a.is_empty())
                     && a.len() <= PLATFORMS.len()
                     && a.iter()
                         .enumerate()
@@ -126,8 +148,25 @@ async fn manage(
         )
         .await
         .optional()?;
+    let development = if ideas && method == Method::PUT && tx.idea_boards.is_some() {
+        let task = tasks::get_task(&mut tx, &who, &id).await.map_err(fail(&api))?;
+        tasks::start_development(&mut tx, &who, &task)
+            .await
+            .map_err(fail(&api))?
+    } else {
+        None
+    };
     tx.commit().await?;
-    Ok(reply(StatusCode::OK, &json!({"card":card})))
+    if let Some(task) = development {
+        api.hub
+            .task_changed(&mut db, &tasks::Changed::of(None, task, &who.user_id))
+            .await;
+    }
+    let mut result = json!({"card":card});
+    if ideas {
+        result["idea"] = json!(true);
+    }
+    Ok(reply(StatusCode::OK, &result))
 }
 
 fn fields(r: &crate::db::Row) -> crate::db::Result<Value> {
@@ -249,10 +288,9 @@ fn topic(list: &str, title: &str) -> (&'static str, &'static str, &'static str) 
 
 type Rows = Vec<(Value, Option<i64>)>;
 
-async fn automatic_rows(api: &Api, space: &str) -> Result<Rows, Problem> {
+async fn roadmap_salt(api: &Api) -> Result<&String, Problem> {
     // Keep anonymous references stable across restarts and replicas without storing any task copy.
-    let salt = api
-        .roadmap
+    api.roadmap
         .salt
         .get_or_try_init(|| async {
             let mut db = api.hub.db().await?;
@@ -268,8 +306,16 @@ async fn automatic_rows(api: &Api, space: &str) -> Result<Rows, Problem> {
                 .map(str::to_owned)
                 .ok_or_else(missing)
         })
-        .await?;
-    Ok(api
+        .await
+}
+
+fn automatic_id(salt: &str, space: &str, task: &str) -> String {
+    digest(&format!("{salt}:{space}:{task}"))[..16].to_owned()
+}
+
+async fn automatic_rows(api: &Api, space: &str) -> Result<Rows, Problem> {
+    let salt = roadmap_salt(api).await?;
+    let mut rows = api
         .hub
         .db()
         .await?
@@ -278,6 +324,8 @@ async fn automatic_rows(api: &Api, space: &str) -> Result<Rows, Problem> {
          FROM tasks t JOIN lists l ON l.id=t.list_id AND l.space_id=t.space_id
          JOIN spaces s ON s.id=t.space_id
          WHERE s.id=? AND s.name=? AND t.deleted=0 AND l.deleted=0
+         AND NOT EXISTS(SELECT 1 FROM roadmap_ideas i WHERE i.task_id=t.id)
+         AND NOT EXISTS(SELECT 1 FROM roadmap_development d WHERE d.development_id=t.id)
          ORDER BY t.updated_ms / 86400000 DESC,t.id",
             [space, SPACE],
             |r| {
@@ -285,6 +333,7 @@ async fn automatic_rows(api: &Api, space: &str) -> Result<Rows, Problem> {
                 let (area, en, ru) = topic(&r.get::<_, String>(2)?, &title);
                 let platforms: Vec<_> = PLATFORMS
                     .iter()
+                    .copied()
                     .filter(|_| !matches!(en, "Product improvements" | "Product reliability"))
                     .filter(|p| {
                         title
@@ -292,17 +341,21 @@ async fn automatic_rows(api: &Api, space: &str) -> Result<Rows, Problem> {
                             .any(|w| w.eq_ignore_ascii_case(p))
                     })
                     .collect();
-                let id = digest(&format!("{salt}:{space}:{}", r.get::<_, String>(0)?));
+                let name = titles::choose(&title, (en, ru), &platforms);
+                let id = automatic_id(salt, space, &r.get::<_, String>(0)?);
                 let date = r.get::<_, i64>(3)?.max(0) / 86_400_000 * 86_400_000;
                 let stage = status(r.get::<_, i64>(4)? != 0, r.get(5)?, r.get(6)?);
                 Ok((
-                    json!({"id": &id[..16], "title":en, "title_ru":ru, "status":stage,
+                    json!({"id": id, "status":stage,
                 "area":area, "platforms":platforms, "updated_ms":date}),
                     r.get::<_, Option<i64>>(7)?,
+                    name,
                 ))
             },
         )
-        .await?)
+        .await?;
+    titles::assign(&mut rows);
+    Ok(rows.into_iter().map(|(card, done, _)| (card, done)).collect())
 }
 
 async fn approved_rows(api: &Api, space: &str) -> Result<Rows, Problem> {
@@ -415,7 +468,8 @@ async fn page(State(api): Shared, Address(ip): Address, uri: Uri, headers: Heade
     if !(1..=100).contains(&limit) {
         return Err(Problem::invalid("limit", "expected 1 to 100"));
     }
-    let data = snapshot(&api, platform, area, stage, offset as usize, limit).await?;
+    let mut data = snapshot(&api, platform, area, stage, offset as usize, limit).await?;
+    community::decorate(&api, &mut data, offset == 0, community::visitor(&headers)).await?;
     // Conditional requests only. Never put a revocable response in a shared or persistent cache.
     let tag = format!("\"{}\"", digest(&data.to_string()));
     let mut response = if headers.get(header::IF_NONE_MATCH).is_some_and(|v| v == tag.as_str()) {
@@ -455,7 +509,7 @@ async fn events(State(api): Shared, Address(ip): Address) -> Answer {
                 if updates.receiver_count() == 0 {
                     continue;
                 }
-                let mark = snapshot(&api, "", "", "", 0, usize::MAX)
+                let mark = community::public_snapshot(&api)
                     .await
                     .map(|v| digest(&v.to_string()))
                     .unwrap_or_default();

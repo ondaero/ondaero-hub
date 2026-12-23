@@ -26,6 +26,7 @@ use crate::store::{CLOCK_AHEAD_MS, TOMBSTONE_MS, now_ms};
 
 pub const TITLE_MAX: usize = 500;
 pub const NOTE_MAX: usize = 60_000;
+const RANK_MAX: usize = 200;
 pub const TAGS_MAX: usize = 20;
 pub const TAG_MAX: usize = 32;
 pub const SUBTASKS_MAX: usize = 100;
@@ -379,6 +380,167 @@ pub async fn set_layout(db: &mut Db, actor: &Actor, list: &str, layout: &str) ->
     )
     .await?;
     Ok(json!({"t":"team_layout_changed","list_id":list,"layout":layout}))
+}
+
+/// The view of `member_view_sort` that is not a list.
+pub const MY_DAY: &str = "my_day";
+
+/// A place in an order made by hand: texts compared byte by byte. One ending in `0` has no place just before it.
+pub fn valid_rank(text: &str) -> bool {
+    (1..=RANK_MAX).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric()) && !text.ends_with('0')
+}
+
+fn rank_field(text: &str) -> Result<String> {
+    if valid_rank(text) {
+        Ok(text.into())
+    } else {
+        Err(invalid("rank", "1 to 200 of 0-9, A-Z and a-z, not ending in 0"))
+    }
+}
+
+/// Puts a task somewhere else: among its list's tasks, in another column or another list. Only these fields change, so
+/// it needs no version: whoever edits the task meanwhile loses nothing, and the last of two moves counts.
+pub async fn move_task(db: &mut Db, actor: &Actor, id: &str, to: &Place) -> Result<Changed> {
+    let mut tx = db.begin().await?;
+    let db = &mut *tx;
+    let before = task_to_change(db, actor, id).await?;
+    let mut task = before.clone();
+    if let Some(list_id) = to.list_id.as_deref().filter(|list| *list != task.list_id) {
+        let list = list_to_fill(db, list_id).await?.ok_or(Error::NotFound("list"))?;
+        write_board(db, actor, &list.id).await?;
+        task.list_id = list.id;
+        task.space_id = list.space_id;
+        task.column_id = None;
+        step_owners(db, &mut task, &before.subtasks, false).await?;
+    }
+    match &to.column_id {
+        Change::Keep => {}
+        Change::Clear => task.column_id = None,
+        Change::Set(column) => task.column_id = Some(column_field(db, &task.list_id, column).await?),
+    }
+    match &to.rank {
+        Change::Keep => {}
+        Change::Clear => task.rank = None,
+        Change::Set(rank) => task.rank = Some(rank_field(rank)?),
+    }
+    let changed = finish(db, actor, &before, task).await?;
+    tx.commit().await?;
+    Ok(changed)
+}
+
+/// Where `move_task` puts a task.
+#[derive(Clone, Debug, Default)]
+pub struct Place {
+    pub rank: Change<String>,
+    pub list_id: Option<String>,
+    pub column_id: Change<String>,
+}
+
+impl Place {
+    pub fn of(args: &Object) -> Result<Place> {
+        Ok(Place {
+            rank: Change::of(args, "rank")?,
+            list_id: match Change::of(args, "list_id")? {
+                Change::Keep => None,
+                Change::Set(list) => Some(list),
+                Change::Clear => return Err(invalid("list_id", "a task stays in a list")),
+            },
+            column_id: Change::of(args, "column_id")?,
+        })
+    }
+}
+
+/// Effective sorts for this caller and their personal My day positions.
+pub async fn personal_order(db: &mut Db, actor: &Actor) -> Result<Value> {
+    let space = crate::config::setting("MANUAL_ORDER_SPACE_ID", "");
+    order_with_default(db, actor, space.trim()).await
+}
+
+/// A board guest sees a synthetic space, so match the real space only after checking list access.
+/// Defaults are computed at read time for new members and boards. An explicit sort always wins.
+pub async fn order_with_default(db: &mut Db, actor: &Actor, space: &str) -> Result<Value> {
+    let view = lists_view(&actor.eyes);
+    let sorts = format!(
+        "SELECT p.view, p.sort FROM member_view_sort p WHERE p.person_id = ?1 AND (p.view = '{MY_DAY}' \
+         OR EXISTS (SELECT 1 FROM {view} a WHERE a.user_id = ?2 AND a.list_id = p.view))"
+    );
+    let ranks = format!(
+        "SELECT p.task_id, p.rank FROM member_task_rank p JOIN tasks t ON t.id = p.task_id AND t.deleted = 0 \
+         JOIN {view} a ON a.list_id = t.list_id AND a.user_id = ?2 WHERE p.person_id = ?1"
+    );
+    let mut found = Vec::new();
+    for query in [sorts, ranks] {
+        let rows: Vec<(String, String)> = db
+            .query_map(&query, [&actor.user_id, &actor.eyes], |r| Ok((r.get(0)?, r.get(1)?)))
+            .await?;
+        found.push(Value::Object(
+            rows.into_iter().map(|(key, value)| (key, json!(value))).collect(),
+        ));
+    }
+    let ranks = found.pop();
+    let mut sorts = found.pop().unwrap_or_else(|| json!({}));
+    if !space.is_empty() {
+        let visible = format!(
+            "SELECT a.list_id FROM {view} a JOIN lists l ON l.id = a.list_id \
+             WHERE a.user_id = ?1 AND l.space_id = ?2"
+        );
+        let ids: Vec<String> = db
+            .query_map(&visible, [actor.eyes.as_str(), space], |row| row.get(0))
+            .await?;
+        for id in ids {
+            if sorts.get(&id).is_none() {
+                sorts[id] = json!("manual");
+            }
+        }
+    }
+    Ok(json!({"sorts": sorts, "day_ranks": ranks}))
+}
+
+/// Whether the person sees a list (or My day) in the order made by hand.
+pub async fn set_sort(db: &mut Db, actor: &Actor, view: &str, sort: &str) -> Result<Value> {
+    if !actor.write {
+        return Err(Error::Scope);
+    }
+    if view != MY_DAY {
+        list_role(db, &actor.eyes, view).await?.ok_or(Error::NotFound("list"))?;
+    }
+    if !matches!(sort, "auto" | "manual") {
+        return Err(invalid("sort", "expected auto or manual"));
+    }
+    db.execute(
+        "INSERT INTO member_view_sort (person_id, view, sort) VALUES (?, ?, ?) \
+         ON CONFLICT(person_id, view) DO UPDATE SET sort = excluded.sort",
+        params![actor.user_id, view, sort],
+    )
+    .await?;
+    Ok(json!({"t": "team_order_changed", "view": view, "sort": sort}))
+}
+
+/// Where the person has a task in their own My day: its list, the task and everyone else's day stay as they are, so a
+/// viewer may too.
+pub async fn set_day_rank(db: &mut Db, actor: &Actor, task_id: &str, rank: Option<&str>) -> Result<Value> {
+    if !actor.write {
+        return Err(Error::Scope);
+    }
+    get_task(db, actor, task_id).await?;
+    match rank {
+        Some(rank) => {
+            db.execute(
+                "INSERT INTO member_task_rank (person_id, task_id, rank) VALUES (?, ?, ?) \
+                 ON CONFLICT(person_id, task_id) DO UPDATE SET rank = excluded.rank",
+                params![actor.user_id, task_id, rank_field(rank)?],
+            )
+            .await?
+        }
+        None => {
+            db.execute(
+                "DELETE FROM member_task_rank WHERE person_id = ? AND task_id = ?",
+                [&actor.user_id, task_id],
+            )
+            .await?
+        }
+    };
+    Ok(json!({"t": "team_order_changed", "task_id": task_id, "rank": rank}))
 }
 
 pub(crate) async fn write_board(db: &mut Db, actor: &Actor, list: &str) -> Result<()> {
@@ -1677,6 +1839,26 @@ pub async fn add_account(db: &mut Db, name: &str, email: &str, time_zone: Option
     Ok(person)
 }
 
+/// How the reviewers' account came (`users.created_via`).
+const REVIEW: &str = "review";
+
+/// The app stores' reviewers' account (`config::Review`), marked as such: their code opens no other.
+pub async fn add_review_account(db: &mut Db, email: &str, time_zone: Option<&str>) -> Result<String> {
+    let mut tx = db.begin().await?;
+    let person = add_account(&mut tx, "Reviewer", email, time_zone).await?;
+    tx.execute("UPDATE users SET created_via = ? WHERE id = ?", [REVIEW, &person])
+        .await?;
+    tx.commit().await?;
+    Ok(person)
+}
+
+pub async fn is_review_account(db: &mut Db, person: &str) -> Result<bool> {
+    let via: Option<String> = db
+        .query_row("SELECT created_via FROM users WHERE id = ?", [person], |row| row.get(0))
+        .await?;
+    Ok(via.as_deref() == Some(REVIEW))
+}
+
 /// An IANA time zone this hub knows (`Europe/Kyiv`).
 pub fn valid_time_zone(name: &str) -> bool {
     name.len() <= 64 && jiff::tz::TimeZone::get(name).is_ok()
@@ -2272,6 +2454,8 @@ pub struct Task {
     pub attachments: Vec<Value>,
     /// Its board column: one of its list's columns, else `None` (shown in the first one).
     pub column_id: Option<String>,
+    /// Where it was put by hand among its list's tasks (`valid_rank`); `None`: where its making puts it.
+    pub rank: Option<String>,
     pub version: i64,
 }
 
@@ -2340,6 +2524,7 @@ fn task_of(row: &Row) -> crate::db::Result<Task> {
         assignees: string_column(row, "assignees")?,
         attachments: json_column(row, "attachments")?,
         column_id: text_column(row, "column_id")?,
+        rank: text_column(row, "rank")?,
         version: int_column(row, "version")?.unwrap_or(1),
     })
 }
@@ -2384,8 +2569,195 @@ pub async fn newer(db: &mut Db, known: &Task) -> Result<Option<(Task, bool)>> {
     })
 }
 
+// Public values are fixed. Never expose a private column label or id to website visitors.
+pub(crate) fn idea_stage(name: &str) -> &'static str {
+    match name.trim().to_lowercase().replace(['_', '-'], " ").as_str() {
+        "в разработке" | "в работе" | "в процессе" | "in development" | "in progress" | "doing" => {
+            "developing"
+        }
+        "тестирование" | "тесты" | "testing" | "test" | "qa" => "testing",
+        "завершено" | "готово" | "сделано" | "выполнено" | "done" | "released" => {
+            "released"
+        }
+        _ => "approved",
+    }
+}
+
+pub(crate) struct IdeaBoards {
+    inbox: String,
+    community: String,
+    dashboard: String,
+    destination: String,
+}
+
+impl IdeaBoards {
+    pub(crate) fn configured(c: &crate::config::Cloud) -> Option<Self> {
+        if !c.roadmap_auto
+            || c.roadmap.is_empty()
+            || c.ideas_space.is_empty()
+            || c.ideas_list.is_empty()
+            || c.ideas_development_list.is_empty()
+            || c.roadmap == c.ideas_space
+        {
+            return None;
+        }
+        Some(Self {
+            inbox: c.ideas_list.clone(),
+            community: c.ideas_space.clone(),
+            dashboard: c.roadmap.clone(),
+            destination: c.ideas_development_list.clone(),
+        })
+    }
+}
+
+// The caller holds the submission row lock. The move, new task and unique association commit together.
+// A submission moved before approval is eligible only once its owner publishes the reviewed copy.
+pub(crate) async fn start_development(db: &mut Db, actor: &Actor, task: &Task) -> Result<Option<Task>> {
+    let Some(boards) = &db.idea_boards else { return Ok(None) };
+    if task.list_id != boards.inbox || task.space_id != boards.community || task.done || task.column_id.is_none() {
+        return Ok(None);
+    }
+    let (dashboard, destination) = (boards.dashboard.clone(), boards.destination.clone());
+    let approved = db
+        .query_row(
+            "SELECT c.headline,c.description,l.columns FROM roadmap_cards c
+         JOIN roadmap_ideas i ON i.task_id=c.task_id
+         JOIN lists l ON l.id=c.list_id AND l.space_id=c.space_id
+         JOIN spaces s ON s.id=l.space_id
+         WHERE c.task_id=? AND c.list_id=? AND c.space_id=? AND l.deleted=0 AND s.name='Ondaero Community Ideas'
+         AND NOT EXISTS (SELECT 1 FROM roadmap_development d WHERE d.idea_id=c.task_id)",
+            [&task.id, &task.list_id, &task.space_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .await
+        .optional()?;
+    let Some((headline, description, columns)) = approved else {
+        return Ok(None);
+    };
+    if !columns_of_text(columns)
+        .iter()
+        .any(|c| Some(&c.id) == task.column_id.as_ref() && idea_stage(&c.name) == "developing")
+    {
+        return Ok(None);
+    }
+    write_board(db, actor, &destination).await?;
+    let sql = format!(
+        "SELECT l.columns FROM lists l JOIN spaces s ON s.id=l.space_id
+        WHERE l.id=? AND s.id=? AND s.name='Ondaero Development Dashboard' AND l.deleted=0{}",
+        db.for_share()
+    );
+    let columns = db
+        .query_row(&sql, [&destination, &dashboard], |r| r.get::<_, Option<String>>(0))
+        .await
+        .optional()?
+        .ok_or(Error::NotFound("list"))?;
+    let column = crate::work::column_for(&columns_of_text(columns), "in_progress")
+        .ok_or_else(|| invalid("column_id", "development board needs an In Progress column"))?;
+    let now = now_ms();
+    let development = Task {
+        id: crate::random::id(),
+        title: title(&headline)?,
+        note: note(&description)?,
+        created_ms: now,
+        updated_ms: now,
+        created_by: actor.user_id.clone(),
+        space_id: dashboard,
+        list_id: destination,
+        column_id: Some(column),
+        version: 1,
+        ..Task::default()
+    };
+    save(db, &development).await?;
+    db.execute(
+        "INSERT INTO roadmap_development(idea_id,development_id) VALUES(?,?)",
+        [&task.id, &development.id],
+    )
+    .await?;
+    Ok(Some(development))
+}
+
+// A pre-authorized link drives only completion and the inbox column. The initiating client
+// never receives the companion task. Device notifications use each task's own audience.
+async fn sync_idea_completion(db: &mut Db, before: &Task, task: &Task) -> Result<Option<Changed>> {
+    let Some(boards) = &db.idea_boards else { return Ok(None) };
+    if task.space_id != boards.dashboard || before.space_id != task.space_id {
+        return Ok(None);
+    }
+    let (inbox, community) = (boards.inbox.clone(), boards.community.clone());
+    let link = db
+        .query_row(
+            "SELECT x.idea_id,l.columns FROM roadmap_development x
+         JOIN lists l ON l.id=? AND l.space_id=? AND l.deleted=0
+         JOIN spaces s ON s.id=l.space_id AND s.name='Ondaero Development Dashboard'
+         WHERE x.development_id=?",
+            [&task.list_id, &task.space_id, &task.id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .await
+        .optional()?;
+    let Some((id, columns)) = link else { return Ok(None) };
+    let done_column = crate::work::column_for(&columns_of_text(columns), "done");
+    let released = |t: &Task| t.done || (done_column.is_some() && t.column_id == done_column);
+    let done = released(task);
+    if before.list_id == task.list_id && done == released(before) {
+        return Ok(None);
+    }
+    let Some((old, false)) = task_held(db, &id).await? else {
+        return Ok(None);
+    };
+    if old.space_id != community || old.list_id != inbox {
+        return Ok(None);
+    }
+    let columns = db
+        .query_row(
+            "SELECT l.columns FROM roadmap_cards c JOIN roadmap_ideas i ON i.task_id=c.task_id
+         JOIN lists l ON l.id=c.list_id AND l.space_id=c.space_id AND l.deleted=0
+         JOIN spaces s ON s.id=l.space_id AND s.name='Ondaero Community Ideas'
+         WHERE c.task_id=? AND c.list_id=? AND c.space_id=?",
+            [&id, &inbox, &community],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .await
+        .optional()?;
+    let Some(columns) = columns else { return Ok(None) };
+    let stage = if done { "released" } else { "developing" };
+    let mut idea = old.clone();
+    if let Some(column) = columns_of_text(columns)
+        .into_iter()
+        .find(|c| idea_stage(&c.name) == stage)
+    {
+        idea.column_id = Some(column.id);
+    }
+    if idea.done != done {
+        idea.done = done;
+        idea.done_at_ms = done.then(now_ms);
+    }
+    if idea == old {
+        return Ok(None);
+    }
+    idea.touched();
+    save(db, &idea).await?;
+    Ok(Some(Changed::of(Some(&old), idea, "")))
+}
+
 // Public dates track status changes, never edits to private notes, assignments or reminders.
-async fn roadmap_change(db: &mut Db, before: &Task, task: &Task) -> Result<()> {
+async fn roadmap_change(db: &mut Db, actor: &Actor, before: &Task, task: &Task) -> Result<Option<Box<Changed>>> {
+    let mut companion = None;
+    if before.done != task.done || before.column_id != task.column_id || before.list_id != task.list_id {
+        companion = sync_idea_completion(db, before, task).await?.map(Box::new);
+        db.execute(
+            "UPDATE roadmap_cards SET updated_ms=? WHERE task_id IN
+            (SELECT idea_id FROM roadmap_development WHERE development_id=?)",
+            params![now_ms(), task.id],
+        )
+        .await?;
+    }
     if before.list_id != task.list_id || before.space_id != task.space_id {
         db.execute("DELETE FROM roadmap_cards WHERE task_id = ?", [&task.id])
             .await?;
@@ -2396,15 +2768,38 @@ async fn roadmap_change(db: &mut Db, before: &Task, task: &Task) -> Result<()> {
         )
         .await?;
     }
-    Ok(())
+    if companion.is_none() && (before.column_id != task.column_id || before.done != task.done) {
+        companion = start_development(db, actor, task)
+            .await?
+            .map(|t| Box::new(Changed::of(None, t, &actor.user_id)));
+    }
+    Ok(companion)
+}
+
+/// Intake at a locked, operator-selected inbox. Visitors cannot choose any other task fields.
+pub(crate) async fn receive_idea(db: &mut Db, space: &str, list: &str, heading: &str, details: &str) -> Result<Task> {
+    let now = now_ms();
+    let task = Task {
+        id: crate::random::id(),
+        title: title(&format!("Идея с сайта · {heading}"))?,
+        note: note(details)?,
+        created_ms: now,
+        updated_ms: now,
+        list_id: list.to_owned(),
+        space_id: space.to_owned(),
+        version: 1,
+        ..Task::default()
+    };
+    save(db, &task).await?;
+    Ok(task)
 }
 
 async fn save(db: &mut Db, task: &Task) -> Result<()> {
     db.execute(
         "INSERT INTO tasks (id, title, done, done_at_ms, created_ms, updated_ms, deleted, due_ms, list_id, space_id, \
          created_by, note, due_date, due_time, plan_day, remind_at_ms, remind_sent_ms, remind_devices, version, \
-         remind_repeat, remind_by, pinned, tags, subtasks, assignees, attachments, column_id) \
-         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET \
+         remind_repeat, remind_by, pinned, tags, subtasks, assignees, attachments, column_id, rank) \
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET \
          title = excluded.title, done = excluded.done, done_at_ms = excluded.done_at_ms, \
          updated_ms = excluded.updated_ms, deleted = 0, due_ms = excluded.due_ms, list_id = excluded.list_id, \
          space_id = excluded.space_id, note = excluded.note, due_date = excluded.due_date, \
@@ -2412,7 +2807,7 @@ async fn save(db: &mut Db, task: &Task) -> Result<()> {
          remind_sent_ms = excluded.remind_sent_ms, remind_devices = excluded.remind_devices, version = excluded.version, \
          remind_repeat = excluded.remind_repeat, remind_by = excluded.remind_by, pinned = excluded.pinned, \
          tags = excluded.tags, subtasks = excluded.subtasks, assignees = excluded.assignees, \
-         attachments = excluded.attachments, column_id = excluded.column_id",
+         attachments = excluded.attachments, column_id = excluded.column_id, rank = excluded.rank",
         params![
             task.id,
             task.title,
@@ -2440,6 +2835,7 @@ async fn save(db: &mut Db, task: &Task) -> Result<()> {
             json_text(task.assignees.clone()),
             json_text(task.attachments.clone()),
             task.column_id,
+            task.rank,
         ],
     ).await?;
     Ok(())
@@ -2469,6 +2865,7 @@ impl Task {
             "assignee_ids": self.assignees,
             "attachments": self.attachments,
             "column_id": self.column_id,
+            "rank": self.rank,
             "version": self.version,
         })
     }
@@ -2511,6 +2908,7 @@ impl Task {
             "assignee_ids": self.assignees,
             "attachments": self.attachments,
             "column_id": self.column_id,
+            "rank": self.rank,
             "created_at": utc(self.created_ms),
             "updated_at": utc(self.updated_ms),
             "version": self.version,
@@ -3135,6 +3533,7 @@ pub struct Patch {
 
 pub struct Changed {
     pub task: Task,
+    pub(crate) companion: Option<Box<Changed>>,
     /// It was already so: nothing was written, nobody is told.
     pub same: bool,
     /// Its list moved it to another space: the devices of the old one are told it is gone there.
@@ -3159,6 +3558,7 @@ impl Changed {
             .cloned()
             .collect();
         Changed {
+            companion: None,
             left_list: before.filter(|b| b.list_id != task.list_id).map(|b| b.list_id.clone()),
             task,
             same: false,
@@ -3179,8 +3579,9 @@ async fn finish(db: &mut Db, actor: &Actor, before: &Task, mut task: Task) -> Re
     task.assignees = keep_assignees(db, &task.list_id, &task.assignees).await?;
     task.touched();
     save(db, &task).await?;
-    roadmap_change(db, before, &task).await?;
-    Ok(Changed::of(Some(before), task, &actor.user_id))
+    let mut changed = Changed::of(Some(before), task, &actor.user_id);
+    changed.companion = roadmap_change(db, actor, before, &changed.task).await?;
+    Ok(changed)
 }
 
 /// Of `people`, those who may change tasks in `list` (each once, at most `ASSIGNEES_MAX`).
@@ -3722,6 +4123,13 @@ pub async fn device_put(db: &mut Db, user: &str, clock: &Clock, put: &Object) ->
             _ => None,
         };
     }
+    if let Some(rank) = put.get("rank") {
+        match rank.as_str() {
+            Some(text) if valid_rank(text) => task.rank = Some(text.into()),
+            None if rank.is_null() => task.rank = None,
+            _ => {}
+        }
+    }
     if put.contains_key("due_date") {
         // A device of the Tasks screen: the date and time as they are.
         let date = put.get("due_date").and_then(Value::as_str).and_then(valid_date);
@@ -3789,11 +4197,12 @@ pub async fn device_put(db: &mut Db, user: &str, clock: &Clock, put: &Object) ->
     task.version += 1;
     task.updated_ms = updated;
     save(db, &task).await?;
+    let mut changed = Changed::of(before.as_ref(), task, user);
     if let Some(previous) = &before {
-        roadmap_change(db, previous, &task).await?;
+        changed.companion = roadmap_change(db, &actor, previous, &changed.task).await?;
     }
     tx.commit().await?;
-    Ok(Some(Changed::of(before.as_ref(), task, user)))
+    Ok(Some(changed))
 }
 
 /// Deletes a task for everyone who sees it: the space it was in, and when.
@@ -4019,6 +4428,7 @@ async fn erase_list(tx: &mut Db, id: &str, space: String, updated: i64) -> Resul
         "INSERT INTO retired_objects VALUES ('list', ?) ON CONFLICT DO NOTHING",
         "DELETE FROM comments WHERE task_id IN (SELECT id FROM tasks WHERE list_id = ?)",
         "DELETE FROM tasks WHERE list_id = ?",
+        "DELETE FROM member_view_sort WHERE view = ?",
         "DELETE FROM lists WHERE id = ?",
     ] {
         tx.execute(sql, [id]).await?;
@@ -4494,7 +4904,9 @@ pub async fn delete_account(db: &mut Db, person: &str) -> Result<Option<DeletedA
                 format!("DELETE FROM attachments WHERE task_id {in_space}"),
                 format!("DELETE FROM comments WHERE task_id {in_space}"),
                 format!("DELETE FROM member_task_plan WHERE task_id {in_space}"),
+                format!("DELETE FROM member_task_rank WHERE task_id {in_space}"),
                 "DELETE FROM tasks WHERE space_id = ?".to_string(),
+                "DELETE FROM member_view_sort WHERE view IN (SELECT id FROM lists WHERE space_id = ?)".to_string(),
                 "DELETE FROM lists WHERE space_id = ?".to_string(),
                 "DELETE FROM space_invites WHERE space_id = ?".to_string(),
                 "DELETE FROM email_space_invites WHERE space_id = ?".to_string(),
@@ -4600,6 +5012,8 @@ pub async fn delete_account(db: &mut Db, person: &str) -> Result<Option<DeletedA
         "DELETE FROM external_identity_bindings WHERE person_id = ?1",
         "DELETE FROM person_state WHERE person_id = ?1",
         "DELETE FROM member_task_plan WHERE person_id = ?1",
+        "DELETE FROM member_task_rank WHERE person_id = ?1",
+        "DELETE FROM member_view_sort WHERE person_id = ?1",
         "DELETE FROM users WHERE id = ?1",
     ] {
         tx.execute(sql, [person]).await?;
@@ -4662,6 +5076,7 @@ pub async fn export(db: &mut Db, actor: &Actor, clock: &Clock) -> Result<Value> 
         "tasks": tasks.iter().map(|task| task.api(clock)).collect::<Vec<_>>(),
         "comments": comments,
         "plan": plan,
+        "order": personal_order(db, actor).await?,
         "attachments": attachments,
     }))
 }

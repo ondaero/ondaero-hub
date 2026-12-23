@@ -199,7 +199,7 @@ impl MeshState {
     }
 }
 
-async fn mesh_get(db: &mut Db, mesh: &Mesh, key: &str) -> crate::db::Result<Value> {
+pub(crate) async fn mesh_get(db: &mut Db, mesh: &Mesh, key: &str) -> crate::db::Result<Value> {
     match mesh {
         Mesh::Hub => db.get(key).await,
         Mesh::Person(person) => {
@@ -218,7 +218,7 @@ async fn mesh_get(db: &mut Db, mesh: &Mesh, key: &str) -> crate::db::Result<Valu
     }
 }
 
-async fn mesh_put(db: &mut Db, mesh: &Mesh, key: &str, value: &Value) -> crate::db::Result<()> {
+pub(crate) async fn mesh_put(db: &mut Db, mesh: &Mesh, key: &str, value: &Value) -> crate::db::Result<()> {
     match mesh {
         Mesh::Hub => db.put(key, value).await,
         Mesh::Person(person) => {
@@ -519,7 +519,9 @@ impl Hub {
 
     /// A connection to the database. One at a time (see `db`): what needs it gets it from its caller.
     pub async fn db(&self) -> crate::db::Result<Db> {
-        self.database.acquire().await
+        let mut db = self.database.acquire().await?;
+        db.idea_boards = self.cloud().and_then(tasks::IdeaBoards::configured);
+        Ok(db)
     }
 
     /// As `db`, for a device's message: it waits for longer. Its socket is read no further meanwhile, so the device
@@ -591,6 +593,30 @@ impl Hub {
         self.mail.get().is_some()
     }
 
+    /// The reviewers' sign-in, if `email` is its address.
+    pub fn review(&self, email: &str) -> Option<&crate::config::Review> {
+        self.cloud()?.review.as_ref().filter(|review| review.email == email)
+    }
+
+    /// Makes room for one more device of the reviewers' account: each review comes from a new phone, and nobody signs
+    /// the old ones out. Those not connected go first, then the ones seen longest ago.
+    pub async fn review_room(&self, db: &mut Db, person: &str, most: usize) -> crate::db::Result<()> {
+        while db.count_devices_of(person).await? >= most.max(1) {
+            let oldest = {
+                let st = self.lock();
+                st.devices
+                    .of(person)
+                    .min_by_key(|device| (st.sockets.contains_key(&device.id), device.last_seen_ms))
+                    .map(|device| device.id.clone())
+            };
+            let Some(oldest) = oldest else { break };
+            if !self.remove_device(db, &oldest, 4001, "removed").await? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Hands an e-mail to the queue: whether it was taken.
     pub fn send_mail(&self, to: &str, subject: &str, text: &str) -> bool {
         self.send_mail_with_reply_to(to, subject, text, None)
@@ -603,6 +629,10 @@ impl Hub {
         text: &str,
         reply_to: Option<lettre::Address>,
     ) -> bool {
+        // Nobody reads the reviewers' address: nothing goes there.
+        if self.review(to).is_some() {
+            return true;
+        }
         let taken = self.mail.get().is_some_and(|mail| mail(to, subject, text, reply_to));
         let counter = if taken { &self.mails_queued } else { &self.mails_refused };
         counter.fetch_add(1, Ordering::Relaxed);
@@ -1479,6 +1509,9 @@ impl Hub {
         let mut db = self.db_patiently().await?;
         let db = &mut db;
         match kind {
+            "routine" => {
+                crate::routines::handle(self, db, device, message).await?;
+            }
             "event" => {
                 let data = match message.get("data") {
                     Some(Value::Object(data)) => data.clone(),
@@ -1625,6 +1658,29 @@ impl Hub {
                     let event = tasks::set_layout(db, &actor, field("list_id")?, field("layout")?).await?;
                     self.send_users(&self.lock(), std::slice::from_ref(&actor.user_id), &event);
                     Ok(event)
+                }
+                "sort_set" => {
+                    let event = tasks::set_sort(db, &actor, field("view")?, field("sort")?).await?;
+                    self.send_users(&self.lock(), std::slice::from_ref(&actor.user_id), &event);
+                    Ok(event)
+                }
+                "day_rank_set" => {
+                    let rank = match message.get("rank") {
+                        Some(Value::Null) => None,
+                        Some(Value::String(rank)) => Some(rank.as_str()),
+                        _ => return Err(tasks::invalid("rank", "provide a rank or null")),
+                    };
+                    let event = tasks::set_day_rank(db, &actor, field("task_id")?, rank).await?;
+                    self.send_users(&self.lock(), std::slice::from_ref(&actor.user_id), &event);
+                    Ok(event)
+                }
+                "task_move" => {
+                    let place = tasks::Place::of(message)?;
+                    let changed = tasks::move_task(db, &actor, field("task_id")?, &place).await?;
+                    if !changed.same {
+                        self.task_changed(db, &changed).await;
+                    }
+                    Ok(json!({"task": changed.task.wire()}))
                 }
                 "plan_set" => {
                     let task_id = field("task_id")?;
@@ -2264,6 +2320,13 @@ impl Hub {
     }
 
     pub async fn task_changed(self: &Arc<Self>, db: &mut Db, changed: &tasks::Changed) {
+        if let Some(linked) = &changed.companion {
+            self.announce_task(db, linked).await;
+        }
+        self.announce_task(db, changed).await;
+    }
+
+    async fn announce_task(self: &Arc<Self>, db: &mut Db, changed: &tasks::Changed) {
         let task = &changed.task;
         let _turn = self.turn(&format!("task:{}", task.id)).await;
         // Another change of it may have been kept and told since this one was: the last thing told is how it is now.

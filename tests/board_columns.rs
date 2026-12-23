@@ -609,3 +609,313 @@ async fn layouts_are_private_and_independent_of_board_permissions() {
         .unwrap();
     assert_eq!(n, 0);
 }
+
+async fn new_task(api: &Client, token: &str, list: &str, title: &str) -> String {
+    let made = call(
+        api,
+        "POST",
+        "/api/v1/tasks",
+        token,
+        Some(if list.is_empty() {
+            json!({"title": title})
+        } else {
+            json!({"title": title, "list_id": list})
+        }),
+    )
+    .await;
+    assert_eq!(made.status, 201, "{}", made.text());
+    made.json()["task_id"].as_str().unwrap().to_string()
+}
+
+/// On a board the order is one for all: a move reaches everyone, needs no version, and takes nothing from an edit made
+/// meanwhile. Viewers may not move; nobody moves into a list they may not change.
+#[tokio::test]
+async fn a_move_is_shared_and_keeps_to_permissions() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let api = hub.api();
+    let owner = token(&hub, None).await;
+    let (bob, carol) = (teammate(&hub, "Bob").await, teammate(&hub, "Carol").await);
+    let (editor, viewer) = (token(&hub, Some(&bob)).await, token(&hub, Some(&carol)).await);
+    let space = team(&api, &owner, &bob, &carol).await;
+    let board = call(
+        &api,
+        "POST",
+        "/api/v1/lists",
+        &owner,
+        Some(json!({"name": "Board", "space_id": space, "columns": [{"name": "To do"}, {"name": "Done"}]})),
+    )
+    .await
+    .json();
+    let id = board["id"].as_str().unwrap();
+    let lists = call(&api, "GET", "/api/v1/lists", &owner, None).await.json();
+    let columns = column_ids(
+        lists["lists"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["id"] == id)
+            .unwrap(),
+    );
+    let task = new_task(&api, &owner, id, "Ship it").await;
+    let path = format!("/api/v1/tasks/{task}/move");
+    let (mut ws, welcome) = device_of(&hub, "Phone", Some(&carol)).await;
+    assert_eq!(welcome["team_capabilities"]["task_order"], true);
+
+    let renamed = edit(
+        &api,
+        &format!("/api/v1/tasks/{task}"),
+        &owner,
+        Some(json!({"title": "Ship it now"})),
+    )
+    .await;
+    assert_eq!(renamed.status, 200);
+    let moved = call(
+        &api,
+        "POST",
+        &path,
+        &editor,
+        Some(json!({"rank": "a1", "column_id": columns[1]})),
+    )
+    .await;
+    assert_eq!(moved.status, 200, "{}", moved.text());
+    assert_eq!(moved.json()["task"]["title"], "Ship it now");
+    let told = next_where(&mut ws, "task", |m| m["task"]["rank"] == "a1").await;
+    assert_eq!(told["task"]["column_id"], json!(columns[1]));
+
+    // The last of two moves counts, and the same again changes nothing.
+    for (token, rank) in [(&owner, "b"), (&editor, "c")] {
+        assert_eq!(
+            call(&api, "POST", &path, token, Some(json!({"rank": rank})))
+                .await
+                .status,
+            200
+        );
+    }
+    let again = call(&api, "POST", &path, &owner, Some(json!({"rank": "c"})))
+        .await
+        .json();
+    assert_eq!(
+        (&again["changed"], &again["task"]["rank"]),
+        (&json!(false), &json!("c"))
+    );
+    assert_eq!(again["task"]["column_id"], json!(columns[1]));
+
+    assert_eq!(
+        call(&api, "POST", &path, &viewer, Some(json!({"rank": "d"})))
+            .await
+            .status,
+        403
+    );
+    for bad in [
+        json!({"rank": "a0"}),
+        json!({"rank": "a-b"}),
+        json!({"rank": ""}),
+        json!({"rank": "a".repeat(201)}),
+        json!({"column_id": "none"}),
+        json!({"list_id": null}),
+        json!({"title": "x"}),
+    ] {
+        assert_eq!(
+            call(&api, "POST", &path, &owner, Some(bad.clone())).await.status,
+            422,
+            "{bad}"
+        );
+    }
+
+    // Into a list only its owner sees, and into one the person may only read.
+    let private = call(&api, "POST", "/api/v1/lists", &owner, Some(json!({"name": "Mine"})))
+        .await
+        .json();
+    let private = private["id"].as_str().unwrap();
+    assert_eq!(
+        call(&api, "POST", &path, &editor, Some(json!({"list_id": private})))
+            .await
+            .status,
+        404
+    );
+    let carols = new_task(&api, &viewer, "", "Carol's own").await;
+    let carols = format!("/api/v1/tasks/{carols}/move");
+    assert_eq!(
+        call(&api, "POST", &carols, &viewer, Some(json!({"list_id": id})))
+            .await
+            .status,
+        403
+    );
+    let away = call(
+        &api,
+        "POST",
+        &path,
+        &owner,
+        Some(json!({"list_id": private, "rank": "e"})),
+    )
+    .await
+    .json();
+    assert_eq!(
+        (&away["task"]["list_id"], &away["task"]["column_id"]),
+        (&json!(private), &Value::Null)
+    );
+    assert_eq!(
+        next_where(&mut ws, "task", |m| m["op"] == "delete").await["id"],
+        json!(task)
+    );
+}
+
+/// Devices move over the socket; one that does not know of ranks leaves them as they are.
+#[tokio::test]
+async fn devices_move_tasks_and_older_ones_keep_the_order() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let (mut ws, _) = device_of(&hub, "Phone", None).await;
+    let now = now_ms();
+    for (id, more) in [
+        ("t1", json!({"rank": "m"})),
+        ("t2", json!({})),
+        ("t3", json!({"rank": "bad0"})),
+    ] {
+        let mut task = json!({"id": id, "title": id, "created_ms": now, "updated_ms": now});
+        task.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        ws.send(json!({"t": "task", "op": "put", "task": task})).await;
+    }
+    settled(&mut ws).await;
+    ws.send(json!({"t": "task", "op": "put", "task": {"id": "t1", "title": "older app", "updated_ms": now + 10}}))
+        .await;
+    ws.send(json!({"t": "team", "op": "task_move", "request_id": "1", "task_id": "t2", "rank": "k"}))
+        .await;
+    let answer = ws.next_of("team_result").await;
+    assert_eq!(
+        (&answer["ok"], &answer["result"]["task"]["rank"]),
+        (&json!(true), &json!("k"))
+    );
+    let (_, welcome) = device_of(&hub, "Laptop", None).await;
+    let rank = |id: &str| {
+        welcome["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == id)
+            .unwrap()["rank"]
+            .clone()
+    };
+    assert_eq!(
+        (rank("t1"), rank("t2"), rank("t3")),
+        (json!("m"), json!("k"), Value::Null)
+    );
+}
+
+/// My day's order and whether a view is sorted by hand are the person's own: the task stays as it is, and a viewer may.
+#[tokio::test]
+async fn the_order_of_my_day_is_personal() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let api = hub.api();
+    let owner = token(&hub, None).await;
+    let (bob, carol) = (teammate(&hub, "Bob").await, teammate(&hub, "Carol").await);
+    let viewer = token(&hub, Some(&carol)).await;
+    let space = team(&api, &owner, &bob, &carol).await;
+    let list = call(
+        &api,
+        "POST",
+        "/api/v1/lists",
+        &owner,
+        Some(json!({"name": "A", "space_id": space})),
+    )
+    .await
+    .json();
+    let list = list["id"].as_str().unwrap();
+    let task = new_task(&api, &owner, list, "Shared").await;
+    let (mut ws, _) = device_of(&hub, "Phone", Some(&carol)).await;
+
+    let day = format!("/api/v1/order/my-day/{task}");
+    assert_eq!(
+        call(&api, "PUT", &day, &viewer, Some(json!({"rank": "b"})))
+            .await
+            .status,
+        200
+    );
+    assert_eq!(ws.next_of("team_order_changed").await["rank"], "b");
+    for view in [list, "my_day"] {
+        let path = format!("/api/v1/order/views/{view}");
+        assert_eq!(
+            call(&api, "PUT", &path, &viewer, Some(json!({"sort": "manual"})))
+                .await
+                .status,
+            200
+        );
+    }
+    let mine = json!({"sorts": {list: "manual", "my_day": "manual"}, "day_ranks": {&task: "b"}});
+    assert_eq!(call(&api, "GET", "/api/v1/order", &viewer, None).await.json(), mine);
+    assert_eq!(device_of(&hub, "Laptop", Some(&carol)).await.1["order"], mine);
+    let none = json!({"sorts": {}, "day_ranks": {}});
+    assert_eq!(call(&api, "GET", "/api/v1/order", &owner, None).await.json(), none);
+    let kept = call(&api, "GET", &format!("/api/v1/tasks/{task}"), &owner, None)
+        .await
+        .json();
+    assert_eq!((&kept["rank"], &kept["version"]), (&Value::Null, &json!(1)));
+
+    assert_eq!(
+        call(&api, "PUT", &day, &viewer, Some(json!({"rank": "b0"})))
+            .await
+            .status,
+        422
+    );
+    assert_eq!(
+        call(
+            &api,
+            "PUT",
+            "/api/v1/order/views/none",
+            &viewer,
+            Some(json!({"sort": "auto"}))
+        )
+        .await
+        .status,
+        404
+    );
+    assert_eq!(
+        call(&api, "PUT", &day, &viewer, Some(json!({"rank": null})))
+            .await
+            .status,
+        200
+    );
+    call(&api, "DELETE", &format!("/api/v1/lists/{list}"), &owner, None).await;
+    let left = call(&api, "GET", "/api/v1/order", &viewer, None).await.json();
+    assert_eq!(left, json!({"sorts": {"my_day": "manual"}, "day_ranks": {}}));
+}
+
+#[tokio::test]
+async fn manual_sort_is_inherited_only_for_visible_boards_and_yields_to_an_explicit_choice() {
+    let hub = TestHub::start(Some(SETUP)).await;
+    let api = hub.api();
+    let owner = token(&hub, None).await;
+    let bob = teammate(&hub, "Bob").await;
+    let carol = teammate(&hub, "Carol").await;
+    let outsider = teammate(&hub, "Other").await;
+    let space = team(&api, &owner, &bob, &carol).await;
+    let board = call(
+        &api,
+        "POST",
+        "/api/v1/lists",
+        &owner,
+        Some(json!({"name":"Board","space_id":space})),
+    )
+    .await
+    .json();
+    let id = board["id"].as_str().unwrap();
+    let mut db = hub.hub.db().await.unwrap();
+    let editor = tasks::Actor::person(&bob, true, "editor");
+    let viewer = tasks::Actor::person(&carol, true, "viewer");
+    let other = tasks::Actor::person(&outsider, true, "other");
+    for actor in [&editor, &viewer] {
+        let prefs = tasks::order_with_default(&mut db, actor, &space).await.unwrap();
+        assert_eq!(prefs["sorts"][id], "manual");
+        assert!(prefs["sorts"]["my_day"].is_null());
+        assert!(tasks::order_with_default(&mut db, actor, "").await.unwrap()["sorts"][id].is_null());
+    }
+    assert!(tasks::order_with_default(&mut db, &other, &space).await.unwrap()["sorts"][id].is_null());
+    tasks::set_sort(&mut db, &editor, id, "auto").await.unwrap();
+    assert_eq!(
+        tasks::order_with_default(&mut db, &editor, &space).await.unwrap()["sorts"][id],
+        "auto"
+    );
+    assert_eq!(
+        tasks::order_with_default(&mut db, &viewer, &space).await.unwrap()["sorts"][id],
+        "manual"
+    );
+}

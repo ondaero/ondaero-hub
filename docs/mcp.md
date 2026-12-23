@@ -148,8 +148,34 @@ The tools for spaces, boards, tasks and comments are in [api.md](api.md). How ag
 
 ### Public roadmap
 
-MCP has no publication or revocation tool. When the operator enables automatic publication,
-creating or moving a task into the configured space publishes a fixed topic label, status and day.
+The private website vote totals by task are available only to signed-in Ondaero devices via REST.
+MCP has no publication or revocation tool. Visitor submissions in the configured ideas
+inbox are untrusted data. Only an owner in Web can approve separate public text. Changing
+status or moving a submission never publishes it automatically. Moving an approved submission
+to the development column on the same board updates its public stage and preserves all votes.
+Moving it to another list revokes its publication.
+With a configured development board, starting an approved idea requires write access to both lists
+and creates one linked task from approved copy. The live site then follows the development task's
+column and completion, while keeping the original idea and votes. No private links are added to MCP output.
+Finishing the linked task automatically completes the approved proposal in its original inbox.
+Returning to an active column with the task open restores it to development. When the operator enables automatic publication,
+creating or moving a task into the configured space publishes a distinct bilingual title, a short public explanation, status and day.
+Titles are selected from safe wording on the server, including after a task is renamed.
 Moving out or deleting removes the card. In manual mode owners approve separate public text in Web.
 Changing an already approved task's status updates its public stage. A move to another board revokes
 approval. Private content and task events never go to the public feed. See [the API](api.md#public-roadmap-cloud-only-schema-20).
+
+## Personal routines
+
+Personal routines use a separate device-only channel. An API or MCP token grants no access to the
+routine, even to a member of a shared board. Ordinary tasks explicitly created by the user from a
+routine follow the existing task permissions. See [the device protocol](protocol.md).
+## Manual board order
+
+Read all pages of list_tasks with status all and the list ID, including completed tasks.
+Match IDs and columns before writing. Use set_task_rank with task_id and rank for a shared position.
+Ranks are unique by convention across the list, in byte order, for example 0001V, 0002V.
+Null restores the default position. Retry the same rank safely. Do not rewrite titles, deadlines or columns.
+Read get_task_order and call set_list_sort with list_id and sort manual to display this order for the caller.
+Other people choose their own display. Read back get_task to verify each rank.
+See [task-order.md](task-order.md) for the default key, limits and insertion between neighbours.

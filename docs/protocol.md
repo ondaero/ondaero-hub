@@ -356,6 +356,7 @@ token from the header only.
 | `me` | `person_id`, `name`, `email` | this device's person changed their name or e-mail (on any of their devices, or over REST); the spaces they are in get a `member` put with the new name |
 | `device_signed_in` | `device`, `person_id`, `person_name`, `via` (`email` or `invite`) | to owners: a device came in at once with an e-mailed code or a person invite |
 | `team_plan_changed` | `task_id`, `day` (`YYYY-MM-DD` or `null`) | this device's person changed their own My day for a task (on any of their devices) |
+| `team_order_changed` | `task_id`, `rank` or `view`, `sort` | this device's person changed their own order ([task-order.md](task-order.md)) |
 | `team_invites_changed` | — | this device's person was invited to a space, or accepted an invite: ask `invites_list` again |
 | `assistant_chat_result` | `request_id`, `ok`, `messages` or `error` | the answer to `assistant_chat`, to the asking device only |
 
@@ -437,6 +438,7 @@ A task, as the hub sends it, has protocol 2's seven fields and then those of the
   task.
 - `attachments` (`[{id, name, size, mime, created_ms, by}]`): kept by the hub; a put's `attachments` is ignored.
 - `column_id`: its board column (see Board columns below).
+- `rank`: its place in the order made by hand, or `null` ([task-order.md](task-order.md)).
 - A note may be 60,000 characters long.
 
 A device sees, and is told about, only the tasks of the spaces its person is in (the person picked when the device was let in;
@@ -483,6 +485,8 @@ this, so a device keeps these features off:
 
 - `team`: the `team` message below, and `team_result` / `team_invites_changed`.
 - `personal_plan`: `plan_list` and `plan_set`, and `team_plan_changed` ([personal-plan.md](personal-plan.md)).
+- `task_order`: `rank` on tasks, `welcome.order`, and the ops `task_move`, `day_rank_set` and `sort_set`
+  ([task-order.md](task-order.md)).
 - `list_delete`: a device may delete lists (`list` `op: "delete"`); show "Delete list" only when it is there.
 - `board_columns`: lists have board columns and tasks a `column_id` (see Board columns below). Send `columns` and
   `column_id` only when it is there.
@@ -542,3 +546,19 @@ then explicitly sends `approve` or `deny` with id and check. No account is selec
 The PC sends id and secret for `poll` (pending, denied, or ready with a masked account label),
 `cancel` or `finish` after local confirmation. Only a successful finish adds the device and returns
 the normal approved payload with the account email. Expired or reused requests return 404.
+
+## Opt-in personal routines
+
+A phone owner gets eligible device IDs, busy and active flags in welcome.routine. One phone publishes
+a small next-action state with t=routine, op=publish and a list of peers. Only Windows, GNOME and web
+owner devices belonging to that same person may be selected. The next action contains title, key,
+phase, at (milliseconds), auto, done and total. An unselected peer receives no summary. Clear removes
+the route. Disabling a peer sends it a null state.
+
+Selected PCs may send start, resume or shutdown when auto is on. Clients send done, skip or later
+with the current key and a fresh id. The server supplies time and authenticated sender. The phone
+acknowledges routine_event by id with its next publish and asks for pending events with pull=true
+after reconnect. At most 32 outstanding events, maximum replay age 15 minutes. A summary expires
+after 48 hours without refresh. Device authentication also covers GET /v1/routine (private, no-store)
+and POST /v1/routine (actions only, 409 on stale or denied requests). An accepted action is pending
+until the phone publishes its new state. Team feeds and calendars receive no routine events.

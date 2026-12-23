@@ -2,8 +2,21 @@
 
 ## Unreleased
 
+- Cloud hubs: an optional sign-in for app store reviewers, one address with a lasting code (`ONDAERO_HUB_REVIEW_EMAIL`,
+  `ONDAERO_HUB_REVIEW_CODE`). Off by default; it opens only an account of its own.
+
+- Completing a linked development task now closes the approved proposal and moves it to the
+  completed column. Reopening development restores the proposal to the active board.
+
+- Schema 23 links approved suggestions to a dedicated development board. Moving a suggestion into
+  development creates one task using only reviewed copy. The website follows that task with the original votes.
+
+- Approved suggestions now follow their board stage and retain their votes throughout development.
+
+- Ondaero devices can read website vote totals for accessible roadmap lists and rank suggestions in Web.
+
 - **Privacy:** assistants and API tokens no longer see what private calendar events are about, only that the time is
-  taken; they cannot find them by text, change or delete them. Migration 22 has every calendar read again; until then
+  taken; they cannot find them by text, change or delete them. Migration 25 has every calendar read again; until then
   its events count as private.
 - **Security, self-hosted hubs:** the devices of different people no longer see one another. Before, someone invited to
   the hub got the notes of everyone's devices and could send them commands (`reply`, `lock`). Commands, notes, presence,
@@ -13,6 +26,14 @@
 - **Security, cloud hubs:** when an account's e-mail changes, the earlier address is told and can take the account back
   for 7 days (`/v1/email-undo`): every device, API token and connected assistant is then signed out. Until then the code
   that deletes the account goes to that earlier address. Also in 0.10.1.
+- Schema 22 adds an optional private suggestions inbox, owner-approved community ideas and anonymous roadmap votes.
+- Personal routines can share the next action and exchange acknowledged PC events with selected owner devices.
+  This optional device channel is independent of board access, REST personal access tokens and MCP.
+- MCP: set_task_rank, set_list_sort and get_task_order for shared task positions and personal sorting.
+
+- Tasks in an order made by hand: shared on a list or board (`rank`, `POST /tasks/{id}/move`), each person's own in My
+  day, and a choice per view between by hand and by due date ([task-order.md](docs/task-order.md)). Older apps keep
+  working and leave the order as it is. Migration 24.
 - Calendars: a person connects CalDAV, Google or an iCal link; the hub reads them and gives their events to the person's
   apps and, where the person allows it, to assistants (six MCP tools, `GET /calendars…`). Changes and invitations are
   shown first. Migration 21.
@@ -21,6 +42,8 @@
   was done instead of an error.
 - Dates and times are read in the person's own time zone, which they can choose (`PATCH /me` with `time_zone`).
 - `create_list` invites people to the new board (`members`); `list_tags` and `GET /tags`.
+- Public roadmap cards include short English and Russian explanations chosen without reading task notes.
+- Automatic roadmap titles distinguish individual tasks in both languages and stay consistent across pages and filters.
 - Cloud operators may opt in to automatic roadmap cards with fixed bilingual topics, stages and UTC dates. Added stage filtering.
 - Schema 20 adds an opt-in public roadmap for cloud hubs. Only space owners can approve or revoke separate public text.
 - MCP makes up to 25 tasks or lists at once (`create_tasks`, `create_lists`), changes single steps (`create_subtasks`,

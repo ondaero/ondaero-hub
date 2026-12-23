@@ -1,7 +1,7 @@
 # Database
 
 SQLite for a self-hosted hub, PostgreSQL 17 for the cloud. The schema has the same version on both:
-22 in `main`. The latest release, 0.10.1, has only SQLite, schema 13.
+25 in `main`. The latest release, 0.10.1, has only SQLite, schema 13.
 
 ## Tables
 
@@ -14,6 +14,8 @@ SQLite for a self-hosted hub, PostgreSQL 17 for the cloud. The schema has the sa
 | `tasks` | tasks, reminders, tags, subtasks, assignees, `version` | `lists`, `spaces` |
 | `member_task_plan` | a person's own My day in a shared space | `tasks`, `users` |
 | `member_list_layout` | how a person sees a list | `lists`, `users` |
+| `member_task_rank` | a person's own order of My day ([task-order.md](task-order.md)) | `tasks`, `users` |
+| `member_view_sort` | which views a person sorts by hand | `users` |
 | `comments`, `attachments` | on a task | `tasks` |
 | `board_access` | guests of one board | `lists`, `users` |
 | `space_invites`, `email_space_invites`, `person_invites` | invitations (codes as hashes) | `spaces`, `lists`, `users` |

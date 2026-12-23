@@ -286,6 +286,9 @@ pub const MAILS_PER_HOUR: usize = 1000;
 /// How long a new device of an account waits for a yes from one of its devices before a second code lets it in.
 pub const RECOVERY_MS: i64 = 24 * 3600 * 1000;
 const DAY_SECONDS: u64 = 24 * 3600;
+/// Wrong tries of the reviewers' lasting code in an hour, from everywhere together: it is never void, so this is what
+/// keeps it from being guessed.
+pub const REVIEW_WRONG_PER_HOUR: usize = 30;
 
 /// `DIGITS` random digits.
 pub fn digits() -> String {
@@ -320,6 +323,7 @@ pub struct MailedCodes {
     codes: HashMap<String, Mailed>,
     pub per_address_day: Window,
     pub wrong: Window,
+    pub review_wrong: Window,
     pub accounts: Window,
     pub mails: Window,
     /// When "too many code mails" was last logged (once an hour).
@@ -332,6 +336,7 @@ impl Default for MailedCodes {
             codes: HashMap::new(),
             per_address_day: Window::new(CODES_PER_ADDRESS_DAY, DAY_SECONDS),
             wrong: Window::new(WRONG_PER_CLIENT, WRONG_SECONDS),
+            review_wrong: Window::new(REVIEW_WRONG_PER_HOUR, 3600),
             accounts: Window::new(ACCOUNTS_PER_CLIENT, DAY_SECONDS),
             mails: Window::new(MAILS_PER_HOUR, EMAIL_CODES_SECONDS),
             cap_logged: None,

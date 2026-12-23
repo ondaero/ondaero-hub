@@ -51,3 +51,22 @@ peers can reach the backend. There is no discovery, local device certificate or 
 Use the [offline backup and update procedure](docker.md#offline-backup-update-and-restore) with
 `COMPOSE_FILE=compose.cloud.yaml` exported. To restore, replace the Cloud volume source with
 the new absolute restore directory and preserve the same public URL.
+
+## A sign-in for app store reviewers
+
+Reviewers cannot read a one-time code from someone's mailbox, and the stores ask for sign-in details that work again
+and again. With `ONDAERO_HUB_REVIEW_EMAIL` and `ONDAERO_HUB_REVIEW_CODE` both set, that address signs in with that code
+as often as needed, from any app, with no change in the apps:
+
+- No code is asked for or mailed, and no other device has to say yes. Nothing at all is mailed to the address, so it
+  needs no mailbox; use one in a domain of yours, so that nobody else can have it.
+- The first sign-in makes the account (even while sign-up is closed). It is an ordinary account with no rights over
+  anyone else's data. All reviewers share it.
+- With as many devices as an account may have, the one seen longest ago is signed out to make room.
+- The same code confirms deleting the account. The next sign-in then makes a new, empty one.
+- The code opens only an account made this way: if a person already has the address, it is refused.
+- Thirty wrong tries in an hour, from everywhere together, stop the sign-in until the hour has passed. The address is
+  part of the secret: make it random.
+
+To stop it, remove both settings and restart; `ondaero-hub admin account disable ID` stops the account at once and also
+closes the devices already signed in, which removing the settings alone does not. To change the code, set another one.

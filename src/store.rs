@@ -232,7 +232,10 @@ async fn migrate_postgres(db: &mut Db) -> Result<()> {
         if number == 20 {
             planning_columns(&mut tx).await?;
         }
-        if number == 21 {
+        if number == 23 {
+            order_columns(&mut tx).await?;
+        }
+        if number == 24 {
             private_column(&mut tx).await?;
         }
         tx.execute("INSERT INTO schema_version VALUES (?, ?)", [number + 1, now_ms()])
@@ -515,7 +518,7 @@ impl Db {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 22] = [
+const MIGRATIONS: [&str; 25] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -967,7 +970,44 @@ const MIGRATIONS: [&str; 22] = [
     CREATE INDEX IF NOT EXISTS pending_changes_integration ON pending_changes (integration_id);
     CREATE INDEX IF NOT EXISTS pending_changes_expires ON pending_changes (expires_ms);
     ",
-    // 22: which events are private (`private_column`). Every calendar is read again at once, to learn it.
+    // 22: only submissions to the dedicated inbox can become public community ideas.
+    "CREATE TABLE IF NOT EXISTS roadmap_ideas (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        fingerprint TEXT NOT NULL,
+        created_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS roadmap_ideas_fingerprint ON roadmap_ideas(fingerprint,created_ms);
+    CREATE TABLE IF NOT EXISTS roadmap_votes (
+        card_id TEXT NOT NULL,
+        voter TEXT NOT NULL,
+        choice INTEGER NOT NULL CHECK(choice IN (-1,1)),
+        PRIMARY KEY(card_id,voter)
+    );",
+    // 23: retain the association even after revocation or removal of the original submission.
+    // A development task must never reappear as an independent automatic public card.
+    "CREATE TABLE IF NOT EXISTS roadmap_development (
+        idea_id TEXT PRIMARY KEY,
+        development_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE
+    );",
+    // Tasks put in order by hand (docs/task-order.md); `order_columns` adds `tasks.rank`. `view` is a list's id or
+    // `my_day`.
+    "
+    CREATE TABLE IF NOT EXISTS member_task_rank (
+        person_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        rank TEXT NOT NULL,
+        PRIMARY KEY(person_id, task_id)
+    );
+    CREATE INDEX IF NOT EXISTS member_task_rank_task ON member_task_rank (task_id);
+    CREATE TABLE IF NOT EXISTS member_view_sort (
+        person_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        view TEXT NOT NULL,
+        sort TEXT NOT NULL CHECK(sort IN ('auto','manual')),
+        PRIMARY KEY(person_id, view)
+    );
+    CREATE INDEX IF NOT EXISTS member_view_sort_view ON member_view_sort (view);
+    ",
+    // 25: which events are private (`private_column`). Every calendar is read again at once, to learn it.
     "
     UPDATE calendars SET mark = '';
     UPDATE calendar_accounts SET next_ms = 0;
@@ -1044,7 +1084,8 @@ async fn migrate(db: &mut Db) -> Result<()> {
             17 => device_installs(&mut tx).await?,
             18 => integration_columns(&mut tx).await?,
             20 => planning_columns(&mut tx).await?,
-            21 => private_column(&mut tx).await?,
+            23 => order_columns(&mut tx).await?,
+            24 => private_column(&mut tx).await?,
             _ => {}
         }
         tx.execute_batch(&format!("PRAGMA user_version = {}", number + 1))
@@ -1188,7 +1229,12 @@ async fn planning_columns(db: &mut Db) -> Result<()> {
     .await
 }
 
-/// Migration 22: an event counts as private until its calendar was read again, so that no assistant sees one meanwhile.
+/// Migration 24: where a task was put by hand; none until someone moves it.
+async fn order_columns(db: &mut Db) -> Result<()> {
+    add_columns(db, &[("tasks", "rank TEXT")]).await
+}
+
+/// Migration 25: an event counts as private until its calendar was read again, so that no assistant sees one meanwhile.
 async fn private_column(db: &mut Db) -> Result<()> {
     add_columns(db, &[("calendar_events", "private INTEGER NOT NULL DEFAULT 1")]).await
 }
