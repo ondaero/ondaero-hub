@@ -241,6 +241,9 @@ async fn migrate_postgres(db: &mut Db) -> Result<()> {
         if number == 25 {
             notify_column(&mut tx).await?;
         }
+        if number == 26 {
+            told_column(&mut tx).await?;
+        }
         tx.execute("INSERT INTO schema_version VALUES (?, ?)", [number + 1, now_ms()])
             .await?;
     }
@@ -521,7 +524,7 @@ impl Db {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 26] = [
+const MIGRATIONS: [&str; 27] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -1017,6 +1020,24 @@ const MIGRATIONS: [&str; 26] = [
     ",
     // 26: whether an integration may send notifications to its person's devices (`notify_column`).
     "",
+    // 27: the other people an integration sends notifications to, chosen by its person from a space or one board
+    // (`list_id`, empty for the whole space), and the integrations a person wants to hear nothing from. `told_column` adds whom a
+    // notification was for to the log.
+    "
+    CREATE TABLE IF NOT EXISTS integration_notify (
+        integration_id TEXT NOT NULL REFERENCES integrations(id) ON DELETE CASCADE,
+        space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+        list_id TEXT NOT NULL DEFAULT '',
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        PRIMARY KEY(integration_id, space_id, list_id, user_id)
+    );
+    CREATE INDEX IF NOT EXISTS integration_notify_user ON integration_notify (user_id);
+    CREATE TABLE IF NOT EXISTS notify_mutes (
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        integration_id TEXT NOT NULL REFERENCES integrations(id) ON DELETE CASCADE,
+        PRIMARY KEY(user_id, integration_id)
+    );
+    ",
 ];
 
 /// Migration 19, after its text and the columns `integration_columns` adds: the tokens there are become integrations,
@@ -1092,6 +1113,7 @@ async fn migrate(db: &mut Db) -> Result<()> {
             23 => order_columns(&mut tx).await?,
             24 => private_column(&mut tx).await?,
             25 => notify_column(&mut tx).await?,
+            26 => told_column(&mut tx).await?,
             _ => {}
         }
         tx.execute_batch(&format!("PRAGMA user_version = {}", number + 1))
@@ -1248,6 +1270,11 @@ async fn private_column(db: &mut Db) -> Result<()> {
 /// Migration 26: an integration from before sends no notifications until its person lets it.
 async fn notify_column(db: &mut Db) -> Result<()> {
     add_columns(db, &[("integrations", "notify INTEGER NOT NULL DEFAULT 0")]).await
+}
+
+/// Migration 27: whom a notification was for (a JSON list of people's ids), in what an integration did.
+async fn told_column(db: &mut Db) -> Result<()> {
+    add_columns(db, &[("integration_log", "told TEXT")]).await
 }
 
 /// Those of these columns that a table does not have yet.

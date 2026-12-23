@@ -1083,9 +1083,9 @@ pub async fn update_me(api: &Api, actor: &Actor, args: &Object) -> Result<Value>
 const NOTE_TITLE_MAX: usize = 200;
 const NOTE_TEXT_MAX: usize = 1000;
 
-/// A notification to the devices of the caller's own person that are connected now, shown as a phone's is. It says who
-/// sent it (the integration's name, which the caller cannot choose) and, with `list_id`, about which board. Nothing of
-/// it is kept but that it was sent.
+/// A notification to devices that are connected now, shown as a phone's is: those of the caller's own person, and of
+/// the people that person chose for the integration (`agents::told`). It says who sent it (the integration's name, which
+/// the caller cannot choose) and, with `list_id`, about which board. Nothing of it is kept but that it was sent.
 pub async fn notify(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
     only(args, &["title", "text", "list_id"])?;
     let title = crate::py::clean(&required(args, "title")?, NOTE_TITLE_MAX);
@@ -1095,14 +1095,16 @@ pub async fn notify(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
     let body = crate::py::clean(&text(args, "text")?.unwrap_or_default(), NOTE_TEXT_MAX);
     let list = text(args, "list_id")?;
     let mut db = api.hub.db().await?;
-    let mut app = match agents::id_of(actor) {
-        None => "Ondaero".to_string(),
+    let id = agents::id_of(actor);
+    let (app, person, own) = match id {
+        None => ("Ondaero".to_string(), String::new(), true),
         Some(id) => agents::notifies_as(&mut db, id).await?.ok_or_else(|| {
             Error::Forbidden("this integration may not send notifications: allow it in Ondaero's settings".into())
         })?,
     };
+    let mut board = None;
     if let Some(list) = &list {
-        let board: Option<String> = db
+        board = db
             .query_row(
                 &format!(
                     "SELECT l.name FROM lists l JOIN {} a ON a.list_id = l.id \
@@ -1114,17 +1116,41 @@ pub async fn notify(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
             )
             .await
             .optional()?;
-        app = format!("{app} · {}", board.ok_or(Error::NotFound("list"))?);
+        if let (None, Some(id)) = (&board, id) {
+            board = agents::told_board(&mut db, id, list).await?;
+        }
+        if board.is_none() {
+            return Err(Error::NotFound("list"));
+        }
     }
-    let told = json!({"t": "event", "from": "hub", "kind": "note", "data": {
-        "app": app, "title": title, "text": body, "code": "api", "args": {"list_id": list},
-    }});
+    let others = match id {
+        Some(id) => agents::told(&mut db, id, list.as_deref()).await?,
+        None => Vec::new(),
+    };
+    let note = |app: String| {
+        json!({"t": "event", "from": "hub", "kind": "note", "data": {
+            "app": app, "title": title, "text": body, "code": "api", "args": {"list_id": list},
+        }})
+    };
+    // Others may not know whose "Deploy" it is: without a board to say so, its person's name does.
+    let theirs = note(format!("{app} · {}", board.as_deref().unwrap_or(&person)));
+    let mine = note(board.map_or(app.clone(), |board| format!("{app} · {board}")));
     let delivered = {
         let st = api.hub.lock();
-        api.hub.send_users(&st, std::slice::from_ref(&actor.user_id), &told)
+        let own = match own {
+            true => api.hub.send_users(&st, std::slice::from_ref(&actor.user_id), &mine),
+            false => 0,
+        };
+        own + api.hub.send_users(&st, &others, &theirs)
     };
-    agents::did(&mut db, actor, "notified", list.as_deref(), None).await?;
-    Ok(json!({"delivered": delivered}))
+    let mut people = others;
+    if own {
+        people.insert(0, actor.user_id.clone());
+    }
+    if let Some(id) = id {
+        agents::notified(&mut db, id, &actor.user_id, list.as_deref(), &people).await?;
+    }
+    Ok(json!({"delivered": delivered, "people": people.len()}))
 }
 
 /// A token for the caller's own person (`write` only if the caller itself writes).
@@ -1142,6 +1168,7 @@ pub async fn create_token(api: &Api, actor: &Actor, args: &Object) -> Result<Val
             "calendar",
             "approval",
             "notify",
+            "notify_people",
             "all_spaces",
             "create_spaces",
         ],
@@ -1179,6 +1206,7 @@ pub async fn create_token(api: &Api, actor: &Actor, args: &Object) -> Result<Val
         .iter()
         .any(|key| args.contains_key(*key));
     let mut grants = agents::grants_of(db, &actor.user_id, args).await?;
+    let people = agents::people_of(db, &actor.user_id, args).await?;
     if !said && !api.hub.is_cloud() {
         (grants.all_spaces, grants.create_spaces) = (true, true);
     }
@@ -1197,6 +1225,9 @@ pub async fn create_token(api: &Api, actor: &Actor, args: &Object) -> Result<Val
     {
         // Tokens from before could do all the person can; new ones never manage people or the account.
         agents::capped(&mut tx, id).await?;
+    }
+    if let (Some(people), Some(id)) = (&people, shown["id"].as_str()) {
+        agents::write_people(&mut tx, id, people).await?;
     }
     tx.execute(
         "UPDATE api_tokens SET device_id = ? WHERE id = ?",

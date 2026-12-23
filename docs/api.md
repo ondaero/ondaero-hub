@@ -377,10 +377,10 @@ Managed with a device's token only (403 for any other): an integration never wid
 
 | Request | |
 |---|---|
-| `GET /integrations` | the person's connections and keys, each space's `policy` and `mine`, `mcp_url`, and `notifications`: a key may be given `notify` |
-| `PATCH /integrations/{id}` | `name`, `access` (`read`, `write`), and `all_spaces` or `spaces: [{space_id, list_id?, access}]`, `create_spaces`, `calendar` (`off`, `read`, `write`), `approval` (every change waits for the person), `notify` (it may send notifications) |
+| `GET /integrations` | the person's connections and keys, each space's `policy` and `mine`, `mcp_url`, `notifications`: a key may be given `notify`, and `notify_people`: it may be given that |
+| `PATCH /integrations/{id}` | `name`, `access` (`read`, `write`), and `all_spaces` or `spaces: [{space_id, list_id?, access}]`, `create_spaces`, `calendar` (`off`, `read`, `write`), `approval` (every change waits for the person), `notify` (it may send notifications to the person), `notify_people` (and to others, below) |
 | `DELETE /integrations/{id}` | ends it at once |
-| `GET /integrations/{id}/log` | what it did |
+| `GET /integrations/{id}/log` | what it did; of a notification also `people`, the names of those it was for |
 | `GET`, `PUT /spaces/{space}/integrations` | `policy` (the owner's) and `mine`: `off`, `read` or `write` |
 
 With any token that sees the space:
@@ -403,15 +403,33 @@ only reads may have it).
 
 ```sh
 curl -s -H "$T" -H "$J" $H/notifications -d '{"title": "Build is ready", "text": "v1.2", "list_id": "<list>"}'
-# {"delivered": 2}
+# {"delivered": 2, "people": 1}
 ```
 
 `title` is needed (200 characters), `text` (1000) and `list_id` are not. The source shown is the key's name, and with
 `list_id` the board's: "Deploy · Production". The caller cannot choose it. A board the key does not see answers 404.
-Only the key's own person is notified, never the others of the board. `delivered` counts the connections it went to; a
+Without `notify_people` only the key's own person is notified. `delivered` counts the connections it went to, `people` whom it was for; a
 device that is away does not get it later. At most 30 a minute for a key (429). The log keeps that it was sent and
 about which board, not what it said. Devices get it as `event` `note` from `hub` with `code: "api"`
 ([protocol.md](protocol.md)).
+
+**Other people.** The owner of a space may choose who else gets a key's notifications, from the whole space or from one
+of its boards (its guests too), in `POST /tokens` or `PATCH /integrations/{id}`:
+
+```json
+{"notify_people": [{"space_id": "<space>", "person_id": "<person>"},
+                   {"space_id": "<space>", "list_id": "<board>", "person_id": "<person>"}]}
+```
+
+The list replaces the one before (at most 500). A person who does not see the space or the board is 404, a space the
+caller does not own 403. A notification without `list_id` goes to everyone chosen; with it, to those chosen for that
+board and for its whole space. It is checked with every notification that the caller still owns the space, that it is open to
+integrations and that the person still sees the place. They see the key's name with the board's, or else with the name
+of the key's person.
+
+Each of them may turn a key off for themselves: `GET /notifications/sources` lists other people's keys that notify the
+caller, `PATCH /notifications/sources/{id}` takes `{"muted": true}` (a device's token only). `GET /integrations` shows
+the owner who did (`muted`).
 
 `POST /tokens` also takes `spaces`, `all_spaces`, `create_spaces`, `calendar`, `approval` and `notify`. A token with `approval` only
 reads over REST; its writes go through MCP, where they wait for the person.

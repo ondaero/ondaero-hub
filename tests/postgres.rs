@@ -205,6 +205,14 @@ async fn full(path: &Path) -> Vec<String> {
             params![space],
         ),
         (
+            "INSERT INTO integration_notify (integration_id, space_id, user_id) VALUES ('g', ?, ?)",
+            params![space, bob],
+        ),
+        (
+            "INSERT INTO notify_mutes (user_id, integration_id) VALUES (?, 'g')",
+            params![bob],
+        ),
+        (
             "INSERT INTO space_policy (space_id, access, updated_by, updated_ms) VALUES (?, 'read', ?, 1)",
             params![space, anna],
         ),

@@ -26,6 +26,8 @@ pub fn routes() -> Router<Arc<Api>> {
         .route("/api/v1/spaces/{space}/statistics", get(statistics))
         .route("/api/v1/agents", get(agents_here))
         .route("/api/v1/notifications", post(notify))
+        .route("/api/v1/notifications/sources", get(sources))
+        .route("/api/v1/notifications/sources/{id}", patch(mute))
         .route("/api/v1/tasks/{id}/work", patch(set_details))
         .route("/api/v1/tasks/{id}/status", post(set_status))
         .route("/api/v1/tasks/{id}/claim", post(claim).delete(release))
@@ -60,7 +62,8 @@ async fn listed(api: &Api, actor: &Actor) -> Answer {
         .collect();
     Ok(reply(
         StatusCode::OK,
-        &json!({"integrations": found, "spaces": spaces, "mcp_url": api.mcp_url, "notifications": true}),
+        &json!({"integrations": found, "spaces": spaces, "mcp_url": api.mcp_url, "notifications": true,
+            "notify_people": true}),
     ))
 }
 
@@ -83,6 +86,7 @@ async fn update(State(api): Shared, headers: HeaderMap, Path(id): Path<String>, 
             "calendar",
             "approval",
             "notify",
+            "notify_people",
         ],
     )
     .map_err(fail(&api))?;
@@ -217,7 +221,31 @@ async fn statistics(State(api): Shared, headers: HeaderMap, Path(space): Path<St
     Ok(reply(StatusCode::OK, &found))
 }
 
-/// A notification to the devices of the caller's own person.
+/// The other people's integrations that send this person notifications.
+async fn sources(State(api): Shared, headers: HeaderMap) -> Answer {
+    let actor = person(&api, &headers).await?;
+    let found = agents::sources(&mut api.hub.db().await?, &actor)
+        .await
+        .map_err(fail(&api))?;
+    Ok(reply(StatusCode::OK, &found))
+}
+
+async fn mute(State(api): Shared, headers: HeaderMap, Path(id): Path<String>, bytes: Bytes) -> Answer {
+    let actor = person(&api, &headers).await?;
+    let args = body(&bytes)?;
+    ops::only(&args, &["muted"]).map_err(fail(&api))?;
+    let muted = ops::boolean(&args, "muted")
+        .map_err(fail(&api))?
+        .ok_or_else(|| Problem::invalid("muted", "true or false"))?;
+    let mut db = api.hub.db().await?;
+    agents::mute(&mut db, &actor, &id, muted).await.map_err(fail(&api))?;
+    Ok(reply(
+        StatusCode::OK,
+        &agents::sources(&mut db, &actor).await.map_err(fail(&api))?,
+    ))
+}
+
+/// A notification to the caller's own person and the people they chose for the integration.
 async fn notify(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answer {
     let actor = actor(&api, &headers, Door::Rest).await?;
     let args = body(&bytes)?;
