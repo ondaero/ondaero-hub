@@ -187,6 +187,8 @@ pub struct Failure {
     pub text: Option<String>,
     /// A cloud hub's sign-in answers name the error for programs: `{"error": {"code", "message"}}` as JSON then.
     pub code: Option<&'static str>,
+    /// In how many seconds asking again may work (429): `Retry-After`, and `retry_after` in a coded error.
+    pub retry_after: Option<u64>,
 }
 
 impl Failure {
@@ -195,6 +197,7 @@ impl Failure {
             status,
             text: None,
             code: None,
+            retry_after: None,
         }
     }
 
@@ -203,6 +206,7 @@ impl Failure {
             status,
             text: Some(text.into()),
             code: None,
+            retry_after: None,
         }
     }
 
@@ -212,6 +216,15 @@ impl Failure {
             status,
             text: Some(text.into()),
             code: Some(code),
+            retry_after: None,
+        }
+    }
+
+    /// 429 `rate_limited`: asking again may work in `seconds`.
+    pub fn limited(text: impl Into<String>, seconds: u64) -> Failure {
+        Failure {
+            retry_after: Some(seconds.max(1)),
+            ..Failure::coded(StatusCode::TOO_MANY_REQUESTS, "rate_limited", text)
         }
     }
 }
@@ -219,9 +232,15 @@ impl Failure {
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
         if let Some(code) = self.code {
-            let mut response =
-                json(&serde_json::json!({"error": {"code": code, "message": self.text.unwrap_or_default()}}));
+            let mut error = serde_json::json!({"code": code, "message": self.text.unwrap_or_default()});
+            if let Some(seconds) = self.retry_after {
+                error["retry_after"] = seconds.into();
+            }
+            let mut response = json(&serde_json::json!({"error": error}));
             *response.status_mut() = self.status;
+            if let Some(seconds) = self.retry_after {
+                response.headers_mut().insert(header::RETRY_AFTER, seconds.into());
+            }
             return response;
         }
         let text = self.text.unwrap_or_else(|| {

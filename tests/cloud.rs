@@ -79,7 +79,7 @@ async fn migration_10_adds_cloud_accounts_to_a_database_with_data() {
         };
         let mut store = Store::open(&path).await.unwrap();
         let db = store.connection();
-        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 25);
+        assert_eq!(ondaero_hub::store::SCHEMA_VERSION, 26);
         let version: i64 = db.query_row("PRAGMA user_version", (), |row| row.get(0)).await.unwrap();
         assert_eq!(version, ondaero_hub::store::SCHEMA_VERSION, "{fixture}");
         let users = columns(db, "users").await;
@@ -1062,10 +1062,19 @@ async fn codes_are_limited_per_address_per_client_and_for_the_hub() {
                 .status
         }
     };
-    // Three an hour for one address: then 202 with nothing sent.
-    for _ in 0..4 {
+    // Three an hour for one address: then nothing is sent, and the answer says so and for how long.
+    for _ in 0..3 {
         assert_eq!(ask("same@example.test").await, 202);
     }
+    let refused = client
+        .post("/v1/email-code", None, json!({"email": "same@example.test"}))
+        .await;
+    assert_eq!(refused.status, 429);
+    let error = &refused.json()["error"];
+    assert_eq!(error["code"], "rate_limited");
+    let seconds = error["retry_after"].as_u64().unwrap();
+    assert!((3500..=3600).contains(&seconds), "{seconds}");
+    assert_eq!(refused.headers["retry-after"], seconds.to_string().as_str());
     assert_eq!(inbox.lock().unwrap().len(), 3);
     // A new code replaces the one before.
     let codes: Vec<String> = inbox
@@ -1944,6 +1953,38 @@ async fn the_operator_exports_and_deletes_an_account() {
 }
 
 #[tokio::test]
+async fn anyone_sees_how_many_people_use_the_hub_only_if_it_says_so() {
+    let hub = TestHub::start_cloud().await;
+    assert_eq!(hub.client().get("/v1/usage", None).await.status, 404);
+
+    let mut cloud = ondaero_hub::config::Cloud::new(common::CLOUD_URL);
+    cloud.public_usage = true;
+    let hub = TestHub::start_cloud_with(cloud).await;
+    let world = world(&hub).await;
+    let client = hub.client();
+    hub.hub
+        .db()
+        .await
+        .unwrap()
+        .execute(
+            "INSERT INTO users (id, name, created_via, created_ms) VALUES ('guest', 'G', 'guest', ?)",
+            [1_000],
+        )
+        .await
+        .unwrap();
+    // Two devices of one person are one person.
+    let _one = client.connect_ws(&world.a.tokens[0]).await;
+    let _two = client.connect_ws(&world.a.tokens[1]).await;
+    let _three = client.connect_ws(&world.b.tokens[0]).await;
+    let reply = client.get("/v1/usage", None).await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(reply.json(), json!({"people": 4, "online": 2, "week": 2}));
+    // Counted once for a while, however many ask.
+    let _four = client.connect_ws(&world.c.tokens[0]).await;
+    assert_eq!(client.get("/v1/usage", None).await.json(), reply.json());
+}
+
+#[tokio::test]
 async fn a_self_hosted_hub_has_no_account_deletion_or_export() {
     let hub = TestHub::start(None).await;
     let world = world(&hub).await;
@@ -2050,7 +2091,7 @@ enum Case {
     SelfHost,
 }
 
-const CASES: [(&str, Case); 77] = [
+const CASES: [(&str, Case); 78] = [
     (
         "/mcp",
         Case::Test("a_cloud_hub_serves_mcp_to_api_tokens_and_oauth_clients"),
@@ -2087,6 +2128,7 @@ const CASES: [(&str, Case); 77] = [
     ("/api/v1/openapi.json", Case::Open),
     ("/v1/invites", Case::Own),
     ("/v1/devices", Case::Own),
+    ("/v1/usage", Case::Open),
     (
         "/v1/routine",
         Case::Test("even_a_shared_board_does_not_share_a_routine"),

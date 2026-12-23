@@ -96,8 +96,9 @@ with, then English. Send the same `lang` to `/v1/email-signin`: it is kept with 
 e-mail to it (a new sign-in, a code to change the e-mail or delete the account, an invitation it sends) is in it.
 
 202 `{"status": "accepted"}`: a code is mailed if one may be (not more than three an hour and ten a day to one
-address: past that the answer is the same and nothing is sent). Errors: 404 `no_account`, 409 `account_exists`,
-403 `signup_closed`, 429 `rate_limited` (ten asks an hour from one client), 503 `mail_busy`.
+address). Errors: 404 `no_account`, 409 `account_exists`, 403 `signup_closed`, 429 `rate_limited` (past that, or
+after ten asks an hour from one client: no code is mailed; `error.retry_after` and the `Retry-After` header say in
+how many seconds to ask again), 503 `mail_busy`.
 
 `POST /v1/email-signin`
 
@@ -194,6 +195,19 @@ someone else's), `email_code` (wrong or expired code), `mail_rate_limit` (too ma
 wait an hour), `mail_failed` (the code could not be sent). Over the socket the same is `{"t": "profile", "email"}`
 then `{"t": "profile", "email_code"}`, answered with `profile_result` (`"pending": "email"`, or `"error":
 "invalid" | "mail_rate_limit"`).
+
+#### How many people use the hub
+
+`GET /v1/usage`, for anyone, with no token; 404 unless the hub runs with `ONDAERO_HUB_PUBLIC_USAGE=1`. Numbers, never
+who:
+
+```json
+{"people": 10, "online": 3, "week": 7}
+```
+
+`people` have an account, `online` have a connected device, `week` were seen in the last 7 days: each person once
+however many devices they have. Only devices still signed in count: someone who signed out everywhere is in `people`
+alone. Disabled accounts and the app stores' reviewers are left out. The numbers are up to a minute old.
 
 #### Deleting the account
 
@@ -363,8 +377,8 @@ Managed with a device's token only (403 for any other): an integration never wid
 
 | Request | |
 |---|---|
-| `GET /integrations` | the person's connections and keys, each space's `policy` and `mine`, and `mcp_url` |
-| `PATCH /integrations/{id}` | `name`, `access` (`read`, `write`), and `all_spaces` or `spaces: [{space_id, list_id?, access}]`, `create_spaces`, `calendar` (`off`, `read`, `write`), `approval` (every change waits for the person) |
+| `GET /integrations` | the person's connections and keys, each space's `policy` and `mine`, `mcp_url`, and `notifications`: a key may be given `notify` |
+| `PATCH /integrations/{id}` | `name`, `access` (`read`, `write`), and `all_spaces` or `spaces: [{space_id, list_id?, access}]`, `create_spaces`, `calendar` (`off`, `read`, `write`), `approval` (every change waits for the person), `notify` (it may send notifications) |
 | `DELETE /integrations/{id}` | ends it at once |
 | `GET /integrations/{id}/log` | what it did |
 | `GET`, `PUT /spaces/{space}/integrations` | `policy` (the owner's) and `mine`: `off`, `read` or `write` |
@@ -381,7 +395,25 @@ With any token that sees the space:
 | `POST /tasks/{id}/links`, `/reports` | `kind`, `url`, `title`; `outcome`, `summary` |
 | `GET /tasks/{id}/history` | what agents did with it |
 
-`POST /tokens` also takes `spaces`, `all_spaces`, `create_spaces`, `calendar` and `approval`. A token with `approval` only
+### Notifications
+
+`POST /notifications` shows a notification on the person's own devices, the way a phone's notifications come to the
+island. The person first lets the key do it (`notify`, off by default; it does not depend on `access`, so a key that
+only reads may have it).
+
+```sh
+curl -s -H "$T" -H "$J" $H/notifications -d '{"title": "Build is ready", "text": "v1.2", "list_id": "<list>"}'
+# {"delivered": 2}
+```
+
+`title` is needed (200 characters), `text` (1000) and `list_id` are not. The source shown is the key's name, and with
+`list_id` the board's: "Deploy · Production". The caller cannot choose it. A board the key does not see answers 404.
+Only the key's own person is notified, never the others of the board. `delivered` counts the connections it went to; a
+device that is away does not get it later. At most 30 a minute for a key (429). The log keeps that it was sent and
+about which board, not what it said. Devices get it as `event` `note` from `hub` with `code: "api"`
+([protocol.md](protocol.md)).
+
+`POST /tokens` also takes `spaces`, `all_spaces`, `create_spaces`, `calendar`, `approval` and `notify`. A token with `approval` only
 reads over REST; its writes go through MCP, where they wait for the person.
 
 ## Time zones

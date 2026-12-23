@@ -369,6 +369,8 @@ pub struct Hub {
     pub mails_refused: AtomicU64,
     hosted_assistant: std::sync::OnceLock<crate::hosted_openai::Hosted>,
     pub calendar: crate::calendar::Service,
+    /// How many people use the hub, as last counted (`/v1/usage`).
+    pub usage: Mutex<Option<(std::time::Instant, Value)>>,
 }
 
 /// A database error is logged and the work goes on, as far as it can.
@@ -489,6 +491,7 @@ impl Hub {
         };
         let hub = Arc::new(Hub {
             calendar: crate::calendar::Service::new(config.calendar.clone()),
+            usage: Mutex::new(None),
             config,
             database,
             storage,

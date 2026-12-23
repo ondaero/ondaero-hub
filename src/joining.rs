@@ -216,6 +216,26 @@ impl Window {
         times.push(now);
         true
     }
+
+    /// In how many seconds `take` works for `key` again: 0 if it does now. Counts nothing.
+    pub fn wait(&self, key: &str) -> u64 {
+        let window = Duration::from_secs(self.seconds);
+        let now = Instant::now();
+        let mut left: Vec<Duration> = self
+            .seen
+            .get(key)
+            .into_iter()
+            .flatten()
+            .filter_map(|at| window.checked_sub(now.duration_since(*at)))
+            .filter(|left| !left.is_zero())
+            .collect();
+        if left.len() < self.limit {
+            return 0;
+        }
+        left.sort_unstable();
+        // One place is free once all but `limit - 1` of them are over; whole seconds, never too early.
+        left[left.len() - self.limit].as_secs() + 1
+    }
 }
 
 /// Wrong proofs per address: a guesser waits.
@@ -390,6 +410,18 @@ impl MailedCodes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_says_how_long_until_the_next_place() {
+        let mut window = Window::new(2, 100);
+        assert_eq!(window.wait("a"), 0);
+        assert!(window.take("a"));
+        assert_eq!(window.wait("a"), 0);
+        assert!(window.take("a"));
+        assert!((95..=100).contains(&window.wait("a")));
+        assert!(!window.take("a"));
+        assert_eq!(window.wait("b"), 0);
+    }
 
     #[test]
     fn a_mailed_code_is_six_digits_once_and_five_tries() {

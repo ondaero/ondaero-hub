@@ -129,8 +129,9 @@ an `owner` of its own account. `/v1/register`, `/v1/setup` and the protocol 1 re
 `POST /v1/email-code` `{"email"}` answers **202** `{"status": "accepted"}`. The hub mails a code of six digits,
 good for 10 minutes and five wrong tries: "Your Ondaero sign-in code" to an account's address, "Create your
 Ondaero account" to a new one (none to a disabled account). At most three codes an hour and ten a day go to one
-address (more asks are 202 with nothing sent); one client (its address as the proxy says it, IPv6 by /64) may ask
-ten times an hour, then 429 `rate_limited`; the hub mails at most 1000 an hour in all, then 503 `mail_busy`.
+address, and one client (its address as the proxy says it, IPv6 by /64) may ask ten times an hour: past either, 429
+`rate_limited` with `retry_after` (seconds, also the `Retry-After` header) and nothing sent, whether the address has
+an account or not. The hub mails at most 1000 an hour in all, then 503 `mail_busy`.
 While sign-up is closed, an address with no account gets **403** `signup_closed` and no mail; an account's
 address signs in as ever.
 

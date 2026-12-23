@@ -3,7 +3,7 @@
 //! function and, for a change, tells the devices. A REST body and an MCP tool's arguments
 //! use the same names.
 
-use crate::db::Db;
+use crate::db::{Db, OptionalExtension};
 use serde_json::{Value, json};
 
 use super::Api;
@@ -1079,6 +1079,54 @@ pub async fn update_me(api: &Api, actor: &Actor, args: &Object) -> Result<Value>
     me(api, actor).await
 }
 
+/// A notification's title and text are at most this long.
+const NOTE_TITLE_MAX: usize = 200;
+const NOTE_TEXT_MAX: usize = 1000;
+
+/// A notification to the devices of the caller's own person that are connected now, shown as a phone's is. It says who
+/// sent it (the integration's name, which the caller cannot choose) and, with `list_id`, about which board. Nothing of
+/// it is kept but that it was sent.
+pub async fn notify(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
+    only(args, &["title", "text", "list_id"])?;
+    let title = crate::py::clean(&required(args, "title")?, NOTE_TITLE_MAX);
+    if title.is_empty() {
+        return Err(invalid("title", "a title is needed"));
+    }
+    let body = crate::py::clean(&text(args, "text")?.unwrap_or_default(), NOTE_TEXT_MAX);
+    let list = text(args, "list_id")?;
+    let mut db = api.hub.db().await?;
+    let mut app = match agents::id_of(actor) {
+        None => "Ondaero".to_string(),
+        Some(id) => agents::notifies_as(&mut db, id).await?.ok_or_else(|| {
+            Error::Forbidden("this integration may not send notifications: allow it in Ondaero's settings".into())
+        })?,
+    };
+    if let Some(list) = &list {
+        let board: Option<String> = db
+            .query_row(
+                &format!(
+                    "SELECT l.name FROM lists l JOIN {} a ON a.list_id = l.id \
+                     WHERE l.id = ? AND a.user_id = ? AND l.deleted = 0",
+                    agents::lists_view(&actor.eyes)
+                ),
+                [list.as_str(), actor.eyes.as_str()],
+                |row| row.get(0),
+            )
+            .await
+            .optional()?;
+        app = format!("{app} · {}", board.ok_or(Error::NotFound("list"))?);
+    }
+    let told = json!({"t": "event", "from": "hub", "kind": "note", "data": {
+        "app": app, "title": title, "text": body, "code": "api", "args": {"list_id": list},
+    }});
+    let delivered = {
+        let st = api.hub.lock();
+        api.hub.send_users(&st, std::slice::from_ref(&actor.user_id), &told)
+    };
+    agents::did(&mut db, actor, "notified", list.as_deref(), None).await?;
+    Ok(json!({"delivered": delivered}))
+}
+
 /// A token for the caller's own person (`write` only if the caller itself writes).
 /// At most this many working tokens per person.
 const TOKENS_MAX: i64 = 50;
@@ -1093,6 +1141,7 @@ pub async fn create_token(api: &Api, actor: &Actor, args: &Object) -> Result<Val
             "spaces",
             "calendar",
             "approval",
+            "notify",
             "all_spaces",
             "create_spaces",
         ],

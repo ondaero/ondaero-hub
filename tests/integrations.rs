@@ -3420,3 +3420,106 @@ async fn roadmap_demo() {
     println!("Temporary demo Hub http://127.0.0.1:{}", hub.api_port);
     tokio::time::sleep(std::time::Duration::from_secs(4 * 3600)).await;
 }
+
+#[tokio::test]
+async fn a_key_notifies_only_its_persons_devices_and_only_when_allowed() {
+    let hub = cloud().await;
+    let client = hub.client();
+    let (_, device) = person(&hub, "a@example.test").await;
+    let (_, other) = person(&hub, "b@example.test").await;
+    let (home, board) = space(&client, &device, "Production").await;
+    let (_, hidden) = space(&client, &device, "Hidden").await;
+    let (_, foreign) = space(&client, &other, "Foreign").await;
+    let made = ok(
+        &client,
+        "POST",
+        "/api/v1/tokens",
+        &device,
+        json!({"name": "Deploy", "scopes": ["tasks:read"], "spaces": [{"space_id": home, "list_id": board, "access": "read"}]}),
+    )
+    .await;
+    assert_eq!(made["grants"]["notify"], false);
+    let (id, key) = (made["id"].as_str().unwrap(), made["token"].as_str().unwrap());
+    let (mut mine, _) = client.connect_ws(&device).await;
+    let (mut theirs, _) = client.connect_ws(&other).await;
+    let path = "/api/v1/notifications";
+    let note = json!({"title": " Build is ready ", "text": "v1.2", "list_id": board});
+
+    // Not until the person allows it, and a key cannot allow itself.
+    let refused = rest(&client, "POST", path, key, note.clone()).await;
+    assert_eq!(
+        (refused.status, refused.json()["error"]["code"].clone()),
+        (403, json!("forbidden"))
+    );
+    let manage = format!("/api/v1/integrations/{id}");
+    assert_eq!(
+        rest(&client, "PATCH", &manage, key, json!({"notify": true}))
+            .await
+            .status,
+        403
+    );
+    let listed = ok(&client, "PATCH", &manage, &device, json!({"notify": true})).await;
+    assert_eq!(listed["integrations"][0]["notify"], true);
+    assert_eq!(listed["integrations"][0]["spaces"][0]["list_id"], json!(board));
+
+    assert_eq!(
+        ok(&client, "POST", path, key, note.clone()).await,
+        json!({"delivered": 1})
+    );
+    let told = mine.next_of("event").await;
+    assert_eq!((&told["from"], &told["kind"]), (&json!("hub"), &json!("note")));
+    assert_eq!(told["data"]["app"], "Deploy · Production board");
+    assert_eq!(told["data"]["title"], "Build is ready");
+    assert_eq!(told["data"]["text"], "v1.2");
+    let heard = theirs.drain(200).await;
+    assert!(heard.iter().all(|message| message["t"] != "event"), "{heard:?}");
+
+    // A board it was not given answers as one that does not exist.
+    let answer = |list: &str| rest(&client, "POST", path, key, json!({"title": "x", "list_id": list}));
+    let missing = answer("nothing").await;
+    assert_eq!(missing.status, 404);
+    for list in [&hidden, &foreign] {
+        let refused = answer(list).await;
+        assert_eq!((refused.status, refused.text()), (404, missing.text()));
+    }
+    for wrong in [json!({}), json!({"title": "  "}), json!({"title": "x", "app": "Bank"})] {
+        assert_eq!(rest(&client, "POST", path, key, wrong).await.status, 422);
+    }
+    assert!(mine.drain(200).await.iter().all(|message| message["t"] != "event"));
+
+    // What it did is written down, without what it said.
+    let log = ok(&client, "GET", &format!("{manage}/log"), &device, Value::Null).await;
+    assert_eq!(log["entries"][0]["action"], "notified");
+    assert_eq!(log["entries"][0]["list_name"], "Production board");
+    assert!(!log.to_string().contains("Build is ready"));
+
+    // One gone wrong is slowed down; taken back, it stops at once.
+    let mut last = 0;
+    for _ in 0..31 {
+        last = rest(&client, "POST", path, key, json!({"title": "again"})).await.status;
+        if last == 429 {
+            break;
+        }
+    }
+    assert_eq!(last, 429);
+    ok(&client, "PATCH", &manage, &device, json!({"notify": false})).await;
+    let made = ok(
+        &client,
+        "POST",
+        "/api/v1/tokens",
+        &device,
+        json!({"name": "Second", "notify": true}),
+    )
+    .await;
+    let second = made["token"].as_str().unwrap();
+    assert_eq!(
+        rest(&client, "POST", path, second, json!({"title": "x"})).await.status,
+        200
+    );
+    let again = format!("/api/v1/integrations/{}", made["id"].as_str().unwrap());
+    ok(&client, "PATCH", &again, &device, json!({"notify": false})).await;
+    assert_eq!(
+        rest(&client, "POST", path, second, json!({"title": "x"})).await.status,
+        403
+    );
+}

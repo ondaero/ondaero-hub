@@ -56,6 +56,8 @@ pub struct Api {
 /// nor empties a board.
 const CALLS_A_MINUTE: usize = 240;
 const DELETES_AN_HOUR: usize = 30;
+/// Notifications one caller sends in a minute.
+const NOTIFICATIONS_A_MINUTE: usize = 30;
 
 struct Limits {
     calls: Window,
@@ -63,6 +65,7 @@ struct Limits {
     proposals: Window,
     votes: Window,
     deletes: Window,
+    notifications: Window,
 }
 
 impl Api {
@@ -86,6 +89,7 @@ impl Api {
                 votes: Window::new(45, 60),
                 calls: Window::new(CALLS_A_MINUTE, 60),
                 deletes: Window::new(DELETES_AN_HOUR, 3600),
+                notifications: Window::new(NOTIFICATIONS_A_MINUTE, 60),
             }),
         })
     }
@@ -103,6 +107,11 @@ impl Api {
     /// Counts one more task deleted by an integration.
     pub fn may_delete(&self, actor: &Actor) -> bool {
         crate::agents::id_of(actor).is_none_or(|id| self.limits().deletes.take(id))
+    }
+
+    /// Counts one more notification of this caller.
+    fn may_notify(&self, actor: &Actor) -> bool {
+        self.limits().notifications.take(&actor.eyes)
     }
 
     fn memory(&self) -> std::sync::MutexGuard<'_, oauth::Memory> {

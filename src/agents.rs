@@ -91,6 +91,8 @@ pub struct Grants {
     pub calendar: Option<String>,
     /// Its changes wait for the person's approval.
     pub approval: bool,
+    /// It may send notifications to the person's devices.
+    pub notify: bool,
 }
 
 impl Grants {
@@ -109,6 +111,7 @@ impl Grants {
             "create_spaces": self.create_spaces,
             "calendar": self.calendar,
             "approval": self.approval,
+            "notify": self.notify,
             "spaces": self.given.iter().map(|grant| json!({
                 "space_id": grant.space_id,
                 "list_id": (!grant.list_id.is_empty()).then_some(&grant.list_id),
@@ -150,6 +153,7 @@ pub async fn grants_of(db: &mut Db, person: &str, args: &Object) -> Result<Grant
             Some(value) => Some(access_word(value, "calendar")?),
         },
         approval: flag(args, "approval")?,
+        notify: flag(args, "notify")?,
     };
     if given.is_empty() {
         return Ok(grants);
@@ -230,7 +234,7 @@ pub struct NewIntegration<'a> {
 pub async fn add(tx: &mut Db, new: &NewIntegration<'_>, grants: &Grants) -> Result<()> {
     tx.execute(
         "INSERT INTO integrations (id, eyes, user_id, kind, client_id, name, access, all_spaces, create_spaces, \
-         calendar, approval, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         calendar, approval, notify, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![
             new.id,
             format!("{VIA}{}", new.id),
@@ -243,6 +247,7 @@ pub async fn add(tx: &mut Db, new: &NewIntegration<'_>, grants: &Grants) -> Resu
             i64::from(grants.create_spaces),
             grants.calendar.as_deref().unwrap_or("off"),
             i64::from(grants.approval),
+            i64::from(grants.notify),
             now_ms()
         ],
     )
@@ -293,6 +298,18 @@ pub async fn may_create_spaces(db: &mut Db, id: &str) -> Result<bool> {
         .is_some_and(|may| may != 0))
 }
 
+/// The name of an integration that may send notifications to its person's devices; `None` if it may not.
+pub async fn notifies_as(db: &mut Db, id: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT name FROM integrations WHERE id = ? AND notify = 1 AND revoked_ms IS NULL",
+            [id],
+            |row| row.get(0),
+        )
+        .await
+        .optional()?)
+}
+
 /// The person's integrations, each with what it is given.
 pub async fn integrations(db: &mut Db, person: &str) -> Result<Vec<Value>> {
     let mut grants: HashMap<String, Vec<Value>> = HashMap::new();
@@ -317,7 +334,7 @@ pub async fn integrations(db: &mut Db, person: &str) -> Result<Vec<Value>> {
     let query = "SELECT i.id, i.kind, i.client_id, i.name, i.access, i.all_spaces, i.create_spaces, i.created_ms, \
              i.last_used_ms, t.expires_ms, \
              (SELECT MAX(o.expires_ms) FROM oauth_tokens o WHERE o.integration_id = i.id AND o.used_ms IS NULL), \
-             i.calendar, i.approval FROM integrations i LEFT JOIN api_tokens t ON t.id = i.id \
+             i.calendar, i.approval, i.notify FROM integrations i LEFT JOIN api_tokens t ON t.id = i.id \
          WHERE i.user_id = ? AND i.revoked_ms IS NULL ORDER BY i.created_ms DESC, i.id";
     Ok(db
         .query_map(query, [person], |row| {
@@ -338,6 +355,7 @@ pub async fn integrations(db: &mut Db, person: &str) -> Result<Vec<Value>> {
                 "create_spaces": row.get::<_, i64>(6)? != 0,
                 "calendar": row.get::<_, String>(11)?,
                 "approval": row.get::<_, i64>(12)? != 0,
+                "notify": row.get::<_, i64>(13)? != 0,
                 "created_at": tasks::utc(row.get(7)?),
                 "last_used_at": row.get::<_, Option<i64>>(8)?.map(tasks::utc),
                 "expires_at": expires.map(tasks::utc),
@@ -390,6 +408,7 @@ pub async fn update(db: &mut Db, actor: &Actor, id: &str, args: &Object) -> Resu
         .contains_key("approval")
         .then(|| flag(args, "approval"))
         .transpose()?;
+    let notify = args.contains_key("notify").then(|| flag(args, "notify")).transpose()?;
     let mut tx = db.begin().await?;
     if let Some(calendar) = calendar {
         tx.execute(
@@ -402,6 +421,13 @@ pub async fn update(db: &mut Db, actor: &Actor, id: &str, args: &Object) -> Resu
         tx.execute(
             "UPDATE integrations SET approval = ? WHERE id = ?",
             params![i64::from(approval), id],
+        )
+        .await?;
+    }
+    if let Some(notify) = notify {
+        tx.execute(
+            "UPDATE integrations SET notify = ? WHERE id = ?",
+            params![i64::from(notify), id],
         )
         .await?;
     }

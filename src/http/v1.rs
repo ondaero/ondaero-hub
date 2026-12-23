@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `/v1`: who the hub is, joining, and the devices.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -17,7 +18,7 @@ use crate::hub::{JOIN_WAIT, Mesh};
 use crate::joining::{self, Coming, Grant, Invite, Join, Status};
 use crate::letter::{self, Lang};
 use crate::py;
-use crate::store::{Device, ROLES, digest};
+use crate::store::{Device, ROLES, digest, now_ms};
 use crate::tasks;
 
 /// `cloud`: a cloud hub's, without the setup token's `/v1/register` and without `/v1/setup`.
@@ -39,6 +40,7 @@ pub fn routes(cloud: bool) -> Router<AppState> {
             .route("/v1/invite-claim", post(invite_claim))
             .route("/v1/qr-signin", post(qr_signin))
             .route("/v1/guest", post(guest))
+            .route("/v1/usage", get(usage))
             .route("/v1/account/delete-code", post(account_delete_code))
             .route("/v1/account/delete", post(account_delete))
             .route("/v1/email-undo", get(email_undo_page).post(email_undo))
@@ -670,10 +672,14 @@ async fn email_code(
 ) -> Answer {
     let data = body(&bytes)?;
     let asked = request_lang(&data, &headers);
-    if !hub.lock().email_ips.take(&address) {
+    let asked_too_often = {
+        let mut st = hub.lock();
+        (!st.email_ips.take(&address)).then(|| st.email_ips.wait(&address))
+    };
+    if let Some(seconds) = asked_too_often {
         let text = "too many codes asked for, wait an hour";
         return Err(if hub.is_cloud() {
-            Failure::coded(StatusCode::TOO_MANY_REQUESTS, "rate_limited", text)
+            Failure::limited(text, seconds)
         } else {
             Failure::new(StatusCode::TOO_MANY_REQUESTS, text)
         });
@@ -1027,7 +1033,8 @@ fn accepted() -> Answer {
 
 /// A cloud hub's `/v1/email-code`, once the client's limit passed: a six-digit code to any address, worded for
 /// signing in if it has an account and for making one otherwise (only while sign-up is open). The answer is the
-/// same whatever the address: 202, or 503 for everyone while the hub sent its hourly most.
+/// same whatever the address: 202, 429 once it was mailed its most codes, or 503 for everyone while the hub sent its
+/// hourly most.
 async fn cloud_email_code(hub: &AppState, email: &str, intent: Intent, asked: Option<Lang>) -> Answer {
     let Some(cloud) = hub.cloud() else {
         return accepted();
@@ -1046,9 +1053,17 @@ async fn cloud_email_code(hub: &AppState, email: &str, intent: Intent, asked: Op
     }
     {
         let mut st = hub.lock();
-        if !st.email_codes.take(email) || !st.mailed.per_address_day.take(email) {
-            return accepted();
+        // Said, not passed over in silence: a person would wait for a letter that never comes. The same for every
+        // address, so it does not tell which have an account.
+        let seconds = st.email_codes.wait(email).max(st.mailed.per_address_day.wait(email));
+        if seconds > 0 {
+            return Err(Failure::limited(
+                "too many codes mailed to this address, wait a while",
+                seconds,
+            ));
         }
+        st.email_codes.take(email);
+        st.mailed.per_address_day.take(email);
     }
     if let Some(person) = &person
         && crate::hub::logged(tasks::disabled(&mut db, person).await.map_err(crate::hub::db_error))
@@ -1170,12 +1185,9 @@ async fn email_signin(
         return Err(Failure::status(StatusCode::NOT_FOUND));
     };
     let data = body(&bytes)?;
-    if hub.lock().mailed.wrong.full(&address) {
-        return Err(Failure::coded(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "too many wrong codes, wait a few minutes",
-        ));
+    let seconds = hub.lock().mailed.wrong.wait(&address);
+    if seconds > 0 {
+        return Err(Failure::limited("too many wrong codes, wait a few minutes", seconds));
     }
     let wrong = |failure: Failure| {
         hub.lock().mailed.wrong.take(&address);
@@ -1423,12 +1435,9 @@ async fn invite_given(
     address: &str,
     data: &crate::py::Object,
 ) -> Result<tasks::MailedInvite, Failure> {
-    if hub.lock().mailed.wrong.full(address) {
-        return Err(Failure::coded(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "too many wrong codes, wait a few minutes",
-        ));
+    let seconds = hub.lock().mailed.wrong.wait(address);
+    if seconds > 0 {
+        return Err(Failure::limited("too many wrong codes, wait a few minutes", seconds));
     }
     match tasks::mailed_invite(db, &py::text_of(data, "code", "")).await {
         Ok(invite) => Ok(invite),
@@ -1654,6 +1663,61 @@ fn undo_page(status: StatusCode, title: &str, inner: &str, ru: bool) -> axum::re
         ("x-robots-tag", "noindex"),
     ];
     (status, headers, axum::response::Html(html)).into_response()
+}
+
+/// How many people use a cloud hub, for anyone, while the operator shows it (`ONDAERO_HUB_PUBLIC_USAGE=1`; else there is
+/// no such page). Three numbers and nothing of who they are. A person counts once however many devices they have, as
+/// seen by the devices they are still signed in on. Counted at most once a minute, however many ask.
+async fn usage(State(hub): State<AppState>) -> Answer {
+    const WEEK: i64 = 7 * 24 * 3600 * 1000;
+    if !hub.cloud().is_some_and(|cloud| cloud.public_usage) {
+        return Err(Failure::status(StatusCode::NOT_FOUND));
+    }
+    if let Some((at, counted)) = &*hub.usage.lock().unwrap_or_else(|error| error.into_inner())
+        && at.elapsed() < Duration::from_secs(60)
+    {
+        return Ok(json(counted));
+    }
+    let people: Vec<(String, String)> = hub
+        .db()
+        .await?
+        .query_map(
+            // Whoever has no e-mail and did not come as a guest is the hub's own first entry, no one.
+            "SELECT id, COALESCE(email, '') FROM users
+             WHERE disabled_ms IS NULL AND (email IS NOT NULL OR created_via = 'guest')",
+            (),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .await?;
+    // A device that is connected is seen now, however long ago it came.
+    let since = now_ms() - WEEK;
+    let (mut here, mut lately) = (HashSet::new(), HashSet::new());
+    {
+        let st = hub.lock();
+        for device in st.devices.values() {
+            let connected = st.sockets.contains_key(&device.id);
+            if connected {
+                here.insert(device.user_id.clone());
+            }
+            if connected || device.last_seen_ms > since {
+                lately.insert(device.user_id.clone());
+            }
+        }
+    }
+    let (mut all, mut online, mut week) = (0, 0, 0);
+    for (id, email) in people {
+        // The app stores' reviewers are not people who use it.
+        if !email.is_empty() && hub.review(&email).is_some() {
+            continue;
+        }
+        all += 1;
+        online += i32::from(here.contains(&id));
+        week += i32::from(lately.contains(&id));
+    }
+    let counted = json!({"people": all, "online": online, "week": week});
+    let answer = json(&counted);
+    *hub.usage.lock().unwrap_or_else(|error| error.into_inner()) = Some((Instant::now(), counted));
+    Ok(answer)
 }
 
 /// A cloud account's own deletion, step one (a device of it asks): a code to the account's address

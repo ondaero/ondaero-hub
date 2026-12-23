@@ -238,6 +238,9 @@ async fn migrate_postgres(db: &mut Db) -> Result<()> {
         if number == 24 {
             private_column(&mut tx).await?;
         }
+        if number == 25 {
+            notify_column(&mut tx).await?;
+        }
         tx.execute("INSERT INTO schema_version VALUES (?, ?)", [number + 1, now_ms()])
             .await?;
     }
@@ -518,7 +521,7 @@ impl Db {
 /// Numbered changes to the file, each run once and in order (`PRAGMA user_version` counts them). A file from
 /// before them (the Python hub's, or 0.7's) is at 0; the old hubs still run on a file after them, since they only
 /// add tables and columns with defaults.
-const MIGRATIONS: [&str; 25] = [
+const MIGRATIONS: [&str; 26] = [
     // 1: people, spaces, lists, the task fields of the Tasks screen, and tokens for the API and MCP.
     "
     CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -1012,6 +1015,8 @@ const MIGRATIONS: [&str; 25] = [
     UPDATE calendars SET mark = '';
     UPDATE calendar_accounts SET next_ms = 0;
     ",
+    // 26: whether an integration may send notifications to its person's devices (`notify_column`).
+    "",
 ];
 
 /// Migration 19, after its text and the columns `integration_columns` adds: the tokens there are become integrations,
@@ -1086,6 +1091,7 @@ async fn migrate(db: &mut Db) -> Result<()> {
             20 => planning_columns(&mut tx).await?,
             23 => order_columns(&mut tx).await?,
             24 => private_column(&mut tx).await?,
+            25 => notify_column(&mut tx).await?,
             _ => {}
         }
         tx.execute_batch(&format!("PRAGMA user_version = {}", number + 1))
@@ -1237,6 +1243,11 @@ async fn order_columns(db: &mut Db) -> Result<()> {
 /// Migration 25: an event counts as private until its calendar was read again, so that no assistant sees one meanwhile.
 async fn private_column(db: &mut Db) -> Result<()> {
     add_columns(db, &[("calendar_events", "private INTEGER NOT NULL DEFAULT 1")]).await
+}
+
+/// Migration 26: an integration from before sends no notifications until its person lets it.
+async fn notify_column(db: &mut Db) -> Result<()> {
+    add_columns(db, &[("integrations", "notify INTEGER NOT NULL DEFAULT 0")]).await
 }
 
 /// Those of these columns that a table does not have yet.
