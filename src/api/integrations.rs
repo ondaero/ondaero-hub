@@ -25,6 +25,7 @@ pub fn routes() -> Router<Arc<Api>> {
         .route("/api/v1/spaces/{space}/integrations", get(space).put(set_space))
         .route("/api/v1/spaces/{space}/statistics", get(statistics))
         .route("/api/v1/agents", get(agents_here))
+        .route("/api/v1/notifications", post(notify))
         .route("/api/v1/tasks/{id}/work", patch(set_details))
         .route("/api/v1/tasks/{id}/status", post(set_status))
         .route("/api/v1/tasks/{id}/claim", post(claim).delete(release))
@@ -59,7 +60,7 @@ async fn listed(api: &Api, actor: &Actor) -> Answer {
         .collect();
     Ok(reply(
         StatusCode::OK,
-        &json!({"integrations": found, "spaces": spaces, "mcp_url": api.mcp_url}),
+        &json!({"integrations": found, "spaces": spaces, "mcp_url": api.mcp_url, "notifications": true}),
     ))
 }
 
@@ -81,6 +82,7 @@ async fn update(State(api): Shared, headers: HeaderMap, Path(id): Path<String>, 
             "create_spaces",
             "calendar",
             "approval",
+            "notify",
         ],
     )
     .map_err(fail(&api))?;
@@ -213,6 +215,23 @@ async fn statistics(State(api): Shared, headers: HeaderMap, Path(space): Path<St
     let actor = actor(&api, &headers, Door::Rest).await?;
     let found = ops::statistics(&api, &actor, &space).await.map_err(fail(&api))?;
     Ok(reply(StatusCode::OK, &found))
+}
+
+/// A notification to the devices of the caller's own person.
+async fn notify(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest).await?;
+    let args = body(&bytes)?;
+    if !api.may_notify(&actor) {
+        return Err(Problem::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_requests",
+            "too many notifications: wait a minute",
+        ));
+    }
+    Ok(reply(
+        StatusCode::OK,
+        &ops::notify(&api, &actor, &args).await.map_err(fail(&api))?,
+    ))
 }
 
 async fn agents_here(State(api): Shared, headers: HeaderMap) -> Answer {

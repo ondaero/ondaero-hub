@@ -377,8 +377,8 @@ Managed with a device's token only (403 for any other): an integration never wid
 
 | Request | |
 |---|---|
-| `GET /integrations` | the person's connections and keys, each space's `policy` and `mine`, and `mcp_url` |
-| `PATCH /integrations/{id}` | `name`, `access` (`read`, `write`), and `all_spaces` or `spaces: [{space_id, list_id?, access}]`, `create_spaces`, `calendar` (`off`, `read`, `write`), `approval` (every change waits for the person) |
+| `GET /integrations` | the person's connections and keys, each space's `policy` and `mine`, `mcp_url`, and `notifications`: a key may be given `notify` |
+| `PATCH /integrations/{id}` | `name`, `access` (`read`, `write`), and `all_spaces` or `spaces: [{space_id, list_id?, access}]`, `create_spaces`, `calendar` (`off`, `read`, `write`), `approval` (every change waits for the person), `notify` (it may send notifications) |
 | `DELETE /integrations/{id}` | ends it at once |
 | `GET /integrations/{id}/log` | what it did |
 | `GET`, `PUT /spaces/{space}/integrations` | `policy` (the owner's) and `mine`: `off`, `read` or `write` |
@@ -395,7 +395,25 @@ With any token that sees the space:
 | `POST /tasks/{id}/links`, `/reports` | `kind`, `url`, `title`; `outcome`, `summary` |
 | `GET /tasks/{id}/history` | what agents did with it |
 
-`POST /tokens` also takes `spaces`, `all_spaces`, `create_spaces`, `calendar` and `approval`. A token with `approval` only
+### Notifications
+
+`POST /notifications` shows a notification on the person's own devices, the way a phone's notifications come to the
+island. The person first lets the key do it (`notify`, off by default; it does not depend on `access`, so a key that
+only reads may have it).
+
+```sh
+curl -s -H "$T" -H "$J" $H/notifications -d '{"title": "Build is ready", "text": "v1.2", "list_id": "<list>"}'
+# {"delivered": 2}
+```
+
+`title` is needed (200 characters), `text` (1000) and `list_id` are not. The source shown is the key's name, and with
+`list_id` the board's: "Deploy · Production". The caller cannot choose it. A board the key does not see answers 404.
+Only the key's own person is notified, never the others of the board. `delivered` counts the connections it went to; a
+device that is away does not get it later. At most 30 a minute for a key (429). The log keeps that it was sent and
+about which board, not what it said. Devices get it as `event` `note` from `hub` with `code: "api"`
+([protocol.md](protocol.md)).
+
+`POST /tokens` also takes `spaces`, `all_spaces`, `create_spaces`, `calendar`, `approval` and `notify`. A token with `approval` only
 reads over REST; its writes go through MCP, where they wait for the person.
 
 ## Time zones
