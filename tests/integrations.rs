@@ -3464,7 +3464,7 @@ async fn a_key_notifies_only_its_persons_devices_and_only_when_allowed() {
 
     assert_eq!(
         ok(&client, "POST", path, key, note.clone()).await,
-        json!({"delivered": 1})
+        json!({"delivered": 1, "people": 1})
     );
     let told = mine.next_of("event").await;
     assert_eq!((&told["from"], &told["kind"]), (&json!("hub"), &json!("note")));
@@ -3520,6 +3520,178 @@ async fn a_key_notifies_only_its_persons_devices_and_only_when_allowed() {
     ok(&client, "PATCH", &again, &device, json!({"notify": false})).await;
     assert_eq!(
         rest(&client, "POST", path, second, json!({"title": "x"})).await.status,
+        403
+    );
+}
+
+#[tokio::test]
+async fn a_key_notifies_the_people_its_owner_chose_from_a_space_or_a_board() {
+    let hub = cloud().await;
+    let client = hub.client();
+    let (_, boss) = person(&hub, "boss@example.test").await;
+    let (anna, annas) = person(&hub, "anna@example.test").await;
+    let (oleg, olegs) = person(&hub, "oleg@example.test").await;
+    let (guest, guests) = person(&hub, "guest@example.test").await;
+    let (stranger, _) = person(&hub, "stranger@example.test").await;
+    let (home, board) = space(&client, &boss, "Company").await;
+    let (_, other) = space(&client, &boss, "Other").await;
+    let second = ok(
+        &client,
+        "POST",
+        "/api/v1/lists",
+        &boss,
+        json!({"name": "Billing", "space_id": home}),
+    )
+    .await;
+    let billing = second["list_id"]
+        .as_str()
+        .or(second["id"].as_str())
+        .unwrap()
+        .to_string();
+    let sql = async |query: &str, args: &[&str]| {
+        hub.hub
+            .db()
+            .await
+            .unwrap()
+            .execute(
+                query,
+                args.iter()
+                    .map(|arg| ondaero_hub::db::Val::Text(Some(arg.to_string())))
+                    .collect::<Vec<_>>(),
+            )
+            .await
+            .unwrap();
+    };
+    let join = "INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, 'editor')";
+    sql(join, &[&home, &anna]).await;
+    sql(join, &[&home, &oleg]).await;
+    sql(
+        "INSERT INTO board_access (id, list_id, user_id, invited_by, role, expires_ms, accepted) \
+         SELECT 'invite', ?, ?, user_id, 'viewer', 0, 1 FROM space_members WHERE role = 'owner' AND space_id = ?",
+        &[&billing, &guest, &home],
+    )
+    .await;
+
+    // Anna for everything in the space, Oleg and the guest for one board. The boss's own devices stay out of it.
+    let whole = json!({"space_id": home, "person_id": anna});
+    let people = json!([
+        whole,
+        {"space_id": home, "list_id": billing, "person_id": oleg},
+        {"space_id": home, "list_id": billing, "person_id": guest},
+    ]);
+    let body = json!({"name": "Mail", "notify_people": people});
+    let made = ok(&client, "POST", "/api/v1/tokens", &boss, body).await;
+    let (id, key) = (made["id"].as_str().unwrap(), made["token"].as_str().unwrap());
+    let manage = format!("/api/v1/integrations/{id}");
+    let listed = ok(&client, "GET", "/api/v1/integrations", &boss, Value::Null).await;
+    assert_eq!(listed["notify_people"], true);
+    assert_eq!(listed["integrations"][0]["notify_people"].as_array().unwrap().len(), 3);
+    let (mut boss_hears, _) = client.connect_ws(&boss).await;
+    let (mut anna_hears, _) = client.connect_ws(&annas).await;
+    let (mut oleg_hears, _) = client.connect_ws(&olegs).await;
+    let (mut guest_hears, _) = client.connect_ws(&guests).await;
+    let path = "/api/v1/notifications";
+    let send = async |list: Option<&str>| {
+        let note = json!({"title": "New letter", "list_id": list});
+        ok(&client, "POST", path, key, note).await
+    };
+
+    assert_eq!(send(None).await, json!({"delivered": 3, "people": 3}));
+    let told = anna_hears.next_of("event").await;
+    assert_eq!(told["data"]["title"], "New letter");
+    assert!(told["data"]["app"].as_str().unwrap().starts_with("Mail · "));
+    oleg_hears.next_of("event").await;
+    guest_hears.next_of("event").await;
+    // A board of the space: whoever was chosen for it, and for the whole space. The key was not given the board.
+    assert_eq!(send(Some(&billing)).await["people"], 3);
+    assert_eq!(anna_hears.next_of("event").await["data"]["app"], "Mail · Billing");
+    assert_eq!(send(Some(&board)).await, json!({"delivered": 1, "people": 1}));
+    anna_hears.next_of("event").await;
+    assert!(
+        boss_hears
+            .drain(200)
+            .await
+            .iter()
+            .all(|message| message["t"] != "event")
+    );
+    let log = ok(&client, "GET", &format!("{manage}/log"), &boss, Value::Null).await;
+    let sent = |index: usize| log["entries"][index]["people"].as_array().unwrap().len();
+    assert_eq!((sent(0), sent(1), sent(2)), (1, 3, 3), "{log}");
+    // A board nobody was chosen for is not there for the key.
+    let hidden = json!({"title": "x", "list_id": other});
+    assert_eq!(rest(&client, "POST", path, key, hidden).await.status, 404);
+
+    // Only the owner chooses, only among those who see the place, and never through a key.
+    let choose = |token: &str, manage: &str, people: Value| {
+        let (token, manage) = (token.to_string(), manage.to_string());
+        let client = &client;
+        async move {
+            rest(client, "PATCH", &manage, &token, json!({"notify_people": people}))
+                .await
+                .status
+        }
+    };
+    for (wrong, status) in [
+        (json!([{"space_id": home, "person_id": stranger}]), 404),
+        (json!([{"space_id": home, "person_id": guest}]), 404),
+        (json!([{"space_id": home, "list_id": board, "person_id": guest}]), 404),
+        (json!([{"space_id": home, "list_id": other, "person_id": anna}]), 404),
+        (json!([{"space_id": "nothing", "person_id": anna}]), 404),
+        (json!("everyone"), 422),
+    ] {
+        assert_eq!(choose(&boss, &manage, wrong.clone()).await, status, "{wrong}");
+    }
+    assert_eq!(choose(key, &manage, json!([])).await, 403);
+    let hers = ok(&client, "POST", "/api/v1/tokens", &annas, json!({"name": "Hers"})).await;
+    let hers = format!("/api/v1/integrations/{}", hers["id"].as_str().unwrap());
+    let to_oleg = json!([{"space_id": home, "person_id": oleg}]);
+    assert_eq!(choose(&annas, &hers, to_oleg).await, 403);
+
+    // Each of them sees where it comes from and may turn it off; the owner cannot turn it back on by saving again.
+    let sources = "/api/v1/notifications/sources";
+    let found = ok(&client, "GET", sources, &annas, Value::Null).await;
+    assert_eq!(
+        (&found["sources"][0]["name"], &found["sources"][0]["muted"]),
+        (&json!("Mail"), &json!(false))
+    );
+    assert_eq!(
+        found["sources"][0]["from"][0],
+        json!({"space_name": "Company", "list_name": null})
+    );
+    let mine = format!("{sources}/{id}");
+    assert_eq!(
+        rest(&client, "PATCH", &mine, &boss, json!({"muted": true}))
+            .await
+            .status,
+        404
+    );
+    ok(&client, "PATCH", &mine, &annas, json!({"muted": true})).await;
+    ok(&client, "PATCH", &manage, &boss, json!({"notify_people": people})).await;
+    assert_eq!(send(None).await["people"], 2);
+    ok(&client, "PATCH", &mine, &annas, json!({"muted": false})).await;
+    assert_eq!(send(None).await["people"], 3);
+
+    // Whoever leaves the space hears nothing more, and nor does anyone once its owner closes it to integrations.
+    sql(
+        "DELETE FROM space_members WHERE space_id = ? AND user_id = ?",
+        &[&home, &anna],
+    )
+    .await;
+    assert_eq!(send(None).await["people"], 2);
+    let policy = format!("/api/v1/spaces/{home}/integrations");
+    ok(&client, "PUT", &policy, &boss, json!({"policy": "off"})).await;
+    assert_eq!(send(None).await, json!({"delivered": 0, "people": 0}));
+    ok(&client, "PUT", &policy, &boss, json!({"policy": "write"})).await;
+    // One who no longer owns the space tells its people nothing.
+    sql(
+        "UPDATE space_members SET role = 'editor' WHERE space_id = ? AND role = 'owner'",
+        &[&home],
+    )
+    .await;
+    assert_eq!(send(None).await["people"], 0);
+    ok(&client, "PATCH", &manage, &boss, json!({"notify_people": []})).await;
+    assert_eq!(
+        rest(&client, "POST", path, key, json!({"title": "x"})).await.status,
         403
     );
 }

@@ -298,16 +298,200 @@ pub async fn may_create_spaces(db: &mut Db, id: &str) -> Result<bool> {
         .is_some_and(|may| may != 0))
 }
 
-/// The name of an integration that may send notifications to its person's devices; `None` if it may not.
-pub async fn notifies_as(db: &mut Db, id: &str) -> Result<Option<String>> {
+// Whom an integration notifies
+
+/// One of the other people an integration sends notifications to, chosen from a space or one of its boards.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Told {
+    pub space_id: String,
+    /// One board, or the whole space when empty.
+    pub list_id: String,
+    pub person_id: String,
+}
+
+/// The people chosen for integrations who may be told now: the integration's person still owns the space and lets
+/// integrations into it, and the one chosen still sees the space, or the board. Read with every notification, so
+/// whoever is taken out hears nothing more.
+const TOLD: &str = "integration_notify n JOIN integrations i ON i.id = n.integration_id AND i.revoked_ms IS NULL \
+     JOIN space_members o ON o.space_id = n.space_id AND o.user_id = i.user_id AND o.role = 'owner' \
+     JOIN spaces s ON s.id = n.space_id \
+     LEFT JOIN lists l ON l.id = n.list_id AND l.space_id = n.space_id AND l.deleted = 0 \
+     LEFT JOIN space_policy p ON p.space_id = n.space_id \
+     LEFT JOIN person_space_policy mine ON mine.space_id = n.space_id AND mine.user_id = i.user_id \
+     WHERE COALESCE(p.access, 'write') <> 'off' AND COALESCE(mine.access, 'write') <> 'off' \
+         AND ((n.list_id = '' AND EXISTS (SELECT 1 FROM space_members m \
+                 WHERE m.space_id = n.space_id AND m.user_id = n.user_id)) \
+             OR (l.id IS NOT NULL AND EXISTS (SELECT 1 FROM list_access a \
+                 WHERE a.list_id = l.id AND a.user_id = n.user_id)))";
+
+/// Reads `notify_people`: `[{"space_id", "list_id"?, "person_id"}]`. Only a space's owner chooses its people, and only
+/// among those who see the space, or the board.
+pub async fn people_of(db: &mut Db, person: &str, args: &Object) -> Result<Option<Vec<Told>>> {
+    let items = match args.get("notify_people") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(items)) if items.len() <= GRANTS_MAX => items,
+        Some(_) => return Err(invalid("notify_people", format!("a list of at most {GRANTS_MAX}"))),
+    };
+    let mut told: Vec<Told> = Vec::with_capacity(items.len());
+    for item in items {
+        let word = |key: &str| item[key].as_str().unwrap_or_default().to_string();
+        let one = Told {
+            space_id: word("space_id"),
+            list_id: word("list_id"),
+            person_id: word("person_id"),
+        };
+        let role: Option<String> = db
+            .query_row(
+                "SELECT role FROM space_members WHERE space_id = ? AND user_id = ?",
+                [one.space_id.as_str(), person],
+                |row| row.get(0),
+            )
+            .await
+            .optional()?;
+        match role.as_deref() {
+            None => return Err(Error::NotFound("space")),
+            Some("owner") => {}
+            Some(_) => {
+                return Err(Error::Forbidden(
+                    "only the space's owner chooses who gets notifications there".into(),
+                ));
+            }
+        }
+        if one.person_id == person {
+            return Err(invalid("notify_people", "your own devices are chosen with notify"));
+        }
+        let sees = match one.list_id.is_empty() {
+            true => {
+                db.query_row(
+                    "SELECT 1 FROM space_members WHERE space_id = ? AND user_id = ?",
+                    [one.space_id.as_str(), one.person_id.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .await
+            }
+            false => {
+                db.query_row(
+                    "SELECT 1 FROM list_access a JOIN lists l ON l.id = a.list_id \
+                     WHERE l.id = ? AND l.space_id = ? AND a.user_id = ?",
+                    [one.list_id.as_str(), one.space_id.as_str(), one.person_id.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .await
+            }
+        };
+        if sees.optional()?.is_none() {
+            return Err(Error::NotFound("person"));
+        }
+        if !told.contains(&one) {
+            told.push(one);
+        }
+    }
+    Ok(Some(told))
+}
+
+/// The people chosen for an integration, in place of those before.
+pub async fn write_people(tx: &mut Db, id: &str, people: &[Told]) -> Result<()> {
+    tx.execute("DELETE FROM integration_notify WHERE integration_id = ?", [id])
+        .await?;
+    for one in people {
+        tx.execute(
+            "INSERT INTO integration_notify (integration_id, space_id, list_id, user_id) VALUES (?, ?, ?, ?)",
+            [id, &one.space_id, &one.list_id, &one.person_id],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Who sends an integration's notifications: its name, its person's name, and whether that person's own devices get
+/// them. `None` if it may send none.
+pub async fn notifies_as(db: &mut Db, id: &str) -> Result<Option<(String, String, bool)>> {
     Ok(db
         .query_row(
-            "SELECT name FROM integrations WHERE id = ? AND notify = 1 AND revoked_ms IS NULL",
+            "SELECT i.name, u.name, i.notify FROM integrations i JOIN users u ON u.id = i.user_id \
+             WHERE i.id = ?1 AND i.revoked_ms IS NULL AND (i.notify = 1 \
+                 OR EXISTS (SELECT 1 FROM integration_notify n WHERE n.integration_id = ?1))",
             [id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)? != 0)),
         )
         .await
         .optional()?)
+}
+
+/// The other people a notification goes to: all those chosen, or with `list` those chosen for that board and for its
+/// whole space. Whoever turned the integration off is left out.
+pub async fn told(db: &mut Db, id: &str, list: Option<&str>) -> Result<Vec<String>> {
+    let query = format!(
+        "SELECT DISTINCT n.user_id FROM {TOLD} AND n.integration_id = ?1 AND (?2 = '' OR n.list_id = ?2 \
+             OR (n.list_id = '' AND EXISTS (SELECT 1 FROM lists b \
+                 WHERE b.id = ?2 AND b.space_id = n.space_id AND b.deleted = 0))) \
+         AND NOT EXISTS (SELECT 1 FROM notify_mutes q WHERE q.integration_id = n.integration_id AND q.user_id = n.user_id)"
+    );
+    Ok(db
+        .query_map(&query, [id, list.unwrap_or_default()], |row| row.get(0))
+        .await?)
+}
+
+/// The name of a board whose people, or whose space's, were chosen for the integration: it may name that board in a
+/// notification even if it was not given the board itself.
+pub async fn told_board(db: &mut Db, id: &str, list: &str) -> Result<Option<String>> {
+    let query = format!(
+        "SELECT b.name FROM lists b WHERE b.id = ?2 AND b.deleted = 0 AND EXISTS (SELECT 1 FROM {TOLD} \
+             AND n.integration_id = ?1 AND n.space_id = b.space_id AND (n.list_id = '' OR n.list_id = b.id))"
+    );
+    Ok(db.query_row(&query, [id, list], |row| row.get(0)).await.optional()?)
+}
+
+/// The other people's integrations that send the caller notifications, and which of them the caller turned off.
+pub async fn sources(db: &mut Db, actor: &Actor) -> Result<Value> {
+    own_app(actor)?;
+    let query = format!(
+        "SELECT i.id, i.name, u.name, s.name, l.name, \
+             (SELECT COUNT(*) FROM notify_mutes q WHERE q.integration_id = i.id AND q.user_id = n.user_id) \
+         FROM {} AND n.user_id = ? ORDER BY i.name, i.id, s.name, l.name",
+        TOLD.replacen("JOIN spaces s", "JOIN users u ON u.id = i.user_id JOIN spaces s", 1)
+    );
+    let mut found: Vec<Value> = Vec::new();
+    for (id, name, person, space, list, muted) in db
+        .query_map(&query, [actor.user_id.as_str()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, i64>(5)? != 0,
+            ))
+        })
+        .await?
+    {
+        let place = json!({"space_name": space, "list_name": list});
+        match found.last_mut().filter(|source| source["id"] == id.as_str()) {
+            Some(source) => source["from"].as_array_mut().expect("made below").push(place),
+            None => found.push(json!({"id": id, "name": name, "person": person, "muted": muted, "from": [place]})),
+        }
+    }
+    Ok(json!({"sources": found}))
+}
+
+/// The caller hears nothing more from one of `sources`, or hears it again.
+pub async fn mute(db: &mut Db, actor: &Actor, id: &str, muted: bool) -> Result<()> {
+    own_app(actor)?;
+    let query = format!("SELECT 1 FROM {TOLD} AND n.integration_id = ? AND n.user_id = ? LIMIT 1");
+    let person = actor.user_id.as_str();
+    db.query_row(&query, [id, person], |row| row.get::<_, i64>(0))
+        .await
+        .optional()?
+        .ok_or(Error::NotFound("source"))?;
+    db.execute(
+        match muted {
+            true => "INSERT INTO notify_mutes (user_id, integration_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
+            false => "DELETE FROM notify_mutes WHERE user_id = ? AND integration_id = ?",
+        },
+        [person, id],
+    )
+    .await?;
+    Ok(())
 }
 
 /// The person's integrations, each with what it is given.
@@ -328,6 +512,28 @@ pub async fn integrations(db: &mut Db, person: &str) -> Result<Vec<Value>> {
     {
         grants.entry(id).or_default().push(json!({
             "space_id": space, "list_id": (!list.is_empty()).then_some(list), "access": access,
+        }));
+    }
+    let mut people: HashMap<String, Vec<Value>> = HashMap::new();
+    let query = format!(
+        "SELECT n.integration_id, n.space_id, n.list_id, n.user_id, \
+             (SELECT COUNT(*) FROM notify_mutes q WHERE q.integration_id = i.id AND q.user_id = n.user_id) \
+         FROM {TOLD} AND i.user_id = ? ORDER BY n.space_id, n.list_id, n.user_id"
+    );
+    for (id, space, list, told, muted) in db
+        .query_map(&query, [person], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)? != 0,
+            ))
+        })
+        .await?
+    {
+        people.entry(id).or_default().push(json!({
+            "space_id": space, "list_id": (!list.is_empty()).then_some(list), "person_id": told, "muted": muted,
         }));
     }
     let now = now_ms();
@@ -361,6 +567,7 @@ pub async fn integrations(db: &mut Db, person: &str) -> Result<Vec<Value>> {
                 "expires_at": expires.map(tasks::utc),
                 "status": if over { "expired" } else { "active" },
                 "spaces": grants.get(&id).cloned().unwrap_or_default(),
+                "notify_people": people.get(&id).cloned().unwrap_or_default(),
             }))
         })
         .await?)
@@ -409,6 +616,7 @@ pub async fn update(db: &mut Db, actor: &Actor, id: &str, args: &Object) -> Resu
         .then(|| flag(args, "approval"))
         .transpose()?;
     let notify = args.contains_key("notify").then(|| flag(args, "notify")).transpose()?;
+    let people = people_of(db, &actor.user_id, args).await?;
     let mut tx = db.begin().await?;
     if let Some(calendar) = calendar {
         tx.execute(
@@ -430,6 +638,9 @@ pub async fn update(db: &mut Db, actor: &Actor, id: &str, args: &Object) -> Resu
             params![i64::from(notify), id],
         )
         .await?;
+    }
+    if let Some(people) = people {
+        write_people(&mut tx, id, &people).await?;
     }
     if let Some(name) = name {
         tx.execute("UPDATE integrations SET name = ? WHERE id = ?", [name.as_str(), id])
@@ -651,6 +862,17 @@ pub async fn did(db: &mut Db, actor: &Actor, action: &str, list: Option<&str>, t
     }
 }
 
+/// `noted` for a notification, with the people it was for.
+pub async fn notified(db: &mut Db, id: &str, person: &str, list: Option<&str>, told: &[String]) -> Result<()> {
+    db.execute(
+        "INSERT INTO integration_log (id, integration_id, user_id, action, list_id, created_ms, told) \
+         VALUES (?, ?, ?, 'notified', ?, ?, ?)",
+        params![crate::random::id(), id, person, list, now_ms(), json!(told).to_string()],
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn forget_old(db: &mut Db) -> Result<()> {
     let now = now_ms();
     db.execute("DELETE FROM integration_log WHERE created_ms < ?", [now - LOG_MS])
@@ -669,9 +891,9 @@ pub async fn log(db: &mut Db, actor: &Actor, id: &str) -> Result<Value> {
              (SELECT t.title FROM tasks t JOIN list_access a ON a.list_id = t.list_id AND a.user_id = ?2 \
               WHERE t.id = g.task_id AND t.deleted = 0), \
              (SELECT l.name FROM lists l JOIN list_access a ON a.list_id = l.id AND a.user_id = ?2 \
-              WHERE l.id = g.list_id) \
+              WHERE l.id = g.list_id), g.told \
          FROM integration_log g WHERE g.integration_id = ?1 ORDER BY g.created_ms DESC, g.id LIMIT 100";
-    let entries = db
+    let mut entries = db
         .query_map(query, [id, actor.user_id.as_str()], |row| {
             Ok(json!({
                 "action": row.get::<_, String>(0)?,
@@ -679,9 +901,30 @@ pub async fn log(db: &mut Db, actor: &Actor, id: &str) -> Result<Value> {
                 "at": tasks::utc(row.get(2)?),
                 "task_title": row.get::<_, Option<String>>(3)?,
                 "list_name": row.get::<_, Option<String>>(4)?,
+                "people": row.get::<_, Option<String>>(5)?,
             }))
         })
         .await?;
+    // Whom each notification was for, by the names they have now.
+    let mut names: HashMap<String, Option<String>> = HashMap::new();
+    for entry in &mut entries {
+        let ids: Vec<String> = entry["people"]
+            .as_str()
+            .and_then(|ids| serde_json::from_str(ids).ok())
+            .unwrap_or_default();
+        let mut people = Vec::with_capacity(ids.len());
+        for id in ids {
+            if !names.contains_key(&id) {
+                let name = db
+                    .query_row("SELECT name FROM users WHERE id = ?", [id.as_str()], |row| row.get(0))
+                    .await
+                    .optional()?;
+                names.insert(id.clone(), name);
+            }
+            people.extend(names[&id].clone());
+        }
+        entry["people"] = json!(people);
+    }
     Ok(json!({"entries": entries}))
 }
 
