@@ -21,7 +21,7 @@ use crate::tasks::{self, Actor, Error, Result, invalid};
 pub const VIA: &str = "via:";
 /// What an integration did is kept this long.
 const LOG_MS: i64 = 90 * 24 * 3600 * 1000;
-const GRANTS_MAX: usize = 500;
+pub const GRANTS_MAX: usize = 500;
 
 pub fn is_integration(eyes: &str) -> bool {
     eyes.starts_with(VIA)
@@ -430,6 +430,33 @@ pub async fn told(db: &mut Db, id: &str, list: Option<&str>) -> Result<Vec<Strin
     Ok(db
         .query_map(&query, [id, list.unwrap_or_default()], |row| row.get(0))
         .await?)
+}
+
+/// Whom the caller may send notifications to: its own person, if their devices get them, and the people that person
+/// chose for the integration, with those who turned it off marked.
+pub async fn may_tell(db: &mut Db, actor: &Actor) -> Result<Value> {
+    let id = id_of(actor);
+    let own = match id {
+        None => true,
+        Some(id) => matches!(notifies_as(db, id).await?, Some((_, _, true))),
+    };
+    let query = format!(
+        "SELECT u.id, u.name, (SELECT COUNT(*) FROM notify_mutes q \
+             WHERE q.integration_id = ?1 AND q.user_id = u.id) FROM users u \
+         WHERE (?2 = 1 AND u.id = ?3) OR u.id IN (SELECT n.user_id FROM {TOLD} AND n.integration_id = ?1) \
+         ORDER BY u.name, u.id"
+    );
+    let person = actor.user_id.as_str();
+    let people = db
+        .query_map(&query, params![id.unwrap_or_default(), i64::from(own), person], |row| {
+            let one: String = row.get(0)?;
+            Ok(json!({
+                "self": one == person, "person_id": one, "name": row.get::<_, String>(1)?,
+                "muted": row.get::<_, i64>(2)? != 0,
+            }))
+        })
+        .await?;
+    Ok(json!({"people": people}))
 }
 
 /// The name of a board whose people, or whose space's, were chosen for the integration: it may name that board in a

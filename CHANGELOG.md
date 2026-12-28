@@ -4,6 +4,7 @@
 
 - API keys can also send notifications to other people: a space's owner chooses them from the space or one of its boards
   (`notify_people`), and each of them may turn a key off for themselves (`/api/v1/notifications/sources`). Migration 27.
+  A key may name some of them for one notification (`person_ids`; `GET /api/v1/notifications/people` tells whom it may).
 - Cloud hubs: with `ONDAERO_HUB_PUBLIC_USAGE=1`, `GET /v1/usage` tells anyone how many people have an account, are online
   and were seen in the last week. Three numbers, off by default.
 - API keys can send notifications to their person's devices: `POST /api/v1/notifications` (`title`, `text`, `list_id`).

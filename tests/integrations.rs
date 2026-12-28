@@ -3621,6 +3621,36 @@ async fn a_key_notifies_the_people_its_owner_chose_from_a_space_or_a_board() {
     let hidden = json!({"title": "x", "list_id": other});
     assert_eq!(rest(&client, "POST", path, key, hidden).await.status, 404);
 
+    // Some of them only: the key learns whom it may name, and anyone else it names is left out.
+    let found = ok(&client, "GET", "/api/v1/notifications/people", key, Value::Null).await;
+    let names: Vec<&str> = found["people"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|one| one["person_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 3, "{found}");
+    assert!([&anna, &oleg, &guest].iter().all(|one| names.contains(&one.as_str())));
+    let some = |ids: Value| json!({"title": "For Oleg", "person_ids": ids});
+    let sent = ok(&client, "POST", path, key, some(json!([oleg, stranger]))).await;
+    assert_eq!(sent, json!({"delivered": 1, "people": 1}));
+    oleg_hears.next_of("event").await; // the one about the board, from before
+    assert_eq!(oleg_hears.next_of("event").await["data"]["title"], "For Oleg");
+    assert!(
+        anna_hears
+            .drain(200)
+            .await
+            .iter()
+            .all(|message| message["t"] != "event")
+    );
+    let nobody = ok(&client, "POST", path, key, some(json!([]))).await;
+    assert_eq!(nobody, json!({"delivered": 0, "people": 0}));
+    assert_eq!(rest(&client, "POST", path, key, some(json!("all"))).await.status, 422);
+    let plain = ok(&client, "POST", "/api/v1/tokens", &boss, json!({"name": "Plain"})).await;
+    let plain = plain["token"].as_str().unwrap();
+    let found = ok(&client, "GET", "/api/v1/notifications/people", plain, Value::Null).await;
+    assert_eq!(found, json!({"people": []}));
+
     // Only the owner chooses, only among those who see the place, and never through a key.
     let choose = |token: &str, manage: &str, people: Value| {
         let (token, manage) = (token.to_string(), manage.to_string());

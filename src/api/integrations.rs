@@ -26,6 +26,7 @@ pub fn routes() -> Router<Arc<Api>> {
         .route("/api/v1/spaces/{space}/statistics", get(statistics))
         .route("/api/v1/agents", get(agents_here))
         .route("/api/v1/notifications", post(notify))
+        .route("/api/v1/notifications/people", get(may_tell))
         .route("/api/v1/notifications/sources", get(sources))
         .route("/api/v1/notifications/sources/{id}", patch(mute))
         .route("/api/v1/tasks/{id}/work", patch(set_details))
@@ -218,6 +219,15 @@ async fn decide(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answer 
 async fn statistics(State(api): Shared, headers: HeaderMap, Path(space): Path<String>) -> Answer {
     let actor = actor(&api, &headers, Door::Rest).await?;
     let found = ops::statistics(&api, &actor, &space).await.map_err(fail(&api))?;
+    Ok(reply(StatusCode::OK, &found))
+}
+
+/// Whom the caller may send notifications to.
+async fn may_tell(State(api): Shared, headers: HeaderMap) -> Answer {
+    let actor = actor(&api, &headers, Door::Rest).await?;
+    let found = agents::may_tell(&mut api.hub.db().await?, &actor)
+        .await
+        .map_err(fail(&api))?;
     Ok(reply(StatusCode::OK, &found))
 }
 

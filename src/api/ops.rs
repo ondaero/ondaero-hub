@@ -1087,13 +1087,30 @@ const NOTE_TEXT_MAX: usize = 1000;
 /// the people that person chose for the integration (`agents::told`). It says who sent it (the integration's name, which
 /// the caller cannot choose) and, with `list_id`, about which board. Nothing of it is kept but that it was sent.
 pub async fn notify(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
-    only(args, &["title", "text", "list_id"])?;
+    only(args, &["title", "text", "list_id", "person_ids"])?;
     let title = crate::py::clean(&required(args, "title")?, NOTE_TITLE_MAX);
     if title.is_empty() {
         return Err(invalid("title", "a title is needed"));
     }
     let body = crate::py::clean(&text(args, "text")?.unwrap_or_default(), NOTE_TEXT_MAX);
     let list = text(args, "list_id")?;
+    // Only these of the people it may tell; whoever else is named here is left out, as `people` in the answer shows.
+    let wanted: Option<Vec<&str>> = match args.get("person_ids") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_array()
+                .filter(|ids| ids.len() <= agents::GRANTS_MAX)
+                .and_then(|ids| ids.iter().map(Value::as_str).collect())
+                .ok_or_else(|| {
+                    invalid(
+                        "person_ids",
+                        format!("a list of at most {} people's ids", agents::GRANTS_MAX),
+                    )
+                })?,
+        ),
+    };
+    let is_wanted = |person: &str| wanted.as_ref().is_none_or(|ids| ids.contains(&person));
     let mut db = api.hub.db().await?;
     let id = agents::id_of(actor);
     let (app, person, own) = match id {
@@ -1123,10 +1140,12 @@ pub async fn notify(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
             return Err(Error::NotFound("list"));
         }
     }
-    let others = match id {
+    let own = own && is_wanted(&actor.user_id);
+    let mut others = match id {
         Some(id) => agents::told(&mut db, id, list.as_deref()).await?,
         None => Vec::new(),
     };
+    others.retain(|person| is_wanted(person));
     let note = |app: String| {
         json!({"t": "event", "from": "hub", "kind": "note", "data": {
             "app": app, "title": title, "text": body, "code": "api", "args": {"list_id": list},
@@ -1147,7 +1166,8 @@ pub async fn notify(api: &Api, actor: &Actor, args: &Object) -> Result<Value> {
     if own {
         people.insert(0, actor.user_id.clone());
     }
-    if let Some(id) = id {
+    // One that nobody's device was there for is not written down: its sender may try many times.
+    if let (Some(id), true) = (id, delivered > 0) {
         agents::notified(&mut db, id, &actor.user_id, list.as_deref(), &people).await?;
     }
     Ok(json!({"delivered": delivered, "people": people.len()}))

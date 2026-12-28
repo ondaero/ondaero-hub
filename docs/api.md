@@ -380,7 +380,7 @@ Managed with a device's token only (403 for any other): an integration never wid
 | `GET /integrations` | the person's connections and keys, each space's `policy` and `mine`, `mcp_url`, `notifications`: a key may be given `notify`, and `notify_people`: it may be given that |
 | `PATCH /integrations/{id}` | `name`, `access` (`read`, `write`), and `all_spaces` or `spaces: [{space_id, list_id?, access}]`, `create_spaces`, `calendar` (`off`, `read`, `write`), `approval` (every change waits for the person), `notify` (it may send notifications to the person), `notify_people` (and to others, below) |
 | `DELETE /integrations/{id}` | ends it at once |
-| `GET /integrations/{id}/log` | what it did; of a notification also `people`, the names of those it was for |
+| `GET /integrations/{id}/log` | what it did; of a notification also `people`, the names of those it was for (one that reached no device is not kept) |
 | `GET`, `PUT /spaces/{space}/integrations` | `policy` (the owner's) and `mine`: `off`, `read` or `write` |
 
 With any token that sees the space:
@@ -426,6 +426,10 @@ caller does not own 403. A notification without `list_id` goes to everyone chose
 board and for its whole space. It is checked with every notification that the caller still owns the space, that it is open to
 integrations and that the person still sees the place. They see the key's name with the board's, or else with the name
 of the key's person.
+
+`person_ids` narrows one notification to some of them (and, with `notify`, the key's own person): whoever else is named
+is left out, and `people` in the answer says how many it was for. `GET /notifications/people` tells a key whom it may
+name: `{"people": [{"person_id", "name", "self", "muted"}]}`.
 
 Each of them may turn a key off for themselves: `GET /notifications/sources` lists other people's keys that notify the
 caller, `PATCH /notifications/sources/{id}` takes `{"muted": true}` (a device's token only). `GET /integrations` shows
