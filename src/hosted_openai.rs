@@ -17,7 +17,9 @@ use tokio::{
 
 const HOST: &str = "api.openai.com";
 const PATH: &str = "/v1/chat/completions";
-const MODEL: &str = "gpt-4.1-mini";
+const MODEL: &str = "gpt-6-luna";
+/// The model reasons unless told not to, and that would spend the answer's tokens and time.
+const REASONING: &str = "none";
 const OUTPUT_LIMIT: usize = 32 * 1024;
 const TEXT_LIMIT: usize = 4000;
 /// The person the hosted assistant answers, by the environment variable that sets it: the first one set wins.
@@ -189,7 +191,7 @@ async fn exchange(
         }
     }
     let _guard = Guard(guard);
-    let body = json!({"model":MODEL,"messages":context,"max_completion_tokens":500,"store":false});
+    let body = json!({"model":MODEL,"messages":context,"reasoning_effort":REASONING,"max_completion_tokens":500,"store":false});
     let req = Request::post(PATH)
         .header(header::HOST, HOST)
         .header(header::AUTHORIZATION, auth)
@@ -245,7 +247,9 @@ mod tests {
                 assert_eq!(r.headers()[header::AUTHORIZATION], "Bearer test-token-only");
                 let b = r.into_body().collect().await.unwrap().to_bytes();
                 let j: Value = serde_json::from_slice(&b).unwrap();
-                assert_eq!(j["model"], MODEL);
+                assert_eq!(j["model"], "gpt-6-luna");
+                assert_eq!(j["reasoning_effort"], "none");
+                assert_eq!(j["max_completion_tokens"], 500);
                 assert_eq!(j["store"], false);
                 assert_eq!(j["messages"], json!([{"role":"user","content":"synthetic"}]));
                 let status = if redirect {
