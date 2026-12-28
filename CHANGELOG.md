@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Cloud hubs: the built-in assistant answers with `gpt-6-luna`, reasoning off. OpenAI shuts `gpt-4.1-mini` down on
+  14 January 2027.
 - API keys can also send notifications to other people: a space's owner chooses them from the space or one of its boards
   (`notify_people`), and each of them may turn a key off for themselves (`/api/v1/notifications/sources`). Migration 27.
   A key may name some of them for one notification (`person_ids`; `GET /api/v1/notifications/people` tells whom it may).
