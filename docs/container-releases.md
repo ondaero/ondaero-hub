@@ -61,6 +61,11 @@ docker buildx imagetools inspect "$REPO@$DIGEST" --format '{{json .Provenance}}'
 docker buildx imagetools inspect "$REPO@$DIGEST" --format '{{json .SBOM}}'
 ```
 
+Docker Hub may list a new signature a few seconds after accepting it. Promotion waits up to two
+minutes per registry for a signature or attestation that is not listed yet. A wrong signature,
+a network error or any other failure stops it at once. Tags, outputs and the summary are written
+only after both registries pass, so a failed check leaves only candidate tags.
+
 On failure, fix access or registry availability and **re-run failed jobs** on the original run
 while the 14-day candidate artifact is available. If a full version or SHA is already present,
 the workflow recovers the previously signed index for that exact commit and version. It never
